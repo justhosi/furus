@@ -561,6 +561,34 @@ pub fn verify_image_digest(
 /// Rule 7: step arguments must be legal for this plan's options and
 /// image kind; one readable message per rule, step numbers 1-based.
 fn check_steps(plan: &Plan) -> Result<(), Reject> {
+    // S37: Windows User Experience choices are a pre-flight gate — a
+    // hand-built plan with an unsafe account name or locale is refused
+    // with a stable code before any step is interpreted (and long before
+    // the executor touches the device). An all-default customization is
+    // inert, so it never enters this gate.
+    if let Some(wue) = plan
+        .options
+        .windows_customization
+        .as_ref()
+        .filter(|wue| !wue.is_empty())
+    {
+        if let Some(ref username) = wue.local_account_username
+            && let Err(error) = furus_core::windows::wue::validate_username(username)
+        {
+            return Err(reject(
+                "invalid_username",
+                format!("{error} - rebuild the plan"),
+            ));
+        }
+        if let Some(ref locale) = wue.regional_locale
+            && let Err(error) = furus_core::windows::wue::validate_locale_tag(locale)
+        {
+            return Err(reject(
+                "invalid_locale",
+                format!("{error} - rebuild the plan"),
+            ));
+        }
+    }
     // The MS-DOS directory rides in the plan options for the `msdos`
     // bootloader only: an `msdos` plan without it, or any other plan
     // carrying it, is refused with the planner's own wording, so a
@@ -828,6 +856,7 @@ mod tests {
     use furus_proto::Scheme;
     use furus_proto::Step;
     use furus_proto::Target as Firmware;
+    use furus_proto::WindowsCustomization;
     use furus_proto::WriteMode;
 
     use super::Env;
@@ -1037,6 +1066,7 @@ mod tests {
                     show_all: false,
                     confirmed_serial: None,
                     msdos_dir: None,
+                    windows_customization: None,
                 },
                 steps: vec![
                     Step::Wipe,
@@ -1142,6 +1172,93 @@ mod tests {
         let second = validate(&plan, &env).expect("accepted");
         assert_eq!(first.device, second.device);
         assert_eq!(first.target.serial, second.target.serial);
+    }
+
+    // ----------------------------------------------------------------------
+    // S37: Windows User Experience pre-flight (part of rule 7)
+    // ----------------------------------------------------------------------
+
+    /// Re-sign a good plan after setting its Windows customization.
+    fn with_wue(fixture: &Fixture, wue: Option<WindowsCustomization>) -> (Plan, Env, PathBuf) {
+        let (mut plan, env, device) = fixture.good(true);
+        plan.options.windows_customization = wue;
+        (signed(plan), env, device)
+    }
+
+    #[test]
+    fn a_valid_windows_customization_passes() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                bypass_tpm_secure_boot_ram: true,
+                bypass_microsoft_account: true,
+                local_account_username: Some("installer".to_string()),
+                regional_locale: Some("fa-IR".to_string()),
+                disable_data_collection: true,
+                disable_bitlocker: true,
+                use_ca_2023_bootloaders: true,
+            }),
+        );
+        validate(&plan, &env).expect("a valid WUE plan is accepted");
+    }
+
+    #[test]
+    fn an_invalid_windows_username_is_refused_with_its_code() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                local_account_username: Some("Administrator".to_string()),
+                ..WindowsCustomization::default()
+            }),
+        );
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_username");
+        assert!(
+            refused_message(validate(&plan, &env)).contains("reserved"),
+            "the message explains why the name was refused"
+        );
+    }
+
+    #[test]
+    fn an_invalid_windows_locale_is_refused_with_its_code() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                regional_locale: Some("en_US".to_string()),
+                ..WindowsCustomization::default()
+            }),
+        );
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_locale");
+        assert!(
+            refused_message(validate(&plan, &env)).contains("ASCII"),
+            "the message explains why the tag was refused"
+        );
+    }
+
+    #[test]
+    fn an_inert_windows_customization_passes() {
+        let fixture = Fixture::new();
+        // None (pre-S37 plans) and an all-default struct both bypass the
+        // WUE gate: neither asks for any tweak.
+        for wue in [None, Some(WindowsCustomization::default())] {
+            let (plan, env, _device) = with_wue(&fixture, wue);
+            validate(&plan, &env).expect("an inert WUE plan is accepted");
+        }
+    }
+
+    #[test]
+    fn a_non_empty_bootloader_only_customization_passes() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                use_ca_2023_bootloaders: true,
+                ..WindowsCustomization::default()
+            }),
+        );
+        validate(&plan, &env).expect("a non-empty WUE with no text fields is accepted");
     }
 
     // ----------------------------------------------------------------------

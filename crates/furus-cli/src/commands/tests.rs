@@ -38,6 +38,7 @@ fn derivation_plan(steps: Vec<Step>) -> Plan {
             show_all: false,
             confirmed_serial: None,
             msdos_dir: None,
+            windows_customization: None,
         },
         steps,
         confirm: String::new(),

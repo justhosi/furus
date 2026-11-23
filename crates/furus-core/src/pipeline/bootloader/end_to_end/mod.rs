@@ -680,6 +680,7 @@ fn full_plan_installs_syslinux_end_to_end() {
             show_all: false,
             confirmed_serial: None,
             msdos_dir: None,
+            windows_customization: None,
         },
         steps: vec![
             furus_proto::Step::Wipe,
@@ -893,6 +894,7 @@ fn msdos_plan(iso: &std::path::Path, dos: Option<&std::path::Path>) -> Plan {
             show_all: false,
             confirmed_serial: None,
             msdos_dir: dos.map(|dir| dir.display().to_string()),
+            windows_customization: None,
         },
         steps: vec![
             furus_proto::Step::Wipe,
@@ -1202,6 +1204,7 @@ fn acceptance_plan(
             show_all: false,
             confirmed_serial: None,
             msdos_dir: dos.map(|dir| dir.display().to_string()),
+            windows_customization: None,
         },
         steps: vec![
             furus_proto::Step::Wipe,

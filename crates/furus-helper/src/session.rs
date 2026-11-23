@@ -496,6 +496,7 @@ mod tests {
                 show_all: false,
                 confirmed_serial: None,
                 msdos_dir: None,
+                windows_customization: None,
             },
             steps: vec![Step::Finalize],
             confirm: String::new(),

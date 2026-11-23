@@ -2170,3 +2170,100 @@ with `sha256sum -c SHA256SUMS` (OK); `.deb` is skipped only because
 `dpkg-deb` is absent. End-to-end desktop behavior still needs a real display
 and removable device; the unchecked manual sign-off checklist is in
 `docs/handoffs/HANDOFF-S36.md`. No push, no tag.
+
+## S37 — Windows User Experience (slice 1/6: plan schema and validators)
+
+S37 carries the Windows User Experience (WUE) choices from the front end to
+the helper. Slice 1 owns the **plan schema** and the **fail-closed
+validators**; it deliberately does not touch the pipeline, the CLI, or the
+GUI. Slices 2..6 (unattend XML generation, wiring, UI) build on this shape.
+
+### Schema placement and the no-version-bump rule
+
+`furus-proto/src/lib.rs` gains `pub struct WindowsCustomization` immediately
+before `Options`, with seven safe-default fields: the five booleans
+`bypass_tpm_secure_boot_ram`, `bypass_microsoft_account`,
+`disable_data_collection`, `disable_bitlocker`, `use_ca_2023_bootloaders`,
+plus `Option<String>` fields `local_account_username` and `regional_locale`.
+`Default` is therefore a stock Windows installer (no bypass, telemetry and
+BitLocker untouched), and `is_empty()` returns true only when all five
+bools are false and both `Option`s are `None`.
+
+`Options.windows_customization` is the **last** field and carries
+`#[serde(default, skip_serializing_if = "Option::is_none")]`. This is the
+one documented exception to the usual "any field change bumps
+`PLAN_VERSION`" rule. The confirm hash is SHA-256 over the canonical JSON
+bytes of the plan, and serde_json writes struct fields in declaration
+order: appending a final field that is *absent* on old plans means an old
+plan deserializes it as `None` and re-serializes to **exactly the same
+bytes**. Its hash is unchanged, so `PLAN_VERSION` stays **6** and no golden
+file needs regeneration. Adding a field *without* `skip_serializing_if`
+would write `"windows_customization":null` into every old plan and break
+every confirm hash — that would require a bump. The crate-level versioning
+contract now states this exception explicitly, and unit tests pin both
+sides: a `None` plan emits no key and round-trips to `None`, while a
+fully-populated struct round-trips all seven fields. A further test feeds
+a literal pre-S37 plan (no key) through parse/re-serialize and asserts the
+JSON value is identical. A new field with `Some(...)` *does* change the
+hash, which is the intended tamper-evidence for a plan that asks for WUE
+tweaks.
+
+Every `furus_proto::Options` struct literal in the workspace was given
+`windows_customization: None` (compiler-authoritative list, including
+tests in proto/core/helper/CLI/GUI). The similarly named
+`furus_core::planner::Options` and the Linux inspect options are different
+types and were deliberately left alone. No behavior or logic in those
+sites changed.
+
+### Validator choices in `crates/furus-core/src/windows/wue.rs`
+
+The module is registered as `pub mod wue;` in
+`crates/furus-core/src/windows/mod.rs`. All failures use
+`CoreError::InvalidInput` (via the existing `CoreError::invalid` helper),
+so the helper can turn them into stable refusals without losing the human
+explanation.
+
+* `validate_username` works on the trimmed value and enforces the Windows
+  SAM 20-character limit, rejects control characters, rejects the 15
+  forbidden characters `\ / " [ ] : | < > + = ; , ? * @`, refuses
+  leading/trailing dots **or spaces** (checking the raw input so padding is
+  refused instead of silently rewritten), and refuses the eight built-in
+  names `administrator`, `guest`, `defaultaccount`,
+  `wdagutilityaccount`, `con`, `prn`, `aux`, `nul` case-insensitively.
+  The 20-character and reserved-name checks stop setup failures as well as
+  XML injection through a hand-built plan.
+* `validate_locale_tag` is a deliberately shallow BCP-47-like shape check:
+  2..=35 characters, ASCII letters/digits/hyphens only, no leading or
+  trailing hyphen. A registry lookup would need a new dependency and
+  would still not match every Windows locale; the shape check is enough to
+  keep the value safe to interpolate and to reject a path or shell
+  fragment.
+* `host_locale_to_windows_tag` reads `LC_ALL`, then `LC_MESSAGES`, then
+  `LANG`, takes the first set, non-empty value, and maps `en_US.UTF-8` →
+  `en-US`, `fa_IR.UTF-8` → `fa-IR`, `de_DE` → `de-DE`. `C`, `POSIX` (also
+  with an encoding suffix) and anything unparseable return `None`, so the
+  GUI can leave the tag unset rather than guessing. The parsing itself is
+  in a private `parse_host_locale(&str)` helper so tests exercise it
+  without mutating process environment variables, which would race in
+  parallel test runs.
+
+### Helper pre-flight
+
+`check_steps` in `crates/furus-helper/src/validate.rs` inspects
+`plan.options.windows_customization` only when the struct is non-empty. A
+bad `local_account_username` refuses with code `invalid_username`; a bad
+`regional_locale` refuses with `invalid_locale`; both messages include the
+validator's reason and "rebuild the plan". The check is part of the
+read-only pre-flight gate, before step interpretation and long before the
+executor touches the device. `None` and an all-default struct pass, and a
+non-empty struct whose only tweak is `use_ca_2023_bootloaders: true` also
+passes because it carries no text to validate.
+
+### Release size baseline
+
+This slice rewrites `size-baseline.json` with the measured release sizes
+(furus **1,817,976 B**, furus-helper **2,157,840 B**, furus-gui
+**12,809,608 B**) because the added schema code and validators push furus
+and furus-helper past S36's committed baseline allowance. All three stay
+within their absolute budgets. This supersedes the S36 note "do not run
+`--write-baseline`"; S37 explicitly requires it.

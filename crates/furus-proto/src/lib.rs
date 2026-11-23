@@ -51,6 +51,12 @@
 //!   confirm hash and is therefore a schema change: bump [`PLAN_VERSION`].
 //!   Adding a variant to an enum, adding/removing/reordering fields, or
 //!   changing any field's meaning all require a bump for the same reason.
+//!   **Exception (S37):** a field appended *last* to a struct and tagged
+//!   `#[serde(default, skip_serializing_if = "Option::is_none")]` is
+//!   backward-compatible without a bump — an old plan deserializes the
+//!   missing key as `None` and re-serializes to exactly the same bytes, so
+//!   its confirm hash is unchanged. S37 appends
+//!   [`Options::windows_customization`] under this rule.
 //! * Structs deliberately keep serde's default of *ignoring* unknown
 //!   fields (there is no `deny_unknown_fields` anywhere): a newer writer
 //!   may add fields and an older reader will still load the plan. The
@@ -236,6 +242,57 @@ pub enum ImageKind {
     Unknown,
 }
 
+/// Windows User Experience (WUE) tweaks for a `windows` bootloader plan.
+///
+/// S37 carries these host-side choices from the front end to the helper.
+/// Every field has a safe default (no bypass, full data collection,
+/// BitLocker left on, standard bootloaders), so `Default` means "stock
+/// Windows installer". Appended as the last field of [`Options`] with
+/// `skip_serializing_if` so plans that do not use it keep their exact
+/// confirm hash (see the versioning contract in the crate documentation).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsCustomization {
+    /// Skip the TPM / Secure Boot / minimum-RAM installer checks.
+    #[serde(default)]
+    pub bypass_tpm_secure_boot_ram: bool,
+    /// Skip the mandatory Microsoft-account sign-in during setup.
+    #[serde(default)]
+    pub bypass_microsoft_account: bool,
+    /// Local account to create; `None` leaves the stock account flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_account_username: Option<String>,
+    /// BCP-47-like regional/language tag for the installed Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_locale: Option<String>,
+    /// Turn off data collection / telemetry during setup.
+    #[serde(default)]
+    pub disable_data_collection: bool,
+    /// Disable BitLocker device encryption on the installed system.
+    #[serde(default)]
+    pub disable_bitlocker: bool,
+    /// Use the 2023-signed bootloaders (`_EX` builds) instead of the
+    /// standard ones.
+    #[serde(default)]
+    pub use_ca_2023_bootloaders: bool,
+}
+
+impl WindowsCustomization {
+    /// `true` only when every field is at its default (no tweak chosen).
+    ///
+    /// Used by the helper's pre-flight gate to skip validation when the
+    /// user never asked for any Windows customization.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.bypass_tpm_secure_boot_ram
+            && !self.bypass_microsoft_account
+            && self.local_account_username.is_none()
+            && self.regional_locale.is_none()
+            && !self.disable_data_collection
+            && !self.disable_bitlocker
+            && !self.use_ca_2023_bootloaders
+    }
+}
+
 /// User-selected format options. Field order is the canonical confirm
 /// order (see the crate documentation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +330,12 @@ pub struct Options {
     /// runs) but is unused by them: the installer reads this
     /// directory, never the image.
     pub msdos_dir: Option<String>,
+    /// Windows User Experience tweaks, appended in S37 as the last field.
+    /// `None` (the value on every pre-S37 plan) serializes to nothing, so
+    /// old plans keep their confirm hash — see the versioning contract in
+    /// the crate documentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_customization: Option<WindowsCustomization>,
 }
 
 /// Partition table scheme.
@@ -518,6 +581,7 @@ mod tests {
                 show_all: false,
                 confirmed_serial: Some("ABC123".to_string()),
                 msdos_dir: None,
+                windows_customization: None,
             },
             steps: vec![
                 Step::Wipe,
@@ -722,6 +786,16 @@ mod tests {
         check("msdos_dir", &|p| {
             p.options.msdos_dir = Some("/tmp/dos".to_string());
         });
+        // S37: the appended WUE field is absent (None) on old plans, but
+        // asking for a tweak must still change the hash — otherwise a
+        // tampered plan could add customization without invalidating its
+        // stored confirm.
+        check("windows_customization", &|p| {
+            p.options.windows_customization = Some(WindowsCustomization {
+                bypass_tpm_secure_boot_ram: true,
+                ..WindowsCustomization::default()
+            });
+        });
         check("steps", &|p| p.steps.truncate(1));
         check("step payload", &|p| {
             if let Step::Write { mode } = &mut p.steps[4] {
@@ -845,5 +919,128 @@ mod tests {
             let wire = serde_json::to_string(&kind).expect("kind serialises");
             assert_eq!(wire, format!(r#""{tag}""#));
         }
+    }
+
+    // ------------------------------------------------------------------
+    // S37: the appended `windows_customization` field
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn absent_windows_customization_serializes_to_nothing() {
+        let plan = sample();
+        let text = plan.to_json().expect("plan serialises");
+        assert!(
+            !text.contains("windows_customization"),
+            "None must not be written: {text}"
+        );
+        let round: Plan = serde_json::from_str(&text).expect("plan parses");
+        assert_eq!(round.options.windows_customization, None);
+        assert_eq!(round, plan);
+    }
+
+    #[test]
+    fn present_windows_customization_round_trips_all_seven_fields() {
+        let mut plan = sample();
+        plan.options.windows_customization = Some(WindowsCustomization {
+            bypass_tpm_secure_boot_ram: true,
+            bypass_microsoft_account: true,
+            local_account_username: Some("installer".to_string()),
+            regional_locale: Some("fa-IR".to_string()),
+            disable_data_collection: true,
+            disable_bitlocker: true,
+            use_ca_2023_bootloaders: true,
+        });
+        plan.confirm = plan.confirm().expect("sample serialises to canonical JSON");
+        let text = plan.to_json().expect("plan serialises");
+        assert!(text.contains("windows_customization"));
+        let round: Plan = serde_json::from_str(&text).expect("plan parses");
+        assert_eq!(round, plan);
+        let wue = round
+            .options
+            .windows_customization
+            .as_ref()
+            .expect("the field is present");
+        assert!(wue.bypass_tpm_secure_boot_ram);
+        assert!(wue.bypass_microsoft_account);
+        assert_eq!(wue.local_account_username.as_deref(), Some("installer"));
+        assert_eq!(wue.regional_locale.as_deref(), Some("fa-IR"));
+        assert!(wue.disable_data_collection);
+        assert!(wue.disable_bitlocker);
+        assert!(wue.use_ca_2023_bootloaders);
+    }
+
+    #[test]
+    fn windows_customization_is_empty_only_when_every_field_is_default() {
+        assert!(WindowsCustomization::default().is_empty());
+        assert!(
+            WindowsCustomization {
+                local_account_username: None,
+                regional_locale: None,
+                ..WindowsCustomization::default()
+            }
+            .is_empty()
+        );
+
+        let one_bool = |wue: WindowsCustomization| !wue.is_empty();
+        assert!(one_bool(WindowsCustomization {
+            bypass_tpm_secure_boot_ram: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            bypass_microsoft_account: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            disable_data_collection: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            disable_bitlocker: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            local_account_username: Some("u".to_string()),
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            regional_locale: Some("en-US".to_string()),
+            ..WindowsCustomization::default()
+        }));
+    }
+
+    #[test]
+    fn old_plans_without_the_field_keep_their_confirm_hash() {
+        // The whole point of `skip_serializing_if`: a pre-S37 plan's
+        // canonical bytes are identical to the same plan read by this
+        // build, so its stored hash still verifies.
+        let old = r#"{"version":6,"created_by":"old","device":{"path":"/dev/sdb","block_device":true,"size_bytes":null,"serial":null,"model":null,"sysfs":null},"image":{"path":"x.iso","size_bytes":1,"sha256":"0","kind":"iso"},"options":{"scheme":"mbr","target":"uefi","filesystem":"fat32","label":null,"cluster_bytes":null,"quick_format":true,"bad_blocks":false,"verify":false,"persistence":false,"show_all":false,"confirmed_serial":null,"msdos_dir":null},"steps":[{"op":"wipe"}],"confirm":""}"#;
+        let mut plan: Plan = serde_json::from_str(old).expect("old plan parses");
+        assert_eq!(plan.options.windows_customization, None);
+
+        // The hash an S36 writer stored for exactly these canonical bytes.
+        let stored = plan.confirm().expect("old plan serialises");
+        plan.confirm = stored.clone();
+        let plan_file = serde_json::to_string(&plan).expect("re-serialises");
+
+        // Read that old plan with this build, which knows the new field:
+        // the stored hash must still verify.
+        let reread: Plan = serde_json::from_str(&plan_file).expect("old plan file parses");
+        assert_eq!(reread.options.windows_customization, None);
+        let recomputed = reread.confirm().expect("reread plan serialises");
+        assert_eq!(
+            recomputed, stored,
+            "the old plan's stored hash still verifies"
+        );
+
+        // And the canonical bytes (confirm blanked) are identical to the
+        // pre-S37 bytes, so a writer and reader on either side agree.
+        let mut neutral = reread.clone();
+        neutral.confirm.clear();
+        let canonical = serde_json::to_string(&neutral).expect("re-serialises");
+        assert_eq!(canonical, old, "the canonical bytes are identical");
     }
 }

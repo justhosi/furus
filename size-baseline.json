@@ -2,15 +2,15 @@
   "binaries": {
     "furus": {
       "budget": 3000000,
-      "bytes": 1810504
+      "bytes": 1817976
     },
     "furus-gui": {
       "budget": 14000000,
-      "bytes": 12806408
+      "bytes": 12809608
     },
     "furus-helper": {
       "budget": 2500000,
-      "bytes": 2145712
+      "bytes": 2157840
     }
   }
 }

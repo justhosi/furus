@@ -40,3 +40,5 @@ pub mod split;
 /// Windows To Go tweaks: offline SAN policy and disabled recovery, host-side.
 pub mod to_go;
 pub mod wim;
+/// Windows User Experience (S37): validation of the unattend choices.
+pub mod wue;

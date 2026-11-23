@@ -566,6 +566,7 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             show_all: options.show_all,
             confirmed_serial: options.confirmed_serial.clone(),
             msdos_dir,
+            windows_customization: None,
         },
         steps,
         confirm: String::new(),

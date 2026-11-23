@@ -385,6 +385,7 @@ fn plan_for(
             show_all: false,
             confirmed_serial: None,
             msdos_dir: None,
+            windows_customization: None,
         },
         steps: vec![
             Step::Wipe,

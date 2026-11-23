@@ -572,6 +572,7 @@ mod tests {
                 show_all: false,
                 confirmed_serial: None,
                 msdos_dir: None,
+                windows_customization: None,
             },
             steps: vec![crate::Step::Wipe],
             confirm: String::new(),
