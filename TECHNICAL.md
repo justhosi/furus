@@ -2967,3 +2967,87 @@ Guardrails held: no new crate or dependency, no unsafe code, no new production
 `.expect()` is unchanged), no tag or push, and the untracked user-owned
 `build/` directory was never touched. The full handoff, gotchas and manual
 sign-off checklist are in `docs/handoffs/HANDOFF-S38.md`.
+
+## S39 — ECMA-167 VRS bridge scanner (slice 1/1)
+
+`UdfReader::open()` used to read one fixed 6144-byte region at byte 32768 and
+demand that sector 16 open with `BEA01`. Every real ISO9660+UDF bridge disc
+puts the ISO9660 primary/boot/supplementary/terminator descriptors there
+first, so the first check refused with `struct type 0x01 not 0x00`. The reader
+now scans the volume recognition sequence one 2048-byte sector at a time.
+
+### Bounded scan
+
+Two constants in `udf/reader.rs` own the limit: `VRS_SECTOR_BYTES = 2048` and
+`MAX_VRS_SECTORS = 64`. For `index` in `0..64` the scanner computes
+`offset = 32768 + index * 2048` with checked arithmetic, checks
+`offset + 2048 <= total`, and reads exactly one sector through `read_bytes`.
+That is at most 128 KiB of I/O starting at byte 32768, even on a hostile
+image. Every refusal names the absolute byte offset; identifier bytes are
+sanitised with `device_text` before they reach an error message.
+`short_store_refuses_before_any_parse` still expects `38912`, so the
+out-of-bytes refusal explicitly names the old fixed window `32768..38912`.
+A scan that exhausts all 64 sectors names the part still missing: `BEA01`,
+`NSR02/NSR03` or `TEA01`. The old fixed-window helpers (`check_sector`,
+`check_nsr`, `check_type_byte`, `sector_identifier`, `check_version_byte`,
+`identifier_mismatch`, `RECOGNITION_LEN`) are gone — no dead code remains.
+
+### State machine
+
+Before `BEA01`, identifiers `CD001` (any descriptor type) and `BOOT2` are
+valid leading descriptors and the scan continues. `type 0x00`, `BEA01`,
+`version 0x01` enters the Extended Area. A bad *first* sector still produces
+the old descriptive refusal naming its type, identifier or version, so
+corrupt pure-UDF images are unchanged. Later unknown leading sectors are
+skipped within the bound: on a bridge those bytes are the ISO root directory,
+payload and boot catalog, not UDF descriptors.
+
+Inside the Extended Area every sector must have type `0x00` and version
+`0x01`. One `NSR02` or `NSR03` is recorded (a second one is refused);
+`BOOT2` is legal and ignored; `TEA01` ends the sequence and returns the
+recorded NSR. `TEA01` without a prior NSR, an unexpected identifier, or a
+wrong type/version refuses with the bytes found and their absolute offset.
+Both NSR revisions remain accepted, matching the reader-side inference from
+S15; the writer validator is a different contract.
+
+### Why the other two VRS sites are unchanged
+
+`git grep '32768\|BEA01\|RECOGNITION_AT' crates/furus-core/src/` found no
+second *read* path that rejects bridge ISOs. `fs/udf.rs` is the pure-UDF
+writer/format validator: it checks freshly made `mkudffs` output against the
+pinned `NSR03` revision and is intentionally strict, so it was left alone.
+`fsprobe.rs` only inspects the image prefix (BEA01/NSR0 in descriptors
+16..=23) to decide whether to try the UDF reader; it does not reject a
+leading `CD001`, so it was left alone too. The `32768` occurrences in
+`copy/source.rs` and `pipeline/write.rs` are test fixture builders, not
+production readers.
+
+### Fixture adaptation
+
+`BridgeVolume` in `test_support.rs` used to intercept a single 6144-byte read
+at byte 32768. With one-sector reads the ISO reader and the UDF scanner ask
+for identically shaped reads, so the fixture now composes the whole 64-sector
+window from the ISO image bytes and writes `BEA01`/`NSR03`/`TEA01` into free
+sectors 40..42 — past the ISO descriptors, El Torito catalog, stub root and
+README. Reads inside the window are answered from the composed buffer; all
+other reads still come from the ISO image. The ISO view is byte-identical
+except at those three free sectors, so the S38 bridge report and copy tests
+keep their original ISO label, boot flags and stub tree while actually
+exercising the new scanner path. This is `#[cfg(test)]`-only; production
+code knows nothing about the dual view.
+
+### Acceptance evidence
+
+Seven new `udf::reader` tests cover the three-leading-`CD001` bridge (open,
+NSR, listing and file read), `BOOT2` inside the Extended Area, unknown
+leading-sector skipping, missing `TEA01`, missing NSR, duplicate NSR and the
+64-sector bound. Pure-UDF tests (`nsr02_opens_too`,
+`bad_recognition_identifier_refuses`, `short_store_refuses_before_any_parse`)
+pass unchanged. Full workspace: 2023 passed / 0 failed / 29 ignored = 2052
+(S38 floor 2045). `cargo xtask qa` and `cargo xtask dist` are green;
+`cargo xtask ci` passed fmt, clippy, test, assets, parity, contract and size,
+then failed only at `cargo deny check` because the sandbox cannot resolve
+`github.com` to fetch the RustSec advisory database. Measured sizes
+1,846,888 / 2,181,728 / 12,856,456 B are within the 4,096-byte allowance, so
+`size-baseline.json` was not refreshed. See
+`docs/handoffs/HANDOFF-S39.md` for the full handoff.

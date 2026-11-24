@@ -28,7 +28,10 @@
 //! `NSR02` images would turn away every `--udfrev=0x0150` volume for no
 //! structural reason, so the recognition mirror below accepts both while
 //! keeping every other byte check identical to
-//! [`recognition`](crate::fs::udf::recognition)).
+//! [`recognition`](crate::fs::udf::recognition)). S39 extends that mirror
+//! to ISO9660+UDF bridge discs: leading `CD001` descriptors are skipped,
+//! the Extended Area is scanned sector by sector, and the whole scan is
+//! capped at 128 KiB.
 
 use std::fmt;
 
@@ -48,11 +51,14 @@ use crate::udf::file;
 use crate::udf::read_bytes;
 use crate::udf::unicode;
 
-/// Absolute byte offset of the volume recognition sequence: three
-/// consecutive 2048-byte sectors, identical for both block sizes.
+/// Absolute byte offset of the volume recognition sequence: the scan
+/// starts here on both block sizes (S39).
 const RECOGNITION_AT: u64 = 32768;
-/// Length of the recognition region in bytes.
-const RECOGNITION_LEN: u64 = 3 * 2048;
+/// Size of one ECMA-167 volume-recognition sector.
+const VRS_SECTOR_BYTES: u64 = 2048;
+/// Hard ceiling on sectors scanned from [`RECOGNITION_AT`]: 128 KiB of
+/// bounded I/O on a hostile image, including leading ISO9660 descriptors.
+const MAX_VRS_SECTORS: usize = 64;
 
 /// One directory entry: the decoded name, the directory flag, the ICB
 /// slice 2 needs to read the entry's content, plus the decoded symlink
@@ -871,122 +877,158 @@ fn short_name(name: &str) -> String {
     out
 }
 
-/// Verify the volume recognition sequence at absolute bytes 32768..38912:
-/// three 2048-byte sectors opening with struct type `0x00`, identifiers
-/// `BEA01`/`NSR02`-or-`NSR03`/`TEA01` and struct version `0x01`. Every
-/// check mirrors [`recognition`](crate::fs::udf::recognition) except the
-/// middle identifier, which accepts both revisions (see the module
-/// header). Refusals name the absolute offsets and the bytes found.
+/// The part of the BEA01 -> NSR -> TEA01 chain a finished scan still lacked,
+/// used by every refusal so the message says what actually went missing.
+fn missing_vrs_part(bea_seen: bool, nsr: Option<Nsr>) -> &'static str {
+    if !bea_seen {
+        "BEA01"
+    } else if nsr.is_none() {
+        "NSR02/NSR03"
+    } else {
+        "TEA01"
+    }
+}
+
+/// Scan the ECMA-167 volume recognition sequence from
+/// [`RECOGNITION_AT`] one 2048-byte sector at a time (S39). On an
+/// ISO9660+UDF bridge the first sectors hold ISO9660 descriptors
+/// (`CD001`, optionally `BOOT2`), so sectors before the Extended Area
+/// are tolerated: a bad first sector still refuses with the old
+/// descriptive error, later unknown sectors are skipped. Inside the
+/// Extended Area the chain is strict — type `0x00`, version `0x01`,
+/// one NSR (`NSR02` or `NSR03`), optional `BOOT2`, then `TEA01`.
+/// The scan is bounded by [`MAX_VRS_SECTORS`] and every read is checked
+/// against `total`; refusals name absolute byte offsets and sanitised
+/// identifier bytes.
 fn read_nsr(volume: &dyn Volume, total: u64) -> Result<Nsr> {
-    let region = read_bytes(
-        volume,
-        RECOGNITION_AT,
-        RECOGNITION_LEN,
-        total,
-        "UDF recognition",
-    )?;
-    check_sector(&region, 0, "BEA01")?;
-    let nsr = check_nsr(&region)?;
-    check_sector(&region, 2, "TEA01")?;
-    Ok(nsr)
-}
+    let mut bea_seen = false;
+    let mut nsr: Option<Nsr> = None;
+    for index in 0..MAX_VRS_SECTORS {
+        let base = u64::try_from(index)
+            .ok()
+            .and_then(|value| value.checked_mul(VRS_SECTOR_BYTES))
+            .ok_or_else(|| {
+                CoreError::invalid("UDF recognition sector index overflows the byte arithmetic")
+            })?;
+        let offset = RECOGNITION_AT.checked_add(base).ok_or_else(|| {
+            CoreError::invalid("UDF recognition sector offset overflows the byte arithmetic")
+        })?;
+        let end = offset.checked_add(VRS_SECTOR_BYTES).ok_or_else(|| {
+            CoreError::invalid("UDF recognition sector end overflows the byte arithmetic")
+        })?;
+        if end > total {
+            return Err(CoreError::invalid(format!(
+                "UDF recognition scan at byte {offset} runs past the {total} byte volume end: \
+                 the recognition region at bytes 32768..38912 is incomplete (legacy fixed \
+                 window; the bounded scan allows up to {MAX_VRS_SECTORS} sectors of \
+                 {VRS_SECTOR_BYTES} bytes), so {} was not found",
+                missing_vrs_part(bea_seen, nsr)
+            )));
+        }
+        let sector = read_bytes(
+            volume,
+            offset,
+            VRS_SECTOR_BYTES,
+            total,
+            "UDF recognition sector",
+        )?;
+        let header = sector.get(..7).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "the UDF recognition sector at byte {offset} ends before its 7-byte header"
+            ))
+        })?;
+        let kind = header[0];
+        let identifier = device_text(&String::from_utf8_lossy(&header[1..6]));
+        let version = header[6];
 
-/// Check one recognition sector's type byte, ASCII identifier and version
-/// byte: sector `index` (0 or 2) starts at absolute byte
-/// `32768 + index * 2048`.
-fn check_sector(region: &[u8], index: usize, expected: &str) -> Result<()> {
-    let base = index.saturating_mul(2048);
-    let start = (RECOGNITION_AT as usize).saturating_add(base);
-    check_type_byte(region, base, start)?;
-    let identifier = sector_identifier(region, base, start)?;
-    if identifier != expected {
-        return Err(identifier_mismatch(start, &identifier, expected));
-    }
-    check_version_byte(region, base, start)?;
-    Ok(())
-}
+        if !bea_seen {
+            // ISO9660 PVD/boot/terminator descriptors (and ECMA-167
+            // boot descriptors) are legal before BEA01 on a bridge.
+            if identifier == "CD001" || identifier == "BOOT2" {
+                continue;
+            }
+            if kind == 0x00 && identifier == "BEA01" && version == 0x01 {
+                bea_seen = true;
+                continue;
+            }
+            if index == 0 {
+                // Keep the pure-UDF refusal descriptive: the very first
+                // sector must still be a well-formed BEA01.
+                if kind != 0x00 {
+                    return Err(CoreError::invalid(format!(
+                        "the UDF recognition sector at byte {offset} has struct type \
+                         0x{kind:02X} not 0x00: byte {offset} must read 0x00"
+                    )));
+                }
+                if identifier != "BEA01" {
+                    return Err(CoreError::invalid(format!(
+                        "the UDF recognition sector at byte {offset} reads `{identifier}` not \
+                         `BEA01`: bytes {}..{} must read the BEA01 identifier",
+                        offset + 1,
+                        offset + 6
+                    )));
+                }
+                return Err(CoreError::invalid(format!(
+                    "the UDF recognition sector at byte {offset} has struct version \
+                     0x{version:02X} not 0x01: byte {} must read 0x01",
+                    offset + 6
+                )));
+            }
+            // Later leading bytes belong to the ISO tree (root, payload,
+            // boot catalog); skip them within the bounded window.
+            continue;
+        }
 
-/// Check the middle recognition sector (absolute byte 34816): the type
-/// and version bytes read like every sector, while the identifier may be
-/// either revision's NSR — `NSR03` or `NSR02` — and anything else refuses
-/// naming the expected identifiers.
-fn check_nsr(region: &[u8]) -> Result<Nsr> {
-    let base = 2048;
-    let start = (RECOGNITION_AT as usize).saturating_add(base);
-    check_type_byte(region, base, start)?;
-    let identifier = sector_identifier(region, base, start)?;
-    if identifier == Nsr::Nsr03.as_str() {
-        check_version_byte(region, base, start)?;
-        return Ok(Nsr::Nsr03);
-    }
-    if identifier == Nsr::Nsr02.as_str() {
-        check_version_byte(region, base, start)?;
-        return Ok(Nsr::Nsr02);
+        let found = format!(
+            "struct type 0x{kind:02X}, identifier `{identifier}`, struct version 0x{version:02X} \
+             at byte {offset}"
+        );
+        if kind != 0x00 || version != 0x01 {
+            return Err(CoreError::invalid(format!(
+                "the UDF recognition sector at byte {offset} has {found}: Extended Area \
+                 descriptors must have struct type 0x00 and struct version 0x01"
+            )));
+        }
+        match identifier.as_str() {
+            "NSR02" | "NSR03" => {
+                let record = if identifier == "NSR02" {
+                    Nsr::Nsr02
+                } else {
+                    Nsr::Nsr03
+                };
+                if let Some(previous) = nsr {
+                    return Err(CoreError::invalid(format!(
+                        "the UDF recognition sector at byte {offset} repeats the NSR descriptor \
+                         ({identifier} after {}): {found}; only one NSR is allowed",
+                        previous.as_str()
+                    )));
+                }
+                nsr = Some(record);
+            }
+            "BOOT2" => {}
+            "TEA01" => {
+                return nsr.ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "the UDF recognition sequence at byte {offset} ended with TEA01 before \
+                         NSR02/NSR03: no NSR descriptor was recorded in the Extended Area"
+                    ))
+                });
+            }
+            _ => {
+                return Err(CoreError::invalid(format!(
+                    "the UDF recognition sector at byte {offset} has {found}: Extended Area \
+                     descriptors must be NSR02, NSR03, BOOT2 or TEA01"
+                )));
+            }
+        }
     }
     Err(CoreError::invalid(format!(
-        "the UDF recognition sector at byte {start} reads `{identifier}` not `NSR03` or \
-         `NSR02`: bytes {}..{} must read an NSR identifier",
-        start + 1,
-        start + 6,
+        "UDF recognition scan of at most {MAX_VRS_SECTORS} sectors from byte {RECOGNITION_AT} \
+         to byte {} ended without a complete BEA01 -> NSR02/NSR03 -> TEA01 sequence: {} \
+         was not found",
+        RECOGNITION_AT + MAX_VRS_SECTORS as u64 * VRS_SECTOR_BYTES,
+        missing_vrs_part(bea_seen, nsr)
     )))
-}
-
-/// Byte 0 of the sector at region offset `base` (absolute `start`) is the
-/// struct type `0x00`.
-fn check_type_byte(region: &[u8], base: usize, start: usize) -> Result<()> {
-    let found = region.get(base).copied().ok_or_else(|| {
-        CoreError::invalid(format!(
-            "the UDF recognition region ends before the struct type byte at byte {start}"
-        ))
-    })?;
-    if found != 0x00 {
-        return Err(CoreError::invalid(format!(
-            "the UDF recognition sector at byte {start} has struct type 0x{found:02X} \
-              not 0x00: byte {start} must read 0x00"
-        )));
-    }
-    Ok(())
-}
-
-/// Bytes 1..6 of the sector at region offset `base` as sanitised text.
-fn sector_identifier(region: &[u8], base: usize, start: usize) -> Result<String> {
-    let bytes = region.get(base + 1..base + 6).ok_or_else(|| {
-        CoreError::invalid(format!(
-            "the UDF recognition region ends before the identifier bytes {}..{} of the \
-             sector at byte {start}",
-            start + 1,
-            start + 6,
-        ))
-    })?;
-    Ok(device_text(&String::from_utf8_lossy(bytes)))
-}
-
-/// Byte 6 of the sector at region offset `base` (absolute `start`) is the
-/// struct version `0x01`.
-fn check_version_byte(region: &[u8], base: usize, start: usize) -> Result<()> {
-    let at = start.saturating_add(6);
-    let found = region.get(base + 6).copied().ok_or_else(|| {
-        CoreError::invalid(format!(
-            "the UDF recognition region ends before the struct version byte at byte {at}"
-        ))
-    })?;
-    if found != 0x01 {
-        return Err(CoreError::invalid(format!(
-            "the UDF recognition sector at byte {start} has struct version 0x{found:02X} \
-              not 0x01: byte {at} must read 0x01"
-        )));
-    }
-    Ok(())
-}
-
-/// Refusal for a recognition sector whose identifier is not `expected`.
-fn identifier_mismatch(start: usize, found: &str, expected: &str) -> CoreError {
-    CoreError::invalid(format!(
-        "the UDF recognition sector at byte {start} reads `{found}` not `{expected}`: \
-          bytes {}..{} must read the {expected} identifier",
-        start + 1,
-        start + 6,
-    ))
 }
 
 #[cfg(test)]
@@ -1270,6 +1312,153 @@ mod tests {
         let volume = VecVolume::new(100, 512).expect("100 bytes fit");
         let error = UdfReader::open(Box::new(volume)).expect_err("100 bytes refuse");
         let text = error.to_string();
+        assert!(text.contains("38912"), "{text}");
+    }
+
+    /// One 2048-byte sector per `(type, identifier, version)` triple,
+    /// starting at the recognition offset. Used for both leading ISO
+    /// descriptors and the Extended Area chain.
+    fn vrs_region(descriptors: &[(u8, &[u8; 5], u8)]) -> Vec<u8> {
+        let mut region = vec![0u8; descriptors.len() * VRS_SECTOR_BYTES as usize];
+        for (index, (kind, identifier, version)) in descriptors.iter().enumerate() {
+            let base = index * VRS_SECTOR_BYTES as usize;
+            region[base] = *kind;
+            region[base + 1..base + 6].copy_from_slice(*identifier);
+            region[base + 6] = *version;
+        }
+        region
+    }
+
+    /// Full UDF tree plus the given VRS region written at byte 32768.
+    fn bridge_volume_with(region: &[u8]) -> VecVolume {
+        let mut volume = full_volume_with(
+            &file_root(),
+            &[(PART_AT + 11, ext_typed_entry(11, b"hello udf", 5))],
+        );
+        volume
+            .write_all_at(RECOGNITION_AT, region)
+            .expect("the bridge VRS region fits");
+        volume
+    }
+
+    #[test]
+    fn bridge_recognition_after_leading_cd001_opens_and_reads() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0x00, b"CD001", 1),
+            (0xFF, b"CD001", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"NSR03", 1),
+            (0x00, b"TEA01", 1),
+        ]);
+        let reader = UdfReader::open(Box::new(bridge_volume_with(&region)))
+            .expect("a bridge with three leading CD001 sectors opens");
+        assert_eq!(reader.nsr(), Nsr::Nsr03);
+        let entries = reader
+            .read_dir(&reader.root())
+            .expect("the bridge root lists");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "f");
+        assert_eq!(
+            reader.read_file(&entries[0]).expect("f reads"),
+            b"hello udf"
+        );
+    }
+
+    #[test]
+    fn bridge_recognition_with_boot2_in_the_extended_area_opens() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0xFF, b"CD001", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"BOOT2", 1),
+            (0x00, b"NSR02", 1),
+            (0x00, b"TEA01", 1),
+        ]);
+        let reader = UdfReader::open(Box::new(bridge_volume_with(&region)))
+            .expect("BOOT2 inside the Extended Area is legal");
+        assert_eq!(reader.nsr(), Nsr::Nsr02);
+    }
+
+    #[test]
+    fn bridge_recognition_skips_unknown_leading_sectors() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0x22, b"ABCD1", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"NSR03", 1),
+            (0x00, b"TEA01", 1),
+        ]);
+        let reader = UdfReader::open(Box::new(bridge_volume_with(&region)))
+            .expect("a non-CD001 sector before BEA01 is skipped");
+        assert_eq!(reader.nsr(), Nsr::Nsr03);
+    }
+
+    #[test]
+    fn bridge_recognition_without_tea01_refuses() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0x00, b"CD001", 1),
+            (0xFF, b"CD001", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"NSR03", 1),
+        ]);
+        let total = RECOGNITION_AT + 5 * VRS_SECTOR_BYTES;
+        let mut volume = VecVolume::new(total, 512).expect("the truncated store fits");
+        volume
+            .write_all_at(RECOGNITION_AT, &region)
+            .expect("the VRS region fits");
+        let error = UdfReader::open(Box::new(volume)).expect_err("no TEA01 refuses");
+        let text = error.to_string();
+        assert!(text.contains("TEA01"), "{text}");
+        assert!(text.contains("38912"), "{text}");
+    }
+
+    #[test]
+    fn bounded_vrs_scan_refuses_when_bea01_is_absent() {
+        let total = RECOGNITION_AT + MAX_VRS_SECTORS as u64 * VRS_SECTOR_BYTES;
+        let mut volume = VecVolume::new(total, 512).expect("the bounded store fits");
+        let mut first = [0u8; VRS_SECTOR_BYTES as usize];
+        first[1..6].copy_from_slice(b"CD001");
+        first[6] = 1;
+        volume
+            .write_all_at(RECOGNITION_AT, &first)
+            .expect("the leading CD001 fits");
+        let error = UdfReader::open(Box::new(volume)).expect_err("no BEA01 refuses");
+        let text = error.to_string();
+        assert!(text.contains("64 sectors"), "{text}");
+        assert!(text.contains("BEA01 was not found"), "{text}");
+        assert!(text.contains("163840"), "{text}");
+    }
+
+    #[test]
+    fn bridge_recognition_without_nsr_refuses() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0x00, b"CD001", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"TEA01", 1),
+        ]);
+        let error = UdfReader::open(Box::new(bridge_volume_with(&region)))
+            .expect_err("TEA01 without an NSR refuses");
+        let text = error.to_string();
+        assert!(text.contains("TEA01 before NSR02/NSR03"), "{text}");
+        assert!(text.contains("38912"), "{text}");
+    }
+
+    #[test]
+    fn bridge_recognition_duplicate_nsr_refuses() {
+        let region = vrs_region(&[
+            (0x01, b"CD001", 1),
+            (0x00, b"BEA01", 1),
+            (0x00, b"NSR03", 1),
+            (0x00, b"NSR02", 1),
+            (0x00, b"TEA01", 1),
+        ]);
+        let error = UdfReader::open(Box::new(bridge_volume_with(&region)))
+            .expect_err("a second NSR refuses");
+        let text = error.to_string();
+        assert!(text.contains("repeats the NSR descriptor"), "{text}");
         assert!(text.contains("38912"), "{text}");
     }
 

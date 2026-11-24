@@ -505,15 +505,27 @@ pub(crate) fn udf_fid(characteristics: u8, lbn: u32, name: &[u8], loc: u32) -> V
 }
 
 /// A dual-view store for the synthetic bridge: the ISO descriptor
-/// sequence and the UDF recognition sequence both claim bytes
-/// 32768..38912. A real bridge disc serves each reader its own
-/// sector view of that overlap; this fixture does the same by
-/// answering the one 6144-byte recognition read from the UDF side
-/// and every other read from the ISO side. Production code knows
+/// sequence and the UDF recognition sequence overlap in the first
+/// sectors at byte 32768. S39's bounded scanner reads that window one
+/// 2048-byte sector at a time, so this fixture composes the whole
+/// 64-sector window from the ISO image with `BEA01`/NSR/`TEA01`
+/// written into free sectors 40..42 (past the ISO descriptors, El
+/// Torito catalog, stub root and README). ISO reads inside the window
+/// see their original bytes; UDF reads see the leading `CD001`
+/// descriptors followed by the extended-area chain. Reads outside the
+/// window still come from the ISO image. Production code knows
 /// nothing about it.
+const VRS_AT: usize = 32768;
+/// Same ceiling as the production scanner: 64 sectors from byte 32768.
+const VRS_SECTORS: usize = 64;
+const VRS_WINDOW: usize = VRS_SECTORS * SECTOR_BYTES;
+/// Window index 24 is absolute sector 40, clear of every ISO fixture
+/// sector the bridge tests read.
+const UDF_VRS_INDEX: usize = 24;
+
 pub(crate) struct BridgeVolume {
     image: VecVolume,
-    recognition: Vec<u8>,
+    vrs: Vec<u8>,
 }
 
 impl Volume for BridgeVolume {
@@ -522,19 +534,28 @@ impl Volume for BridgeVolume {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        const RECOGNITION_AT: u64 = 32768;
-        if offset == RECOGNITION_AT && buf.len() == 3 * UDF_BLOCK as usize {
-            let at = usize::try_from(offset.saturating_sub(RECOGNITION_AT))
+        let at = offset.checked_sub(VRS_AT as u64);
+        let end = at.and_then(|start| {
+            u64::try_from(buf.len())
+                .ok()
+                .and_then(|len| start.checked_add(len))
+        });
+        if let (Some(start), Some(end)) = (at, end)
+            && end <= VRS_WINDOW as u64
+        {
+            let from = usize::try_from(start)
                 .map_err(|_| CoreError::invalid("bridge fixture offset is not addressable"))?;
+            let to = from
+                .checked_add(buf.len())
+                .ok_or_else(|| CoreError::invalid("bridge fixture read length overflows"))?;
             let bytes = self
-                .recognition
-                .get(at..at.saturating_add(buf.len()))
+                .vrs
+                .get(from..to)
                 .ok_or_else(|| CoreError::invalid("bridge recognition window is out of bounds"))?;
             buf.copy_from_slice(bytes);
-            Ok(())
-        } else {
-            self.image.read_exact_at(offset, buf)
+            return Ok(());
         }
+        self.image.read_exact_at(offset, buf)
     }
 
     fn write_all_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<()> {
@@ -543,9 +564,19 @@ impl Volume for BridgeVolume {
 }
 
 pub(crate) fn bridge_volume(bytes: Vec<u8>) -> BridgeVolume {
+    let begin = VRS_AT;
+    let end = begin + VRS_WINDOW;
+    assert!(
+        end <= bytes.len(),
+        "the bridge fixture must cover the VRS window"
+    );
+    let mut vrs = bytes[begin..end].to_vec();
+    let recognition = udf_recognition();
+    let udf_at = UDF_VRS_INDEX * SECTOR_BYTES;
+    vrs[udf_at..udf_at + recognition.len()].copy_from_slice(&recognition);
     BridgeVolume {
         image: memory_volume(&bytes),
-        recognition: udf_recognition(),
+        vrs,
     }
 }
 
