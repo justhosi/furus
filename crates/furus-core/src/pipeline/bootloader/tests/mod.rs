@@ -383,6 +383,7 @@ fn run_refuses_a_non_fat32_filesystem_before_opening() {
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Exfat,
         None,
+        None,
     )
     .expect_err("a non-fat32 plan refuses");
     let text = error.to_string();

@@ -58,6 +58,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use furus_proto::WindowsCustomization;
+
 use super::regf::Hive;
 use super::regf::REG_BINARY;
 use super::regf::REG_DWORD;
@@ -67,6 +69,8 @@ use crate::pipeline::MountedPartition;
 use crate::windows::apply::Applied;
 use crate::windows::bcd;
 use crate::windows::boot_files;
+use crate::windows::wue;
+use crate::windows::wue::TargetMode;
 
 /// The documented "make internal drives offline" SAN policy value.
 pub const SAN_POLICY_OFFLINE: u32 = 4;
@@ -211,6 +215,10 @@ pub struct Request<'a> {
     /// Opt into the 2023-signed `_EX` boot loaders (see
     /// [`boot_files::install`]).
     pub use_2023_bootloaders: bool,
+    /// Windows User Experience choices from the plan (S37, slice 3).
+    /// `None` leaves the applied image untouched; the caller derives
+    /// `use_2023_bootloaders` from the same struct.
+    pub windows_customization: Option<&'a WindowsCustomization>,
 }
 
 /// What one [`install`] laid down: the apply counts plus every boot
@@ -224,6 +232,10 @@ pub struct Installed {
     /// files first, then the BIOS install's, each in the order that
     /// install returned them.
     pub files: Vec<PathBuf>,
+    /// Whether an S37 answer file was written to
+    /// `Windows/Panther/unattend.xml`. This module has no reporter, so
+    /// the caller uses this flag to emit the one Info line.
+    pub unattend_written: bool,
 }
 
 /// Lay a Windows To Go USB onto two already-mounted partitions from an
@@ -250,15 +262,22 @@ pub struct Installed {
 /// 3. [`disable_recovery`] on each store with [`bcd::default_object`].
 /// 4. [`boot_files::install`] the UEFI store (ESP plus `data` as the
 ///    image root), then the BIOS store with the BIOS install.
-/// 5. [`offline_san_policy`] on `<data>/Windows/System32/config/SYSTEM`,
+/// 5. When the request carries Windows User Experience choices, render
+///    their answer file with [`wue::render_unattend_xml`] (Windows To
+///    Go mode) and, when it has content, write it as
+///    `<data>/Windows/Panther/unattend.xml`. Both the `Panther`
+///    directory and the file refuse a symlink without following it.
+///    A CA-2023-only choice renders no XML, so no file is written.
+/// 6. [`offline_san_policy`] on `<data>/Windows/System32/config/SYSTEM`,
 ///    written back atomically (a temporary file in the same directory
 ///    renamed over the original, removed on failure); refuse with
 ///    [`CoreError::InvalidInput`] naming the path when the hive is
 ///    absent. A symlink at the hive path refuses without being
 ///    followed, on the read and on the write back alike: a crafted
 ///    WIM could otherwise redirect either outside the mount roots.
-/// 6. Return the apply counts plus the union of placed files (UEFI
-///    then BIOS, in the order the installs return them).
+/// 7. Return the apply counts plus the union of placed files (UEFI
+///    then BIOS, in the order the installs return them) and whether
+///    the answer file landed, so the caller can log it.
 ///
 /// Partial failure leaves partial writes: a failure after a step
 /// leaves the earlier steps' writes on the target — there is no
@@ -346,7 +365,21 @@ pub fn install(
         &bios_store,
         request.use_2023_bootloaders,
     )?;
-    // 5. The SAN policy on the applied SYSTEM hive, staged beside
+    // 5. Windows User Experience answer file. Plan carries no image
+    // architecture, so WUE defaults to amd64 (the same fallback the
+    // generator itself applies). None, or a CA-2023-only choice that
+    // renders no XML, leaves the image exactly as before.
+    let unattend_written = match request.windows_customization {
+        Some(cfg) => match wue::render_unattend_xml(cfg, TargetMode::WindowsToGo, "amd64")? {
+            Some(xml) => {
+                write_unattend_xml(&data_root, &xml)?;
+                true
+            }
+            None => false,
+        },
+        None => false,
+    };
+    // 6. The SAN policy on the applied SYSTEM hive, staged beside
     // the original and renamed over it. Both the read and the write
     // back refuse a symlink without following it (see above).
     let system_path = data_root.join("Windows/System32/config/SYSTEM");
@@ -363,20 +396,40 @@ pub fn install(
     };
     let patched = offline_san_policy(&system)?;
     replace_system_hive(&system_path, &patched)?;
-    // 6. The apply counts plus both placements, UEFI then BIOS.
+    // 7. The apply counts plus both placements, UEFI then BIOS.
     let mut files = uefi.files;
     files.extend(bios.files);
-    Ok(Installed { applied, files })
+    Ok(Installed {
+        applied,
+        files,
+        unattend_written,
+    })
+}
+
+/// Write the rendered answer file under `data_root`, refusing a symlink
+/// at both the `Windows/Panther` directory and the final file so a
+/// crafted image cannot redirect the write outside the mount. The
+/// directory is created only after both checks, and the file write is
+/// a plain `std::fs::write` — overwriting an existing regular file is
+/// intentional (re-running an install writes the same path).
+fn write_unattend_xml(data_root: &Path, xml: &str) -> Result<()> {
+    let panther = data_root.join("Windows/Panther");
+    refuse_symlink(&panther, "write", "the Panther directory")?;
+    let path = panther.join("unattend.xml");
+    refuse_symlink(&path, "write", "the unattend file")?;
+    std::fs::create_dir_all(&panther).map_err(|error| CoreError::io(&panther, error))?;
+    std::fs::write(&path, xml.as_bytes()).map_err(|error| CoreError::io(&path, error))
 }
 
 /// Refuse when `path` is a symlink, naming the path: `verb` is
-/// `"read"` or `"write"` and `what` names the hive (`"the BCD
-/// template"`, `"the SYSTEM hive"`). The check uses
+/// `"read"` or `"write"` and `what` names the target (`"the BCD
+/// template"`, `"the SYSTEM hive"`, `"the Panther directory"` or
+/// `"the unattend file"`). The check uses
 /// [`std::fs::symlink_metadata`] so the link is never followed — a
-/// crafted WIM can restore either hive as a symlink to a host path,
-/// and following it would read or write outside the mount roots. A
-/// missing path is not a symlink: `Ok` lets the caller report the
-/// absent file its own way.
+/// crafted WIM can restore any of these paths as a symlink to a host
+/// path, and following it would read or write outside the mount
+/// roots. A missing path is not a symlink: `Ok` lets the caller
+/// report the absent file its own way.
 fn refuse_symlink(path: &Path, verb: &str, what: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::invalid(format!(
@@ -1033,6 +1086,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let applied = Applied { bytes: 0, files: 0 };
         let err = install(&mut data, &mut esp, &request, applied)
@@ -1213,6 +1267,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let template_path = data_path.join("Windows/System32/config/BCD-Template");
         // Pre-populate the data mount with the applied tree so the BCD-template
@@ -1305,6 +1360,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let system_path = data_path.join("Windows/System32/config/SYSTEM");
         // Pre-populate the data mount with the applied tree so the SYSTEM hive
@@ -1383,6 +1439,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let template_path = data_path.join("Windows/System32/config/BCD-Template");
         let err = install(
@@ -1449,6 +1506,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let system_path = data_path.join("Windows/System32/config/SYSTEM");
         // Pre-populate the data mount with the applied tree so the SYSTEM hive
@@ -1553,6 +1611,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         install(
             &mut data,
@@ -1587,6 +1646,158 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Seed two mounts with a minimal applied Windows image: a valid
+    /// BCD template and SYSTEM hive plus the standard boot sources.
+    /// No WIM apply is needed — `install` only reads what is already
+    /// mounted — so these tests need no host backend.
+    fn seeded_windows_tree(root: &std::path::Path) -> (PathBuf, PathBuf) {
+        let data = root.join("data");
+        let esp = root.join("esp");
+        let config = data.join("Windows/System32/config");
+        std::fs::create_dir_all(&config).expect("config dir must create");
+        std::fs::write(config.join("BCD-Template"), template_fixture())
+            .expect("template must write");
+        std::fs::write(
+            config.join("SYSTEM"),
+            system_fixture_with_sanpolicy(SAN_POLICY_OFFLINE),
+        )
+        .expect("system hive must write");
+        let efi = data.join("Windows/Boot/EFI");
+        let pcat = data.join("Windows/Boot/PCAT");
+        std::fs::create_dir_all(&efi).expect("efi dir must create");
+        std::fs::create_dir_all(&pcat).expect("pcat dir must create");
+        std::fs::write(efi.join("bootmgfw.efi"), b"standard-efi-loader")
+            .expect("efi loader must write");
+        std::fs::write(pcat.join("bootmgr"), b"standard-bios-loader")
+            .expect("bios loader must write");
+        std::fs::write(pcat.join("boot.sdi"), b"boot sdi").expect("boot.sdi must write");
+        std::fs::create_dir_all(&esp).expect("esp must create");
+        (data, esp)
+    }
+
+    /// An XML-driven WUE choice makes `install` write the answer file
+    /// under the applied image's `Windows/Panther`, and the flag on the
+    /// result lets the caller log exactly one line for it.
+    #[test]
+    fn install_writes_unattend_xml_when_wue_has_an_xml_option() {
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let (data, esp) = seeded_windows_tree(root.path());
+        let cfg = WindowsCustomization {
+            local_account_username: Some("alice".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let mut data_mount = FakeMount::new(data.clone(), u64::MAX);
+        let mut esp_mount = FakeMount::new(esp, u64::MAX);
+        let request = Request {
+            identity: test_identity(),
+            esp_identity: test_identity(),
+            description: None,
+            use_2023_bootloaders: false,
+            windows_customization: Some(&cfg),
+        };
+        let installed = install(
+            &mut data_mount,
+            &mut esp_mount,
+            &request,
+            Applied { bytes: 0, files: 0 },
+        )
+        .expect("install must succeed");
+        assert!(installed.unattend_written, "the caller must be told to log");
+        let xml = std::fs::read(data.join("Windows/Panther/unattend.xml"))
+            .expect("the answer file must land under the data mount");
+        let xml = String::from_utf8(xml).expect("generated XML is UTF-8");
+        assert!(xml.contains("<Name>alice</Name>"), "{xml}");
+        assert!(
+            xml.contains("processorArchitecture=\"amd64\""),
+            "the WUE default architecture is amd64: {xml}"
+        );
+        assert!(
+            !xml.contains("pass=\"windowsPE\""),
+            "Windows To Go skips the LabConfig pass: {xml}"
+        );
+    }
+
+    /// With no WUE choices the applied image is untouched: no
+    /// `Panther` directory, no answer file, and a false result flag.
+    #[test]
+    fn install_without_wue_writes_no_unattend_xml() {
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let (data, esp) = seeded_windows_tree(root.path());
+        let mut data_mount = FakeMount::new(data.clone(), u64::MAX);
+        let mut esp_mount = FakeMount::new(esp, u64::MAX);
+        let request = Request {
+            identity: test_identity(),
+            esp_identity: test_identity(),
+            description: None,
+            use_2023_bootloaders: false,
+            windows_customization: None,
+        };
+        let installed = install(
+            &mut data_mount,
+            &mut esp_mount,
+            &request,
+            Applied { bytes: 0, files: 0 },
+        )
+        .expect("install must succeed");
+        assert!(!installed.unattend_written, "no WUE means no answer file");
+        assert!(
+            !data.join("Windows/Panther").exists(),
+            "no Panther directory is invented"
+        );
+    }
+
+    /// The CA-2023 flag rides on the same WUE struct but is a boot-file
+    /// decision: with `_EX` sources present they win on both stores,
+    /// while the generator still emits no answer file on its own.
+    #[test]
+    fn install_selects_ex_boot_files_when_ca_2023_is_requested() {
+        const EFI_LOADER_EX: &[u8] = b"fake-bootmgfw-ex-2023-signed";
+        const BIOS_LOADER_EX: &[u8] = b"fake-bootmgr-ex-bios";
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let (data, esp) = seeded_windows_tree(root.path());
+        let boot = data.join("Windows/Boot");
+        let efi_ex = boot.join("EFI_EX");
+        let pcat_ex = boot.join("PCAT_EX");
+        std::fs::create_dir_all(&efi_ex).expect("EFI_EX dir must create");
+        std::fs::create_dir_all(&pcat_ex).expect("PCAT_EX dir must create");
+        std::fs::write(efi_ex.join("bootmgfw_EX.efi"), EFI_LOADER_EX)
+            .expect("_EX efi loader must write");
+        std::fs::write(pcat_ex.join("bootmgr_EX"), BIOS_LOADER_EX)
+            .expect("_EX bios loader must write");
+        let cfg = WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        let mut data_mount = FakeMount::new(data.clone(), u64::MAX);
+        let mut esp_mount = FakeMount::new(esp.clone(), u64::MAX);
+        let request = Request {
+            identity: test_identity(),
+            esp_identity: test_identity(),
+            description: None,
+            use_2023_bootloaders: true,
+            windows_customization: Some(&cfg),
+        };
+        let installed = install(
+            &mut data_mount,
+            &mut esp_mount,
+            &request,
+            Applied { bytes: 0, files: 0 },
+        )
+        .expect("install must succeed");
+        assert!(!installed.unattend_written, "CA-2023 alone renders no XML");
+        assert_eq!(
+            std::fs::read(esp.join("EFI/Microsoft/Boot/bootmgfw.efi"))
+                .expect("uefi loader must land"),
+            EFI_LOADER_EX,
+            "the 2023-signed uefi loader must win"
+        );
+        assert_eq!(
+            std::fs::read(data.join("bootmgr")).expect("bios loader must land"),
+            BIOS_LOADER_EX,
+            "the 2023-signed bios loader must win"
+        );
     }
 
     /// Copy a directory tree (regular files and subdirectories only).
@@ -1669,6 +1880,7 @@ mod tests {
             esp_identity: test_identity(),
             description: None,
             use_2023_bootloaders: false,
+            windows_customization: None,
         };
         let loader_bytes = std::fs::read(&loader_source).expect("real loader must read");
         // Pre-populate the data mount with the applied tree so the BCD-template,

@@ -17,6 +17,7 @@ fn run_none_reports_and_writes_nothing() {
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Fat32,
         None,
+        None,
     )
     .expect("none always runs");
     assert_eq!(partitions.get(), 0, "the partition never opens");
@@ -41,6 +42,7 @@ fn run_wired_modes_reach_the_image() {
             &mode,
             &image_ref("missing.iso", furus_proto::ImageKind::Iso),
             &furus_proto::Filesystem::Fat32,
+            None,
             None,
         )
         .expect_err("a missing image refuses");
@@ -73,6 +75,7 @@ fn run_uefi_ntfs_writes_the_image_and_reports_both_lines() {
         &BootloaderMode::UefiNtfs,
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
     )
     .expect("the run lands");
@@ -135,6 +138,7 @@ fn run_uefi_ntfs_refuses_fat32_before_any_write() {
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Fat32,
         None,
+        None,
     )
     .expect_err("a fat32 plan refuses");
     let text = error.to_string();
@@ -167,6 +171,7 @@ fn run_uefi_ntfs_without_a_table_refuses() {
         &BootloaderMode::UefiNtfs,
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
     )
     .expect_err("a table-less run refuses");

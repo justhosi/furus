@@ -2354,3 +2354,110 @@ International-Core and Shell-Setup — matching real unattend.xml, where
 the attribute belongs on the component rather than on the individual
 `wcm:action` child. Tests pin the count of such attributes (four for a
 fully populated cfg) and assert the unwanted architecture never appears.
+
+## S37 — Windows User Experience (slice 3/6: pipeline wiring)
+
+Slice 3 connects the slice-2 generator to the two Windows write paths.
+It stays inside `furus-core`: no CLI flag, no GUI control and no schema
+change. When `Plan.options.windows_customization` is `None`, every code
+path behaves exactly as before this slice — no file, no log line, no
+different boot files.
+
+### Data flow: Plan → run_step → write/bootloader → render_unattend_xml
+
+`pipeline::run_step` passes `plan.options.windows_customization.as_ref()`
+as the extra last argument to **both** `write::run` and
+`bootloader::run`, exactly the way `msdos_dir` already rides along:
+
+* **Standard install (`WriteMode::Copy`)** — `write::run` threads the
+  borrow through `run_copy` to `run_copy_mounted`. After a successful
+  tree walk and *before* `mounted.release()`, `apply_windows_customization`
+  calls `crate::windows::wue::render_unattend_xml` with
+  `TargetMode::StandardInstall`. `Some(xml)` is written to
+  `<mount root>/autounattend.xml` and reported with one info line
+  (`windows: wrote /autounattend.xml`); `None` writes nothing.
+* **Windows To Go (`BootloaderMode::Windows`)** — `bootloader::run`
+  passes the borrow to `run_windows`, which puts it on
+  `crate::windows::to_go::Request` beside the existing description
+  borrow. `to_go::install` renders with `TargetMode::WindowsToGo`,
+  creates `<data>/Windows/Panther`, and writes `unattend.xml` there.
+  That module deliberately has no `Reporter`, so the new
+  `Installed.unattend_written: bool` carries the result back to
+  `run_windows`, which emits `windows: wrote Windows/Panther/unattend.xml`
+  after both mount releases succeed. The same field also replaces the
+  previously hardcoded `use_2023_bootloaders: false`, so the `_EX`
+  selection in `boot_files` now follows the plan.
+
+The generator is the single source of XML in both modes: the pipeline
+never builds answer-file text itself, and its validation errors
+(`CoreError::InvalidInput`) propagate as step failures via `?`.
+
+### Why the architecture argument is `"amd64"`
+
+Neither `Plan` nor the copy/bootloader execution context carries an
+image architecture. The generator itself normalises anything other
+than `"arm64"` to `"amd64"`, so passing the literal `"amd64"` is the
+same fallback it would apply on its own and keeps both paths
+deterministic. If a future slice discovers the architecture from the
+inspected WIM/ISO, it can pass `"arm64"` here without touching the
+generator. Tests assert that generated WUE answer files carry
+`processorArchitecture="amd64"` in both pipelines.
+
+### Symlink safety
+
+Every new write happens on a mounted, attacker-influenced tree, so a
+crafted image cannot be allowed to redirect it outside the mount:
+
+* `to_go::write_unattend_xml` refuses a symlink at both the
+  `Windows/Panther` directory and `Windows/Panther/unattend.xml`
+  before `create_dir_all`/`write`, using the module's existing
+  `symlink_metadata`-based `refuse_symlink` helper.
+* `write::refuse_wue_symlink` does the same for `autounattend.xml` and
+  for the `efi`, `efi/boot` and `efi/boot/bootx64.efi` destination
+  paths. Candidate `_EX` loaders are checked with `symlink_metadata`
+  too; a symlinked candidate is **skipped**, never followed.
+* I/O failures become `CoreError::io` naming the path; a symlink
+  refusal is `CoreError::InvalidInput`.
+
+### Release order and the CA-2023 loader swap
+
+The copy arm's release rule is unchanged: after a good walk the mount
+is released only once the WUE work succeeded, so writing to a real
+mount cannot race its unmount. A WUE failure releases through the same
+`release_after_failure` helper as a failed walk (the WUE error wins,
+a release failure only warns); a walk error still takes the old path.
+`bootloader::run_windows` releases both mounts inside its closure and
+logs the To Go answer file only after the release succeeded.
+
+When `use_ca_2023_bootloaders` is set on a Standard Copy plan, three
+relative paths are tried in a fixed order —
+`efi/microsoft/boot/bootmgfw_ex.efi`,
+`EFI/MICROSOFT/BOOT/BOOTMGFW_EX.EFI`, then
+`Windows/Boot/EFI_EX/bootmgfw_EX.efi`. The first regular file wins and
+is copied over `efi/boot/bootx64.efi` with an info line naming the
+candidate; if none exists, exactly one warn line says the ISO has no
+CA 2023 `_EX` loader and the standard loader is kept. This is a
+boot-file decision only: it never triggers XML by itself and never
+deletes the original file.
+
+### Tests and call sites
+
+All compiler-flagged call sites were updated with `None` (or the
+equivalent default): direct `write::run` and `run_copy_mounted` calls
+in `write.rs` tests, `bootloader::run` calls in the bootloader test
+modules, and every `to_go::Request` literal. New tests cover a
+Standard Copy plan with WUE enabled versus `None`, the CA-2023 swap
+and its warn path, and `to_go::install` writing (or not writing) the
+Panther answer file plus `_EX` boot-file selection when the sources
+are present. They reuse the existing `CopyOpener`/`FakeMount` helpers
+and hand-built hives; no new harness, crate or process-environment
+mutation.
+
+### Release size baseline
+
+The added pipeline code grows the release `furus` binary past the
+slice-1 baseline allowance, so `size-baseline.json` was rewritten with
+the sanctioned `cargo xtask size --write-baseline` command: furus
+**1,834,040 B**, furus-helper **2,171,648 B**, furus-gui
+**12,809,608 B**. All three remain inside their absolute budgets, and
+`cargo xtask ci` passes its size check against the new baseline.

@@ -145,7 +145,13 @@ fn run_step(plan: &Plan, step: &Step, ctx: &mut steps::RunContext<'_>) -> Result
             cluster_bytes,
             quick,
         } => mkfs::run(ctx, filesystem, label, cluster_bytes, *quick),
-        Step::Write { mode } => write::run(ctx, mode, &plan.image, &plan.options.filesystem),
+        Step::Write { mode } => write::run(
+            ctx,
+            mode,
+            &plan.image,
+            &plan.options.filesystem,
+            plan.options.windows_customization.as_ref(),
+        ),
         Step::Bootloader { mode } => {
             // The plan's user-supplied MS-DOS directory rides in for
             // the `MsDos` arm only; every other arm ignores it (`None`
@@ -154,7 +160,14 @@ fn run_step(plan: &Plan, step: &Step, ctx: &mut steps::RunContext<'_>) -> Result
             // record — the arm never opens it, so it needs no
             // readable tree.
             let msdos_dir = plan.options.msdos_dir.as_deref().map(std::path::Path::new);
-            bootloader::run(ctx, mode, &plan.image, &plan.options.filesystem, msdos_dir)
+            bootloader::run(
+                ctx,
+                mode,
+                &plan.image,
+                &plan.options.filesystem,
+                msdos_dir,
+                plan.options.windows_customization.as_ref(),
+            )
         }
         Step::Finalize => {
             let size = ctx.device()?.size();

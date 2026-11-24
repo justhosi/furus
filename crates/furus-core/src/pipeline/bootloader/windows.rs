@@ -2,6 +2,7 @@ use std::path::Path;
 
 use furus_proto::Filesystem;
 use furus_proto::ImageRef;
+use furus_proto::WindowsCustomization;
 
 use crate::error::CoreError;
 use crate::error::Result;
@@ -392,11 +393,18 @@ pub(super) fn loader_description(name: &str, description: Option<&str>) -> Strin
 /// ESP mounts (an ESP mount failure releases the data mount first), and
 /// [`crate::windows::to_go::install`] runs the post-apply customization
 /// on the mounted tree: both BCD stores, the boot files, disabled
-/// recovery and the offline SAN policy. Both mounts release on every
-/// path: the earlier error wins and a release failure only warns,
-/// naming both. One info line reports the applied file/byte counts
-/// plus the placed file count.
-pub(super) fn run_windows(ctx: &mut RunContext<'_>, image: &ImageRef) -> Result<()> {
+/// recovery and the offline SAN policy. The plan's
+/// `windows_customization` rides along: its CA-2023 flag selects the
+/// `_EX` boot files and its XML-driven choices make `install` write
+/// `Windows/Panther/unattend.xml` (the caller logs that one extra
+/// line). Both mounts release on every path: the earlier error wins
+/// and a release failure only warns, naming both. One info line
+/// reports the applied file/byte counts plus the placed file count.
+pub(super) fn run_windows(
+    ctx: &mut RunContext<'_>,
+    image: &ImageRef,
+    windows_customization: Option<&WindowsCustomization>,
+) -> Result<()> {
     let cancelled = ctx.cancelled;
     if cancelled() {
         return Err(CoreError::Cancelled);
@@ -519,7 +527,9 @@ pub(super) fn run_windows(ctx: &mut RunContext<'_>, image: &ImageRef) -> Result<
             identity: identities.data,
             esp_identity: identities.esp,
             description: Some(description.as_str()),
-            use_2023_bootloaders: false,
+            use_2023_bootloaders: windows_customization
+                .is_some_and(|wue| wue.use_ca_2023_bootloaders),
+            windows_customization,
         };
         let outcome =
             crate::windows::to_go::install(data.as_mut(), esp.as_mut(), &request, applied);
@@ -557,5 +567,11 @@ pub(super) fn run_windows(ctx: &mut RunContext<'_>, image: &ImageRef) -> Result<
             installed.files.len()
         ),
     });
+    if installed.unattend_written {
+        ctx.reporter.event(Event::Message {
+            level: "info",
+            text: "windows: wrote Windows/Panther/unattend.xml".to_string(),
+        });
+    }
     Ok(())
 }

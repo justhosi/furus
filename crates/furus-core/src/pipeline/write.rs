@@ -34,6 +34,7 @@ use std::time::Instant;
 use furus_proto::Filesystem;
 use furus_proto::ImageKind;
 use furus_proto::ImageRef;
+use furus_proto::WindowsCustomization;
 use furus_proto::WriteMode;
 
 use crate::copy::CopyOptions;
@@ -52,6 +53,8 @@ use crate::pipeline::event::Reporter;
 use crate::pipeline::opener::MountedPartition;
 use crate::pipeline::steps::RunContext;
 use crate::udf::UdfReader;
+use crate::windows::wue;
+use crate::windows::wue::TargetMode;
 
 /// Chunk size in bytes (256 KiB, the compressed path's `0x40000`
 /// buffer): both loops below share it.
@@ -736,11 +739,15 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64, path: &str) -> Result
 /// tree onto the freshly formatted data partition (see [`run_copy`]).
 /// `filesystem` is the plan's filesystem: only the `Copy` arm reads
 /// it (for the mount and the FAT32 pre-flight).
+/// `windows_customization` is the plan's Windows User Experience
+/// choices: only the `Copy` arm reads it (for the answer file and the
+/// optional CA-2023 loader swap); the `Dd` arm ignores it.
 pub(crate) fn run(
     ctx: &mut RunContext<'_>,
     mode: &WriteMode,
     image: &ImageRef,
     filesystem: &Filesystem,
+    windows_customization: Option<&WindowsCustomization>,
 ) -> Result<()> {
     match mode {
         WriteMode::Dd => {
@@ -782,7 +789,7 @@ pub(crate) fn run(
                 }
             }
         }
-        WriteMode::Copy => run_copy(ctx, image, filesystem),
+        WriteMode::Copy => run_copy(ctx, image, filesystem, windows_customization),
     }
 }
 
@@ -931,11 +938,19 @@ fn release_after_failure(
 /// `None` (the bootloader replacement table is the next slice's
 /// work, so every file copies verbatim here), and `fat32_limit` is
 /// set for `Fat32` targets. Cancellation passes `ctx.cancelled`
-/// straight through to the walk. Release rule: the mount is always
-/// released — a failed walk returns the walk error (a release failure
-/// only warns), while a release failure after a good walk returns
-/// the release error.
-fn run_copy(ctx: &mut RunContext<'_>, image: &ImageRef, filesystem: &Filesystem) -> Result<()> {
+/// straight through to the walk. When `windows_customization` is
+/// `Some`, the answer file and the optional CA-2023 loader swap are
+/// applied after a good walk and before release (see
+/// [`apply_windows_customization`]); `None` preserves the exact old
+/// behavior. Release rule: the mount is always released — a failed
+/// walk or WUE step returns that error (a release failure only warns),
+/// while a release failure after a good walk returns the release error.
+fn run_copy(
+    ctx: &mut RunContext<'_>,
+    image: &ImageRef,
+    filesystem: &Filesystem,
+    windows_customization: Option<&WindowsCustomization>,
+) -> Result<()> {
     refuse_unsupported_kind(&image.kind)?;
     let volume = FileVolume::open(Path::new(&image.path))?;
     let source: Box<dyn TreeSource> = match &image.kind {
@@ -958,14 +973,21 @@ fn run_copy(ctx: &mut RunContext<'_>, image: &ImageRef, filesystem: &Filesystem)
         }
     };
     let mut mounted = ctx.opener.mount_partition(filesystem)?;
-    run_copy_mounted(ctx, image, filesystem, &*source, mounted.as_mut())
+    run_copy_mounted(
+        ctx,
+        image,
+        filesystem,
+        &*source,
+        mounted.as_mut(),
+        windows_customization,
+    )
 }
 
 /// The mounted half of [`run_copy`]: pre-flight the mount's free
-/// space, walk the tree under [`CopyProgress`], then release the
-/// mount on every path (see [`run_copy`] for the release rule). On
-/// success the release lands before the completion line, so a failed
-/// release returns without printing `copied ...`.
+/// space, walk the tree under [`CopyProgress`], apply any WUE choices,
+/// then release the mount on every path (see [`run_copy`] for the
+/// release rule). On success the release lands before the completion
+/// line, so a failed release returns without printing `copied ...`.
 /// Factored out so tests can drive the mount and release flow with a
 /// source no image builds (say one huge file for the FAT32
 /// pre-flight) without a real image or a real mount.
@@ -975,6 +997,7 @@ fn run_copy_mounted(
     filesystem: &Filesystem,
     source: &dyn TreeSource,
     mounted: &mut dyn MountedPartition,
+    windows_customization: Option<&WindowsCustomization>,
 ) -> Result<()> {
     let free = match mounted.free_bytes() {
         Ok(free) => free,
@@ -1005,6 +1028,18 @@ fn run_copy_mounted(
     };
     match summary {
         Ok(summary) => {
+            // WUE work must land while the mount is still held: the
+            // answer file and the optional loader swap are plain files
+            // on the mounted data partition, so writing them after
+            // `release` would race a real unmount. A failure here
+            // follows the same teardown rule as a failed walk — the
+            // mount is released and the WUE error is the one reported.
+            if let Some(cfg) = windows_customization
+                && let Err(error) = apply_windows_customization(ctx, mounted.path(), cfg)
+            {
+                release_after_failure(ctx, mounted, "the windows customization");
+                return Err(error);
+            }
             mounted.release()?;
             ctx.reporter.event(Event::Message {
                 level: "info",
@@ -1019,6 +1054,109 @@ fn run_copy_mounted(
             release_after_failure(ctx, mounted, "the copy");
             Err(error)
         }
+    }
+}
+
+/// Apply the plan's Windows User Experience choices to the copied
+/// media, while its data partition is still mounted at `root`.
+///
+/// Two independent effects: an answer file when the generator has
+/// something to say, and the optional 2023-signed `_EX` loader swap.
+/// `None` was handled by the caller, and a cfg that renders no XML
+/// writes no file — a plan that only asks for CA-2023 bootloaders
+/// changes exactly one file, the fallback loader.
+fn apply_windows_customization(
+    ctx: &mut RunContext<'_>,
+    root: &Path,
+    cfg: &WindowsCustomization,
+) -> Result<()> {
+    // The plan carries no image architecture, so WUE defaults to
+    // amd64 (the same fallback the generator applies to any other
+    // value, including an x86_64 image described as "x86").
+    if let Some(xml) = wue::render_unattend_xml(cfg, TargetMode::StandardInstall, "amd64")? {
+        let path = root.join("autounattend.xml");
+        refuse_wue_symlink(&path, "autounattend.xml")?;
+        std::fs::write(&path, xml.as_bytes()).map_err(|error| CoreError::io(&path, error))?;
+        ctx.reporter.event(Event::Message {
+            level: "info",
+            text: "windows: wrote /autounattend.xml".to_string(),
+        });
+    }
+    if cfg.use_ca_2023_bootloaders {
+        replace_with_ex_loader(ctx, root)?;
+    }
+    Ok(())
+}
+
+/// Replace `efi/boot/bootx64.efi` with a CA 2023 `_EX` loader shipped
+/// by the media, or warn once when there is none. Candidates are tried
+/// in a fixed order so two builds of the same ISO always pick the same
+/// file. A symlinked candidate is skipped, never followed; the
+/// destination refuses a symlink so a crafted image cannot redirect
+/// the copy outside the mount. Real I/O errors propagate.
+fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path) -> Result<()> {
+    const CANDIDATES: [&str; 3] = [
+        "efi/microsoft/boot/bootmgfw_ex.efi",
+        "EFI/MICROSOFT/BOOT/BOOTMGFW_EX.EFI",
+        "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
+    ];
+    let mut found = None;
+    for candidate in CANDIDATES {
+        let path = root.join(candidate);
+        if ex_loader_candidate(&path)? {
+            found = Some((candidate, path));
+            break;
+        }
+    }
+    let Some((candidate, source)) = found else {
+        ctx.reporter.event(Event::Message {
+            level: "warn",
+            text: "windows: this ISO does not ship a CA 2023 _EX loader; keeping the standard efi/boot/bootx64.efi".to_string(),
+        });
+        return Ok(());
+    };
+    let efi = root.join("efi");
+    let boot = efi.join("boot");
+    refuse_wue_symlink(&efi, "the efi directory")?;
+    refuse_wue_symlink(&boot, "the efi/boot directory")?;
+    std::fs::create_dir_all(&boot).map_err(|error| CoreError::io(&boot, error))?;
+    let dest = boot.join("bootx64.efi");
+    refuse_wue_symlink(&dest, "efi/boot/bootx64.efi")?;
+    std::fs::copy(&source, &dest).map_err(|error| CoreError::io(&dest, error))?;
+    ctx.reporter.event(Event::Message {
+        level: "info",
+        text: format!(
+            "windows: replaced efi/boot/bootx64.efi with the CA 2023 loader from {candidate}"
+        ),
+    });
+    Ok(())
+}
+
+/// Is `path` a regular file we may read as an `_EX` loader? A symlink
+/// is skipped (never followed), a missing path simply is not a
+/// candidate, and anything else that goes wrong is a real I/O error.
+fn ex_loader_candidate(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(false),
+        Ok(meta) => Ok(meta.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CoreError::io(path, error)),
+    }
+}
+
+/// Refuse when `path` is a symlink, naming what would have been
+/// written there. `symlink_metadata` never follows the link, so a
+/// crafted image cannot redirect a WUE write outside the mount. A
+/// missing path is not a symlink: the caller may create it.
+fn refuse_wue_symlink(path: &Path, what: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::invalid(format!(
+            "refusing to write {what} through a symlink at {}: a crafted image must not redirect access outside the mounted partition",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::io(path, error)),
     }
 }
 
@@ -1838,7 +1976,7 @@ mod tests {
             let never = || false;
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&missing, 0, kind);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("a kind with no tree reader refuses");
             let text = error.to_string();
             assert!(text.contains(tag), "the refusal names the kind: {text}");
@@ -1868,7 +2006,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, size, ImageKind::Iso);
-            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect("the iso tree copies");
         }
         let dest = opener.scratch.path();
@@ -1913,6 +2051,135 @@ mod tests {
         assert_eq!(opener.releases(), 1, "the mount is released");
     }
 
+    /// A Standard-install Copy plan with WUE choices writes the
+    /// answer file at the mounted root and reports exactly one Info
+    /// line for it; the same plan with `None` writes nothing at all.
+    #[test]
+    fn copy_writes_autounattend_only_when_wue_is_enabled() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let (path, size) = iso_fixture(&scratch);
+        let cfg = WindowsCustomization {
+            local_account_username: Some("alice".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let cases: [(&str, Option<&WindowsCustomization>); 2] =
+            [("wue", Some(&cfg)), ("none", None)];
+        for (label, customization) in cases {
+            let opener = CopyOpener::new(1024 * 1024);
+            let mut reporter = VecReporter::new();
+            let never = || false;
+            {
+                let mut ctx = copy_context(&opener, &mut reporter, &never);
+                let image = copy_image(&path, size, ImageKind::Iso);
+                run(
+                    &mut ctx,
+                    &WriteMode::Copy,
+                    &image,
+                    &Filesystem::Fat32,
+                    customization,
+                )
+                .expect("the iso tree copies");
+            }
+            let answer = opener.scratch.path().join("autounattend.xml");
+            let found = infos(&reporter);
+            if customization.is_some() {
+                let xml = std::fs::read(&answer).expect("the answer file must land at the root");
+                let xml = String::from_utf8(xml).expect("generated XML is UTF-8");
+                assert!(xml.contains("<Name>alice</Name>"), "{label}: {xml}");
+                assert!(
+                    found.contains(&"windows: wrote /autounattend.xml"),
+                    "{label}: {found:?}"
+                );
+            } else {
+                assert!(!answer.exists(), "{label}: no WUE means no answer file");
+                assert!(
+                    !found.iter().any(|text| text.contains("autounattend")),
+                    "{label}: {found:?}"
+                );
+            }
+            assert_eq!(opener.releases(), 1, "{label}: the mount is released");
+        }
+    }
+
+    /// CA-2023 is a boot-file choice, not an answer-file trigger: when
+    /// the media ships an `_EX` loader it replaces the fallback and is
+    /// reported; when it does not, exactly one warn line explains that
+    /// the standard loader stays. No XML is written in either case.
+    #[test]
+    fn copy_ca_2023_swaps_the_loader_or_warns_once() {
+        const EX_LOADER: &[u8] = b"ca-2023-signed-loader";
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let (path, size) = iso_fixture(&scratch);
+        let cfg = WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        for shipped in [true, false] {
+            let opener = CopyOpener::new(1024 * 1024);
+            if shipped {
+                let source = opener
+                    .scratch
+                    .path()
+                    .join("efi/microsoft/boot/bootmgfw_ex.efi");
+                std::fs::create_dir_all(source.parent().expect("source has a parent"))
+                    .expect("the _EX source dir creates");
+                std::fs::write(&source, EX_LOADER).expect("the _EX source writes");
+            }
+            let mut reporter = VecReporter::new();
+            let never = || false;
+            {
+                let mut ctx = copy_context(&opener, &mut reporter, &never);
+                let image = copy_image(&path, size, ImageKind::Iso);
+                run(
+                    &mut ctx,
+                    &WriteMode::Copy,
+                    &image,
+                    &Filesystem::Fat32,
+                    Some(&cfg),
+                )
+                .expect("the iso tree copies");
+            }
+            let dest = opener.scratch.path().join("efi/boot/bootx64.efi");
+            let found = infos(&reporter);
+            let warns: Vec<&str> = reporter
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Message {
+                        level: "warn",
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if shipped {
+                assert_eq!(
+                    std::fs::read(&dest).expect("the fallback must be replaced"),
+                    EX_LOADER
+                );
+                assert!(
+                    found
+                        .iter()
+                        .any(|text| text.contains("CA 2023 loader from")),
+                    "{found:?}"
+                );
+                assert!(warns.is_empty(), "{warns:?}");
+            } else {
+                assert!(!dest.exists(), "no loader means no replacement");
+                assert_eq!(warns.len(), 1, "exactly one warn line: {warns:?}");
+                assert!(
+                    warns[0].contains("does not ship a CA 2023 _EX loader"),
+                    "{warns:?}"
+                );
+            }
+            assert!(
+                !opener.scratch.path().join("autounattend.xml").exists(),
+                "CA-2023 alone never writes an answer file"
+            );
+            assert_eq!(opener.releases(), 1, "the mount is released");
+        }
+    }
+
     #[test]
     fn copy_reports_a_refused_mount_and_writes_nothing() {
         // The source builds (a real ISO fixture), then the mount
@@ -1926,7 +2193,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, size, ImageKind::Iso);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("a refused mount fails the step");
             assert!(
                 matches!(error, CoreError::NotImplemented { .. }),
@@ -1961,7 +2228,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, size, ImageKind::Iso);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("an empty destination refuses");
             let text = error.to_string();
             assert!(text.contains("13"), "{text}");
@@ -1999,7 +2266,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &cancelled);
             let image = copy_image(&path, size, ImageKind::Iso);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("a cancelled copy refuses");
             assert!(
                 matches!(error, CoreError::Cancelled),
@@ -2070,9 +2337,15 @@ mod tests {
                 let mut mounted = opener
                     .mount_partition(&filesystem)
                     .expect("the test mount opens");
-                let error =
-                    run_copy_mounted(&mut ctx, &image, &filesystem, &HugeSource, mounted.as_mut())
-                        .expect_err("the huge file refuses or fails");
+                let error = run_copy_mounted(
+                    &mut ctx,
+                    &image,
+                    &filesystem,
+                    &HugeSource,
+                    mounted.as_mut(),
+                    None,
+                )
+                .expect_err("the huge file refuses or fails");
                 let text = error.to_string();
                 assert_eq!(
                     text.contains("FAT32"),
@@ -2106,7 +2379,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, 64 * 1024, ImageKind::Raw);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("a tree-less raw image refuses");
             assert!(
                 matches!(error, CoreError::InvalidInput { .. }),
@@ -2331,7 +2604,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, size, ImageKind::Raw);
-            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect("the udf tree copies");
         }
         let dest = opener.scratch.path();
@@ -2395,7 +2668,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, size, ImageKind::Raw);
-            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            let error = run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect_err("a UDF volume with a bad NSR refuses");
             assert!(
                 matches!(error, CoreError::InvalidInput { .. }),
@@ -2472,7 +2745,7 @@ mod tests {
         {
             let mut ctx = copy_context(&opener, &mut reporter, &never);
             let image = copy_image(&path, len, ImageKind::Iso);
-            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32)
+            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
                 .expect("the big tree copies");
         }
         let progress: Vec<(u64, Option<u64>)> = reporter
