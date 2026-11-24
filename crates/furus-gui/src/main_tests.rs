@@ -13,7 +13,7 @@ use furus_linux::{Device, Partition, Transport};
 use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Progress};
 
 use super::{
-    CancelBridge, Session, caption, checksum_digests, checksum_progress, checksum_status,
+    CancelBridge, Session, WueForm, caption, checksum_digests, checksum_progress, checksum_status,
     confirmation_facts, log_lines, run_view, startup_refusal, status_with_device_warning,
 };
 
@@ -500,7 +500,7 @@ fn confirmation_facts_include_every_destructive_warning() {
         size_bytes: 32_010_928_128,
         mount_summary: "mounted at /media/usb".to_string(),
     };
-    let text = confirmation_facts(&facts);
+    let text = confirmation_facts(&facts, None);
     for needle in [
         "Test Stick",
         "/dev/sdz",
@@ -515,6 +515,31 @@ fn confirmation_facts_include_every_destructive_warning() {
 }
 
 #[test]
+fn confirmation_facts_show_windows_options_only_when_present() {
+    let facts = DeviceFacts {
+        model: None,
+        path: "/dev/sdz".to_string(),
+        serial: None,
+        size_bytes: 32_010_928_128,
+        mount_summary: "not mounted".to_string(),
+    };
+
+    assert!(
+        !confirmation_facts(&facts, None).contains("Windows options:"),
+        "a non-Windows plan keeps the original confirmation text"
+    );
+    let text = confirmation_facts(&facts, Some("bypass-tpm, disable-bitlocker"));
+    assert!(
+        text.contains("Windows options: bypass-tpm, disable-bitlocker\n"),
+        "the chosen tweaks must be visible before the destructive write: {text}"
+    );
+    assert!(
+        text.contains("DESTROY"),
+        "the original warning stays present"
+    );
+}
+
+#[test]
 fn confirmation_facts_note_only_actual_mounts() {
     for mount_summary in ["not mounted", "mount state unknown"] {
         let facts = DeviceFacts {
@@ -524,7 +549,7 @@ fn confirmation_facts_note_only_actual_mounts() {
             size_bytes: 32_010_928_128,
             mount_summary: mount_summary.to_string(),
         };
-        let text = confirmation_facts(&facts);
+        let text = confirmation_facts(&facts, None);
         assert!(
             text.contains(&format!("Existing mounts: {mount_summary}\n")),
             "the state is printed unchanged: {text}"
@@ -534,6 +559,81 @@ fn confirmation_facts_note_only_actual_mounts() {
             "no unmount promise for {mount_summary}: {text}"
         );
     }
+}
+
+/// The S37 "match locale" checkbox is only a view of the stored tag. An OK
+/// with it unchecked must clear the plan value but not the host tag in
+/// `GuiState`, so a later OK with it checked restores the same tag instead
+/// of inventing one from the checkbox alone.
+#[test]
+fn wue_locale_toggle_off_then_on_restores_the_captured_host_tag() {
+    let mut state = GuiState::default();
+    state.host_locale_tag = Some("fa-IR".to_string());
+    state.windows_customization.regional_locale = Some("fa-IR".to_string());
+
+    // OK with the checkbox off: the plan value is cleared.
+    let off = WueForm::default()
+        .into_customization(state.host_locale_tag.as_deref())
+        .expect("unchecked locale needs no tag");
+    assert_eq!(off.regional_locale, None);
+    assert_eq!(
+        state.host_locale_tag.as_deref(),
+        Some("fa-IR"),
+        "the captured host tag is independent of the plan value"
+    );
+    state.windows_customization = off;
+    // Re-opening the form reads the checkbox from the plan value.
+    assert!(state.windows_customization.regional_locale.is_none());
+
+    // OK with the checkbox back on: the captured tag returns verbatim.
+    let on = WueForm {
+        match_locale: true,
+        ..WueForm::default()
+    }
+    .into_customization(state.host_locale_tag.as_deref())
+    .expect("re-checked locale uses the captured tag");
+    assert_eq!(on.regional_locale.as_deref(), Some("fa-IR"));
+    assert_eq!(state.host_locale_tag.as_deref(), Some("fa-IR"));
+}
+
+#[test]
+fn wue_form_validates_username_and_locale_before_any_plan_value_is_built() {
+    let invalid_user = WueForm {
+        create_local: true,
+        username: "Administrator".to_string(),
+        ..WueForm::default()
+    };
+    let error = invalid_user
+        .into_customization(Some("en-US"))
+        .expect_err("reserved names are refused by the shared validator");
+    assert!(
+        error.contains("local account username"),
+        "got the wrong inline error: {error}"
+    );
+
+    let valid_user = WueForm {
+        create_local: true,
+        username: "  alice  ".to_string(),
+        match_locale: true,
+        ..WueForm::default()
+    };
+    let built = valid_user
+        .into_customization(Some("en-US"))
+        .expect("trimmed username and host tag are accepted");
+    assert_eq!(built.local_account_username.as_deref(), Some("alice"));
+    assert_eq!(built.regional_locale.as_deref(), Some("en-US"));
+
+    // A checked box with no captured tag is an inline error, not a guess.
+    let no_tag = WueForm {
+        match_locale: true,
+        ..WueForm::default()
+    };
+    assert!(
+        no_tag
+            .into_customization(None)
+            .expect_err("no host locale available")
+            .contains("No regional locale")
+    );
 }
 
 #[test]

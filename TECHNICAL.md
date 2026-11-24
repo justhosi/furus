@@ -2551,3 +2551,124 @@ sanctioned `cargo xtask size --write-baseline`: furus **1,842,952 B**
 planner literal), furus-helper unchanged at **2,171,648 B**. All stay
 inside their absolute budgets and `cargo xtask ci` passes its size
 check against the refreshed baseline.
+
+## S37 — Windows User Experience (slice 5/6: GUI modal and plan plumbing)
+
+Slice 5 adds the Windows User Experience (WUE) form to the Slint front
+end and carries its values into `planner::Options.windows_customization`.
+It adds no schema field, no CLI flag and no helper rule: the GUI reuses
+the slice-2 validators and the slice-4 planner field. Non-Windows images
+are untouched — their START flow and confirm hash are byte-for-byte the
+same as before S37.
+
+### Modal state flow: START → WUE → OK → confirm
+
+1. Image analysis calls `GuiState::apply_image_metadata`, which selects
+   NTFS and installs Rufus-aligned WUE defaults when the analyzer says the
+   image is Windows.
+2. START reads `session.state.image.is_windows`. For a non-Windows image it
+   runs the original straight-to-`start()` → `CONFIRM DESTRUCTIVE WRITE`
+   flow. For a Windows image it copies the seven form values out of
+   `GuiState` into the Slint properties, clears the inline error and sets
+   `wue-visible`. **No plan is built and no transport is touched yet.**
+3. Cancel only hides the modal and clears the error; no planning state
+   changes, so the next START reopens the form from the last accepted
+   `GuiState` values.
+4. OK reads the form into `WueForm`, validates, stores the resulting
+   `WindowsCustomization` in `GuiState`, hides the modal and calls the
+   existing `session.start()` + `render()` — which builds the plan and
+   opens `CONFIRM DESTRUCTIVE WRITE`. A validation failure instead sets
+   `wue-error` and leaves the modal open with nothing planned.
+
+`render()` deliberately never writes `wue-visible`; the three explicit
+`set_wue_visible` calls (START/Cancel/OK) are the only owners of that
+flag, so a background analysis, hotplug or run-event render cannot close
+an open modal behind the user's back. The callback is set once beside the
+other `on_*` assignments in `run_gui`, matching the existing pattern.
+
+### Why a persistent overlay with a TouchArea
+
+The confirm and checksum modals use a `Rectangle` whose `visible:` is
+bound to a Rust flag, not a dynamic `if`. Slice S33.8 established that a
+dynamic `if` overlay lets the inner `VerticalLayout` stretch the card to
+the full window, which the software renderer drew as a blank white sheet.
+The WUE modal follows the same pattern: a full-size scrim with
+`background: #000000aa`, a full-size `TouchArea` that traps clicks so
+they cannot reach the form behind, and a content-sized centered card
+(`width: min(parent.width - 48px, 560px)`,
+`height: wue-content.preferred-height`) with `Palette.background` /
+`Palette.foreground` / `Palette.border`. No card or text color is
+hardcoded. All seven controls carry the exact Rufus labels; Slint holds
+no business rules.
+
+### Rufus-aligned defaults and locale provenance
+
+`GuiState::windows_defaults()` mirrors Rufus's starting choices:
+`bypass_tpm_secure_boot_ram`, `bypass_microsoft_account`,
+`disable_data_collection` and `disable_bitlocker` are on;
+`use_ca_2023_bootloaders` is off; no local account is created by default;
+`regional_locale` is `host_locale_to_windows_tag()` (POSIX
+`LC_ALL`/`LC_MESSAGES`/`LANG` → BCP-47-like tag) or `None` when the host
+has no parseable locale. These are suggestions the user can clear; they
+are never applied without an OK. A new `begin_image_analysis` resets the
+customization and the captured host tag to default before the next
+image's type is known, and a non-Windows image keeps the empty
+customization so its plan keeps the pre-S37 confirm hash.
+
+`host_locale_tag` is a separate `GuiState` field. It is captured from the
+defaults at image-selection time and is **not** cleared when the user
+unchecks "Set regional options…": only the plan-facing
+`windows_customization.regional_locale` becomes `None`. Re-checking the
+box therefore restores the same captured tag instead of guessing a new
+one from the checkbox. The host-locale helper is never called again from
+the GUI after image selection, so the behavior is deterministic even if
+the process environment changes later.
+
+### Validation timing and inline errors
+
+`WueForm::from_ui` snapshots all seven controls; `into_customization`
+does the trim-then-validate-then-store step using the shared core
+validators (`validate_username`, `validate_locale_tag`) — the GUI has no
+duplicate rules. Both failures return a short message that OK writes to
+`wue-error`, which the modal shows inline. A checked local-account box
+with an empty or reserved username is refused before `GuiState` is
+touched. A checked match-locale box with no captured host tag is likewise
+refused rather than inventing a locale. The preceding `wue_username_prefill`
+sanitises `$USER` with the *same* validator when the form opens (fallback
+`"User"`), so a bad environment value never blocks opening the modal.
+
+### Confirmation summary
+
+`GuiState::windows_options_summary()` returns a comma-separated list of
+the enabled tweaks, using the same short labels as the CLI's human plan
+output (`bypass-tpm`, `bypass-nro`, `local-user=…`, `locale=…`,
+`disable-privacy`, `disable-bitlocker`, `ca-2023`). It is `None` for a
+non-Windows image or an all-default customization. `render()` passes it
+to `confirmation_facts`, which appends one `Windows options: …` line to
+the destructive confirmation so the user sees exactly what the WUE form
+will apply before CONFIRM AND WRITE. The original warning lines remain.
+
+### Plan bridge and tests
+
+`build_plan_inner` sets `planner::Options.windows_customization` to
+`Some(self.windows_customization.clone())` only for a Windows image with a
+non-empty customization; every other case stays `None`, preserving the
+confirm hash for stock and non-Windows plans. Headless state tests cover
+default application, reset on reanalysis, the empty→`None` hash contract,
+summary labels and the Windows-only guard. `main.rs` unit tests cover the
+pure form mapping: trimmed-username/host-locale validation, inline error
+messages, and toggle-off → toggle-on restoring the captured host tag.
+`tests/render_smoke.rs` adds `wue_modal_renders_with_contrast`, which
+reuses the confirm modal's `>= 3` distinct-colour threshold and adds an
+explicit `>= 40` RGB gap between the card's dominant surface colour and
+the most contrasting colour inside it, plus the top-centre/center check
+that proves the card is bounded rather than full-height.
+
+### Release size baseline
+
+The modal, validators and extra GUI state grew the shipped GUI binary,
+so `size-baseline.json` was refreshed with the sanctioned
+`cargo xtask size --write-baseline`: furus **1,842,952 B** unchanged,
+furus-helper **2,171,648 B** unchanged, furus-gui **12,849,032 B**
+(+39,040). All remain inside their absolute budgets and `cargo xtask ci`
+passes its size check against the refreshed baseline.

@@ -25,7 +25,7 @@
 #![deny(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Mutex, Once};
 
@@ -202,6 +202,16 @@ fn main_window_renders_offscreen_with_all_overlays() {
     ui.set_checksum_status(SharedString::from("Hashing"));
     ui.set_checksum_progress(0.25);
     ui.set_checksum_cancel_enabled(true);
+    ui.set_wue_visible(true);
+    ui.set_wue_bypass_tpm(true);
+    ui.set_wue_bypass_nro(true);
+    ui.set_wue_create_local_account(true);
+    ui.set_wue_local_username(SharedString::from("alice"));
+    ui.set_wue_match_locale(true);
+    ui.set_wue_disable_privacy(true);
+    ui.set_wue_disable_bitlocker(true);
+    ui.set_wue_ca_2023(true);
+    ui.set_wue_error(SharedString::from("invalid input: bad username"));
 
     ui.show()
         .expect("show must succeed on the offscreen window");
@@ -311,6 +321,135 @@ fn confirm_modal_renders_with_contrast() {
     assert_ne!(
         top_center, center,
         "the dialog card must be centred and content-sized, not full-height"
+    );
+
+    ui.hide()
+        .expect("hide must succeed on the offscreen window");
+}
+
+/// S37 slice 5: the Windows User Experience modal is a persistent overlay,
+/// so setting `wue-visible` must produce a bounded, centred card whose themed
+/// text is clearly distinct from its surface. This is the same concrete
+/// threshold used by the confirm-modal smoke test (>= 3 distinct colours),
+/// plus an explicit RGB gap between the card's dominant surface colour and
+/// the most contrasting colour inside it.
+#[test]
+fn wue_modal_renders_with_contrast() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_platform_once();
+    let window = fresh_window();
+    window.set_size(PhysicalSize::new(
+        CONFIRM_WIDTH as u32,
+        CONFIRM_HEIGHT as u32,
+    ));
+
+    let ui = MainWindow::new().expect("MainWindow must instantiate offscreen");
+    ui.set_locale_model(strings(&["English"]));
+    ui.set_locale_current(SharedString::from("English"));
+    ui.set_device_model(strings(&["/dev/sdb — 8 GB"]));
+    ui.set_device_current(SharedString::from("/dev/sdb — 8 GB"));
+    ui.set_boot_model(strings(&["Standard"]));
+    ui.set_boot_current(SharedString::from("Standard"));
+    ui.set_scheme_model(strings(&["GPT"]));
+    ui.set_scheme_current(SharedString::from("GPT"));
+    ui.set_target_model(strings(&["UEFI"]));
+    ui.set_target_current(SharedString::from("UEFI"));
+    ui.set_fs_model(strings(&["NTFS"]));
+    ui.set_fs_current(SharedString::from("NTFS"));
+    ui.set_cluster_model(strings(&["32 KiB"]));
+    ui.set_cluster_current(SharedString::from("32 KiB"));
+    ui.set_passes_model(strings(&["1 pass"]));
+    ui.set_passes_current(SharedString::from("1 pass"));
+
+    // Only the WUE modal is visible. Populate every field so all seven
+    // controls have real values, and leave the inline error empty so it is
+    // hidden (validation is performed in Rust, not by this smoke test).
+    ui.set_confirm_visible(false);
+    ui.set_checksum_visible(false);
+    ui.set_wue_bypass_tpm(true);
+    ui.set_wue_bypass_nro(true);
+    ui.set_wue_create_local_account(true);
+    ui.set_wue_local_username(SharedString::from("alice"));
+    ui.set_wue_match_locale(true);
+    ui.set_wue_disable_privacy(true);
+    ui.set_wue_disable_bitlocker(true);
+    ui.set_wue_ca_2023(false);
+    ui.set_wue_error(SharedString::from(""));
+    ui.set_wue_visible(true);
+
+    ui.show()
+        .expect("show must succeed on the offscreen window");
+    slint::platform::update_timers_and_animations();
+    ui.window().request_redraw();
+
+    let mut buffer = vec![RgbPixel::default(); CONFIRM_WIDTH * CONFIRM_HEIGHT];
+    let mut redrew = false;
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, CONFIRM_WIDTH);
+        redrew = true;
+    });
+    assert!(
+        redrew,
+        "expected a pending redraw after show()/request_redraw()"
+    );
+    assert!(
+        buffer.iter().any(|pixel| *pixel != RgbPixel::default()),
+        "expected at least one drawn pixel (non-blank frame)"
+    );
+
+    // The card is centred and at most 560px wide, so the central half of
+    // the window stays inside it for both light and dark themes.
+    let mut colors = HashSet::new();
+    let mut counts: HashMap<RgbPixel, usize> = HashMap::new();
+    for y in (CONFIRM_HEIGHT / 4)..(CONFIRM_HEIGHT * 3 / 4) {
+        for x in (CONFIRM_WIDTH / 4)..(CONFIRM_WIDTH * 3 / 4) {
+            let pixel = buffer[y * CONFIRM_WIDTH + x];
+            colors.insert(pixel);
+            *counts.entry(pixel).or_default() += 1;
+        }
+    }
+    assert!(
+        colors.len() >= 3,
+        "expected >= 3 distinct colours inside the WUE card, got {}: {:?}",
+        colors.len(),
+        colors
+    );
+
+    // The dominant colour is the card surface; text glyphs and buttons are
+    // the contrasting ones. A white-on-white card (the S33.8 regression)
+    // would collapse this gap to zero.
+    let surface = counts
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .map(|(color, _)| *color)
+        .expect("the sampled region is non-empty");
+    let rgb_gap = counts
+        .keys()
+        .map(|color| {
+            color
+                .0
+                .abs_diff(surface.0)
+                .max(color.1.abs_diff(surface.1))
+                .max(color.2.abs_diff(surface.2))
+        })
+        .max()
+        .expect("the sampled region is non-empty");
+    assert!(
+        rgb_gap >= 40,
+        "card surface {:?} and foreground must differ by >= 40 in RGB, got {rgb_gap}",
+        surface
+    );
+
+    // A persistent, content-sized card: the top-centre pixel sits on the
+    // dimming scrim while the window centre sits on the card. Equal colours
+    // mean the full-height dynamic-overlay regression is back.
+    let top_center = buffer[10 * CONFIRM_WIDTH + CONFIRM_WIDTH / 2];
+    let center = buffer[(CONFIRM_HEIGHT / 2) * CONFIRM_WIDTH + CONFIRM_WIDTH / 2];
+    assert_ne!(
+        top_center, center,
+        "the WUE card must be centred and content-sized, not full-height"
     );
 
     ui.hide()

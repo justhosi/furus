@@ -17,7 +17,9 @@ use furus_core::part::TableKind;
 use furus_core::part::plan::{DataType, LayoutKind};
 use furus_core::planner::{self, BootloaderOpt, DeviceProbe, PlanError};
 use furus_core::report::ImageReport;
+use furus_core::windows::wue::host_locale_to_windows_tag;
 use furus_linux::Device;
+use furus_proto::WindowsCustomization;
 use furus_proto::{Filesystem, ImageRef, Layout, Plan, Scheme, Step, Target};
 
 /// The Windows-specific image handling choice shown by the form.
@@ -105,6 +107,14 @@ pub struct GuiState {
     pub iso_mode: bool,
     /// Planner selector needed to express supported installer combinations.
     pub bootloader: BootloaderOpt,
+    /// Windows User Experience choices from the S37 form. Kept in the
+    /// headless state (never in Slint) so plan building remains pure.
+    pub windows_customization: WindowsCustomization,
+    /// Host locale captured when a Windows image was analysed. Kept apart
+    /// from `windows_customization.regional_locale` so unchecking "match
+    /// locale" does not lose the value needed when the user checks it
+    /// again; cleared only by a fresh image analysis.
+    pub host_locale_tag: Option<String>,
     status: String,
     last_error: Option<GuiError>,
 }
@@ -147,6 +157,11 @@ impl GuiState {
         self.volume_label = None;
         self.label_is_auto = false;
         self.raw_image_label = None;
+        // A new analysis starts from stock Windows settings; the S37 form
+        // is repopulated with Rufus-aligned defaults only if the image
+        // turns out to be Windows (see `apply_image_metadata`).
+        self.windows_customization = WindowsCustomization::default();
+        self.host_locale_tag = None;
         self.status = format!("Analyzing image '{}'…", path.display());
     }
 
@@ -185,6 +200,20 @@ impl GuiState {
         self.raw_image_label = raw_image_label;
         self.volume_label = self.auto_label_for(&self.filesystem);
         self.label_is_auto = true;
+        // S37: Rufus-aligned defaults for a Windows image. They are
+        // suggestions shown in the WUE form, not a silent change to the
+        // plan: the user can uncheck every one before START. A non-Windows
+        // image keeps the empty default so its plan keeps its old hash.
+        let defaults = if is_windows {
+            windows_defaults()
+        } else {
+            WindowsCustomization::default()
+        };
+        // The host tag is captured once here and stored independently of
+        // the checkbox value, so toggling "match locale" off and on again
+        // restores the same tag instead of inventing a new one.
+        self.host_locale_tag = defaults.regional_locale.clone();
+        self.windows_customization = defaults;
         self.status = status;
         self.last_error = None;
     }
@@ -281,6 +310,43 @@ impl GuiState {
     #[must_use]
     pub fn image_option_enabled(&self) -> bool {
         self.image.as_ref().is_some_and(|image| image.is_windows)
+    }
+
+    /// Concise list of enabled S37 tweaks for the confirmation dialog.
+    ///
+    /// `None` when no Windows image is selected or every tweak is at its
+    /// default, so non-Windows plans and stock Windows installs print no
+    /// extra line. The labels match the CLI's `Windows customization:`
+    /// output (`crates/furus-cli/src/output.rs`).
+    #[must_use]
+    pub fn windows_options_summary(&self) -> Option<String> {
+        if !self.image_option_enabled() || self.windows_customization.is_empty() {
+            return None;
+        }
+        let wue = &self.windows_customization;
+        let mut tweaks = Vec::new();
+        if wue.bypass_tpm_secure_boot_ram {
+            tweaks.push("bypass-tpm".to_string());
+        }
+        if wue.bypass_microsoft_account {
+            tweaks.push("bypass-nro".to_string());
+        }
+        if let Some(username) = &wue.local_account_username {
+            tweaks.push(format!("local-user={username}"));
+        }
+        if let Some(locale) = &wue.regional_locale {
+            tweaks.push(format!("locale={locale}"));
+        }
+        if wue.disable_data_collection {
+            tweaks.push("disable-privacy".to_string());
+        }
+        if wue.disable_bitlocker {
+            tweaks.push("disable-bitlocker".to_string());
+        }
+        if wue.use_ca_2023_bootloaders {
+            tweaks.push("ca-2023".to_string());
+        }
+        (!tweaks.is_empty()).then(|| tweaks.join(", "))
     }
 
     /// Apply the image option; non-Windows images cannot select Windows To Go.
@@ -431,6 +497,15 @@ impl GuiState {
             }),
         };
         let device_ref = planner::device_ref(&probe, false).map_err(GuiError::Plan)?;
+        // S37 slice 5: carry the form's value only for a Windows image with
+        // at least one chosen tweak. Every other case keeps the `None`
+        // serialization (and confirm hash) from before S37.
+        let windows_customization =
+            if self.image_option_enabled() && !self.windows_customization.is_empty() {
+                Some(self.windows_customization.clone())
+            } else {
+                None
+            };
         let options = planner::Options {
             scheme: self.scheme.clone(),
             target: self.target.clone(),
@@ -448,9 +523,7 @@ impl GuiState {
             persistence: false,
             show_all: false,
             confirmed_serial: None,
-            // Slice 5 adds the WUE form; until then the GUI builds stock
-            // Windows plans, exactly as before this field existed.
-            windows_customization: None,
+            windows_customization,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
@@ -501,9 +574,29 @@ impl Default for GuiState {
             bad_blocks_passes: 0,
             iso_mode: false,
             bootloader: BootloaderOpt::Auto,
+            windows_customization: WindowsCustomization::default(),
+            host_locale_tag: None,
             status: "Select a device and boot image.".to_string(),
             last_error: None,
         }
+    }
+}
+
+/// Rufus-aligned starting choices for a freshly analysed Windows image.
+///
+/// Source of truth is the host environment via `host_locale_to_windows_tag`:
+/// when no POSIX locale can be mapped the form leaves the locale unset
+/// rather than inventing a tag. Every other default is an opt-in the user
+/// may clear in the S37 modal before START.
+fn windows_defaults() -> WindowsCustomization {
+    WindowsCustomization {
+        bypass_tpm_secure_boot_ram: true,
+        bypass_microsoft_account: true,
+        local_account_username: None,
+        regional_locale: host_locale_to_windows_tag(),
+        disable_data_collection: true,
+        disable_bitlocker: true,
+        use_ca_2023_bootloaders: false,
     }
 }
 
@@ -610,12 +703,16 @@ mod tests {
     use furus_core::part::plan::{self, DataType, LayoutKind};
     use furus_core::planner::{BootloaderOpt, PlanError};
     use furus_core::report::{ImageReport, Labels};
+    use furus_core::windows::wue::host_locale_to_windows_tag;
     use furus_linux::{Device, Partition, Transport};
     use furus_proto::{
-        BootloaderMode, Filesystem, ImageKind, Layout, Scheme, Step, Target, WriteMode,
+        BootloaderMode, Filesystem, ImageKind, Layout, Scheme, Step, Target, WindowsCustomization,
+        WriteMode,
     };
 
-    use super::{GuiError, GuiState, WindowsImageOption, device_probe_from_device};
+    use super::{
+        GuiError, GuiState, WindowsImageOption, device_probe_from_device, windows_defaults,
+    };
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -793,6 +890,107 @@ mod tests {
         state.set_image_option(WindowsImageOption::WindowsToGo);
         let plan = state.build_plan().expect("Windows bootloader plan");
         assert_eq!(bootloader(&plan), Some(&BootloaderMode::Windows));
+    }
+
+    #[test]
+    fn windows_iso_applies_rufus_aligned_wue_defaults_and_reanalysis_resets_them() {
+        let image = ImageFile::iso();
+        let mut state = selected_state(&image, true);
+
+        assert_eq!(state.windows_customization, windows_defaults());
+        assert!(state.windows_customization.bypass_tpm_secure_boot_ram);
+        assert!(state.windows_customization.bypass_microsoft_account);
+        assert!(state.windows_customization.local_account_username.is_none());
+        assert_eq!(
+            state.windows_customization.regional_locale,
+            host_locale_to_windows_tag(),
+            "the host tag is reused verbatim, never invented from the checkbox"
+        );
+        assert_eq!(state.host_locale_tag, host_locale_to_windows_tag());
+        let host_tag = state.host_locale_tag.clone();
+        // Unchecking "match locale" changes only the plan value; the
+        // captured host tag must survive so re-checking restores it.
+        state.windows_customization.regional_locale = None;
+        assert_eq!(state.host_locale_tag, host_tag);
+        state.windows_customization.regional_locale = host_tag.clone();
+        assert!(state.windows_customization.disable_data_collection);
+        assert!(state.windows_customization.disable_bitlocker);
+        assert!(!state.windows_customization.use_ca_2023_bootloaders);
+        let summary = state.windows_options_summary().expect("windows summary");
+        assert!(summary.contains("bypass-tpm"), "{summary}");
+        assert!(summary.contains("disable-bitlocker"), "{summary}");
+
+        state.iso_mode = true;
+        let plan = state.build_plan().expect("windows plan");
+        assert_eq!(plan.options.windows_customization, Some(windows_defaults()));
+
+        // A fresh analysis drops the choices before the new image is known.
+        state.begin_image_analysis(&image.0);
+        assert_eq!(state.windows_customization, WindowsCustomization::default());
+        assert_eq!(state.host_locale_tag, None);
+        assert!(state.windows_options_summary().is_none());
+
+        // A non-Windows image keeps the empty default and the old plan hash.
+        let info = image::inspect(&image.0).expect("inspect test image");
+        state.apply_image_analysis(
+            info,
+            ImageReport {
+                is_windows: false,
+                ..ImageReport::default()
+            },
+        );
+        assert_eq!(state.windows_customization, WindowsCustomization::default());
+        assert_eq!(state.host_locale_tag, None);
+        assert!(state.windows_options_summary().is_none());
+        let plan = state.build_plan().expect("linux plan");
+        assert_eq!(plan.options.windows_customization, None);
+    }
+
+    #[test]
+    fn clearing_every_wue_tweak_keeps_the_windows_plan_without_the_optional_field() {
+        let image = ImageFile::iso();
+        let mut state = selected_state(&image, true);
+        // The user unchecked every default in the S37 modal.
+        state.windows_customization = WindowsCustomization::default();
+        assert!(state.windows_options_summary().is_none());
+
+        let plan = state.build_plan().expect("stock windows plan");
+        assert_eq!(plan.options.windows_customization, None);
+    }
+
+    #[test]
+    fn wue_summary_lists_every_enabled_tweak_and_needs_a_windows_image() {
+        let image = ImageFile::iso();
+        let mut state = selected_state(&image, true);
+        let all = WindowsCustomization {
+            bypass_tpm_secure_boot_ram: true,
+            bypass_microsoft_account: true,
+            local_account_username: Some("alice".to_string()),
+            regional_locale: Some("en-US".to_string()),
+            disable_data_collection: true,
+            disable_bitlocker: true,
+            use_ca_2023_bootloaders: true,
+        };
+        state.windows_customization = all.clone();
+        assert_eq!(
+            state.windows_options_summary().as_deref(),
+            Some(
+                "bypass-tpm, bypass-nro, local-user=alice, locale=en-US, \
+                 disable-privacy, disable-bitlocker, ca-2023"
+            )
+        );
+
+        // Even a fully populated customization is hidden on a Linux image.
+        let info = image::inspect(&image.0).expect("inspect test image");
+        state.apply_image_analysis(
+            info,
+            ImageReport {
+                is_windows: false,
+                ..ImageReport::default()
+            },
+        );
+        state.windows_customization = all;
+        assert!(state.windows_options_summary().is_none());
     }
 
     #[test]

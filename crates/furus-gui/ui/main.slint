@@ -91,6 +91,20 @@ export component MainWindow inherits Window {
     in property <string> checksum-status;
     in property <bool> checksum-cancel-enabled: false;
 
+    // ---- S37 slice 5 Windows User Experience modal (presentation only) ----
+    // Rust owns the defaults, validation and the final WindowsCustomization;
+    // these properties only carry the form's current values back and forth.
+    in property <bool> wue-visible: false;
+    in-out property <bool> wue-bypass-tpm;
+    in-out property <bool> wue-bypass-nro;
+    in-out property <bool> wue-create-local-account;
+    in-out property <string> wue-local-username;
+    in-out property <bool> wue-match-locale;
+    in-out property <bool> wue-disable-privacy;
+    in-out property <bool> wue-disable-bitlocker;
+    in-out property <bool> wue-ca-2023;
+    in-out property <string> wue-error;
+
     // ---- UI -> Rust (every state change goes back through GuiState) ----
     callback device-selected(string);
     callback boot-selected(string);
@@ -113,6 +127,8 @@ export component MainWindow inherits Window {
     callback close-clicked();
     callback checksum-cancel-clicked();
     callback checksum-close-clicked();
+    callback wue-cancel-clicked();
+    callback wue-ok-clicked();
     callback locale-selected(string);
     callback hash-md5-toggled();
     callback hash-sha1-toggled();
@@ -594,6 +610,108 @@ export component MainWindow inherits Window {
                     Button {
                         text: "CLOSE";
                         clicked => { root.checksum-close-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // S37 Windows User Experience modal. Same persistent-scrim + centered
+    // card shape as the confirm/checksum modals: a dynamic `if` let the
+    // inner VerticalLayout stretch the card to the full window and the
+    // software renderer showed a blank sheet (S33.8). A `visible:` flag
+    // keeps a content-sized, bounded card; the full-size TouchArea traps
+    // clicks so they cannot reach the form behind the modal. Rust supplies
+    // every value and validates on OK; this layer has no business rules.
+    Rectangle {
+        visible: root.wue-visible;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #000000aa;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        Rectangle {
+            width: min(parent.width - 48px, 560px);
+            height: wue-content.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 8px;
+            clip: true;
+
+            wue-content := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: "Windows User Experience";
+                    color: Palette.foreground;
+                    font-weight: 700;
+                    font-size: 16px;
+                }
+                Text {
+                    text: "Customize Windows installation?";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0";
+                    checked <=> root.wue-bypass-tpm;
+                }
+                CheckBox {
+                    text: "Remove requirement for an online Microsoft account";
+                    checked <=> root.wue-bypass-nro;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: "Create a local account with username:";
+                        checked <=> root.wue-create-local-account;
+                    }
+                    LineEdit {
+                        text <=> root.wue-local-username;
+                        enabled: root.wue-create-local-account;
+                    }
+                }
+                CheckBox {
+                    text: "Set regional options to the same values as this user's";
+                    checked <=> root.wue-match-locale;
+                }
+                CheckBox {
+                    text: "Disable data collection (Skip privacy questions)";
+                    checked <=> root.wue-disable-privacy;
+                }
+                CheckBox {
+                    text: "Disable BitLocker automatic device encryption";
+                    checked <=> root.wue-disable-bitlocker;
+                }
+                CheckBox {
+                    text: "Use 'Windows CA 2023' signed bootloaders";
+                    checked <=> root.wue-ca-2023;
+                }
+                Text {
+                    text: root.wue-error;
+                    visible: root.wue-error != "";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.wue-cancel-clicked(); }
+                    }
+                    Button {
+                        text: "OK";
+                        clicked => { root.wue-ok-clicked(); }
                     }
                 }
             }

@@ -52,6 +52,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use furus_core::planner::BootloaderOpt;
+use furus_core::windows::wue::{validate_locale_tag, validate_username};
 use furus_gui::analyzer::{AnalysisCoordinator, AnalysisResult, AnalyzerSender, AnalyzerWorker};
 use furus_gui::checksum::{
     ChecksumCoordinator, ChecksumOutcome, ChecksumResult, ChecksumSender, ChecksumWorker,
@@ -67,6 +68,7 @@ use furus_linux::Device;
 use furus_linux::sysfs::{self, SysfsRoot};
 use furus_proto::{
     Completion, EVENT_STREAM_VERSION, Event, Filesystem, Outcome, Plan, Scheme, Step, Target,
+    WindowsCustomization,
 };
 use rustix::process;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -539,7 +541,11 @@ fn outcome_text(outcome: &Outcome) -> String {
 
 /// Facts shown in the destructive confirmation dialog: exactly the ones the
 /// user saw on the form, plus an explicit irreversibility warning.
-fn confirmation_facts(facts: &DeviceFacts) -> String {
+///
+/// `windows_options` is `GuiState::windows_options_summary()` when a Windows
+/// image with S37 tweaks is selected; it adds one extra line so the user can
+/// see what the WUE form will apply before CONFIRM AND WRITE.
+fn confirmation_facts(facts: &DeviceFacts, windows_options: Option<&str>) -> String {
     // The helper's fast validation will unmount an ordinary mount before
     // writing, so say so in the destructive confirmation. The other two
     // mount states are display facts only and stay untouched.
@@ -548,7 +554,7 @@ fn confirmation_facts(facts: &DeviceFacts) -> String {
     } else {
         facts.mount_summary.clone()
     };
-    format!(
+    let mut text = format!(
         "Model: {}\n\
          Path: {}\n\
          Serial: {}\n\
@@ -563,7 +569,100 @@ fn confirmation_facts(facts: &DeviceFacts) -> String {
         human_size(facts.size_bytes),
         facts.size_bytes,
         mounts,
-    )
+    );
+    if let Some(options) = windows_options
+        && !options.is_empty()
+    {
+        text.push_str(&format!("\nWindows options: {options}\n"));
+    }
+    text
+}
+
+/// Pre-fill for the WUE local-account field: `$USER` when the shared SAM
+/// validator accepts it, otherwise a guaranteed-valid fallback. Sanitising
+/// here means the user never has to fix an invalid environment value just
+/// to open the modal; the final value is still validated on OK.
+fn wue_username_prefill() -> String {
+    std::env::var("USER")
+        .ok()
+        .and_then(|name| {
+            let name = name.trim().to_string();
+            validate_username(&name).is_ok().then_some(name)
+        })
+        .unwrap_or_else(|| "User".to_string())
+}
+
+/// One WUE form snapshot, read from Slint on OK and mapped to the plan
+/// value by [`WueForm::into_customization`]. Keeping the mapping pure makes
+/// validation timing and the host-locale toggle testable without a window.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct WueForm {
+    bypass_tpm: bool,
+    bypass_nro: bool,
+    create_local: bool,
+    username: String,
+    match_locale: bool,
+    disable_privacy: bool,
+    disable_bitlocker: bool,
+    ca_2023: bool,
+}
+
+impl WueForm {
+    fn from_ui(ui: &MainWindow) -> Self {
+        Self {
+            bypass_tpm: ui.get_wue_bypass_tpm(),
+            bypass_nro: ui.get_wue_bypass_nro(),
+            create_local: ui.get_wue_create_local_account(),
+            username: ui.get_wue_local_username().to_string(),
+            match_locale: ui.get_wue_match_locale(),
+            disable_privacy: ui.get_wue_disable_privacy(),
+            disable_bitlocker: ui.get_wue_disable_bitlocker(),
+            ca_2023: ui.get_wue_ca_2023(),
+        }
+    }
+
+    /// Validate the two text values with the shared core validators and
+    /// build the value stored in `GuiState`. `host_locale_tag` is the tag
+    /// captured when the Windows image was analysed; the checkbox never
+    /// invents a locale of its own, and unchecking it does not clear the
+    /// captured tag (the caller keeps it in `GuiState`).
+    fn into_customization(
+        self,
+        host_locale_tag: Option<&str>,
+    ) -> Result<WindowsCustomization, String> {
+        // Trim once at acceptance, then validate and store the trimmed
+        // value: the SAM validator deliberately refuses padded raw input.
+        let username = self.username.trim();
+        let local_account_username = if self.create_local {
+            validate_username(username)
+                .map_err(|error| format!("Invalid local account username: {error}"))?;
+            Some(username.to_string())
+        } else {
+            None
+        };
+        let regional_locale = if self.match_locale {
+            let Some(tag) = host_locale_tag else {
+                return Err(
+                    "No regional locale was detected from this host; leave this option unchecked."
+                        .to_string(),
+                );
+            };
+            validate_locale_tag(tag)
+                .map_err(|error| format!("Invalid regional locale: {error}"))?;
+            Some(tag.to_string())
+        } else {
+            None
+        };
+        Ok(WindowsCustomization {
+            bypass_tpm_secure_boot_ram: self.bypass_tpm,
+            bypass_microsoft_account: self.bypass_nro,
+            local_account_username,
+            regional_locale,
+            disable_data_collection: self.disable_privacy,
+            disable_bitlocker: self.disable_bitlocker,
+            use_ca_2023_bootloaders: self.ca_2023,
+        })
+    }
 }
 
 fn log_line(entry: &LogEntry) -> String {
@@ -1149,10 +1248,9 @@ fn render(session: &Session, ui: &MainWindow) {
     ui.set_confirm_visible(confirming);
     if confirming {
         ui.set_confirm_facts(SharedString::from(
-            session
-                .run
-                .device()
-                .map_or_else(String::new, confirmation_facts),
+            session.run.device().map_or_else(String::new, |facts| {
+                confirmation_facts(facts, state.windows_options_summary().as_deref())
+            }),
         ));
     }
 
@@ -1580,10 +1678,85 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
         let session = session.clone();
         let weak = ui.as_weak();
         ui.on_start_clicked(move || {
-            if let Some(ui) = weak.upgrade() {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let is_windows = session
+                .borrow()
+                .state
+                .image
+                .as_ref()
+                .is_some_and(|image| image.is_windows);
+            if !is_windows {
+                // Non-Windows images keep the original straight-to-confirm
+                // flow: START only plans and opens the destructive gate.
                 session.borrow_mut().start();
                 render(&session.borrow(), &ui);
+                return;
             }
+
+            // S37 slice 5: a Windows image shows the WUE form first and
+            // plans nothing until OK has validated the choices. The state
+            // already holds Rufus-aligned defaults from image analysis.
+            let guard = session.borrow();
+            let wue = &guard.state.windows_customization;
+            ui.set_wue_bypass_tpm(wue.bypass_tpm_secure_boot_ram);
+            ui.set_wue_bypass_nro(wue.bypass_microsoft_account);
+            ui.set_wue_create_local_account(wue.local_account_username.is_some());
+            ui.set_wue_local_username(SharedString::from(
+                wue.local_account_username
+                    .clone()
+                    .unwrap_or_else(wue_username_prefill),
+            ));
+            ui.set_wue_match_locale(wue.regional_locale.is_some());
+            ui.set_wue_disable_privacy(wue.disable_data_collection);
+            ui.set_wue_disable_bitlocker(wue.disable_bitlocker);
+            ui.set_wue_ca_2023(wue.use_ca_2023_bootloaders);
+            drop(guard);
+            ui.set_wue_error(SharedString::from(""));
+            ui.set_wue_visible(true);
+        });
+    }
+    {
+        // Dismissing the WUE form changes no planning state; `render` never
+        // touches `wue-visible`, so the explicit hide here is authoritative.
+        let weak = ui.as_weak();
+        ui.on_wue_cancel_clicked(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_wue_visible(false);
+                ui.set_wue_error(SharedString::from(""));
+            }
+        });
+    }
+    {
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_wue_ok_clicked(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let form = WueForm::from_ui(&ui);
+            // The host tag was captured at image-selection time and lives
+            // outside `windows_customization`, so it survives an unchecked
+            // "match locale" round trip.
+            let host_locale_tag = session.borrow().state.host_locale_tag.clone();
+            let customization = match form.into_customization(host_locale_tag.as_deref()) {
+                Ok(customization) => customization,
+                Err(message) => {
+                    // A bad value leaves the modal open and plans nothing.
+                    ui.set_wue_error(SharedString::from(message));
+                    return;
+                }
+            };
+            {
+                let mut guard = session.borrow_mut();
+                guard.state.windows_customization = customization;
+            }
+            ui.set_wue_error(SharedString::from(""));
+            ui.set_wue_visible(false);
+            // Existing flow: START plans and opens CONFIRM DESTRUCTIVE WRITE.
+            session.borrow_mut().start();
+            render(&session.borrow(), &ui);
         });
     }
     {
