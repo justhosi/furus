@@ -38,13 +38,10 @@ use furus_proto::WindowsCustomization;
 use furus_proto::WriteMode;
 
 use crate::copy::CopyOptions;
-use crate::copy::IsoSource;
 use crate::copy::Source as TreeSource;
-use crate::copy::UdfSource;
+use crate::copy::open_image_source;
 use crate::error::CoreError;
 use crate::error::Result;
-use crate::fs::FileVolume;
-use crate::iso::IsoReader;
 use crate::pipeline::decompress::ToolStream;
 use crate::pipeline::decompress::kind_name;
 use crate::pipeline::decompress::tool_for;
@@ -52,7 +49,6 @@ use crate::pipeline::event::Event;
 use crate::pipeline::event::Reporter;
 use crate::pipeline::opener::MountedPartition;
 use crate::pipeline::steps::RunContext;
-use crate::udf::UdfReader;
 use crate::windows::wue;
 use crate::windows::wue::TargetMode;
 
@@ -917,21 +913,22 @@ fn release_after_failure(
 /// mounts anything), mount through the opener, read the free space,
 /// walk the tree, then release the mount.
 ///
-/// Source by [`ImageKind`]: `Iso` opens through [`IsoReader`] plus
-/// [`IsoSource`]; `Raw` (a pure-UDF image carries no `CD001`, so it
-/// detects as `Raw`) opens through [`UdfReader`] plus [`UdfSource`],
-/// refusing — naming the kind and carrying the UDF reader's message
-/// — when it is neither an ISO9660 nor a UDF tree. The `Raw` UDF
-/// path is tested end to end on a synthetic UDF 2.01 volume built
-/// in-tree (`copy_walks_a_udf_tree_onto_the_mount`), and the
-/// neither-ISO-nor-UDF failure branch is tested too (a zeroed image,
-/// and a UDF volume with a corrupt NSR sector). Still untested: UDF
-/// volumes written by real tools (`mkudffs` or a Windows writer, see
-/// the reader's own sample notes), the 2048-byte block size, multi-
-/// extent or long-named entries, and the reserve-sequence fallback;
-/// the copy tests only ever see the hand-encoded fixture. Every other kind refused earlier in
-/// [`refuse_unsupported_kind`], before the image file was even
-/// opened.
+/// The tree source comes from [`open_image_source`], shared with the
+/// bootloader path: `Iso` opens through the ISO reader unless the ISO
+/// tree is only a bridge stub, in which case the UDF payload supplies
+/// the walk; `Raw` (a pure-UDF image carries no `CD001`) stays UDF-only
+/// and refuses — naming the kind and carrying the UDF reader's message
+/// — when it is neither an ISO9660 nor a UDF tree. Both UDF paths are
+/// tested end to end on synthetic volumes built in-tree
+/// (`copy_walks_a_udf_tree_onto_the_mount` and
+/// `copy_walks_the_udf_payload_of_an_iso_udf_bridge`), as is the
+/// neither-ISO-nor-UDF failure branch (a zeroed image, and a UDF volume
+/// with a corrupt NSR sector). Still untested: UDF volumes written by
+/// real tools (`mkudffs` or a Windows writer, see the reader's own
+/// sample notes), the 2048-byte block size, multi-extent or long-named
+/// entries, and the reserve-sequence fallback; the copy tests only ever
+/// see hand-encoded fixtures. Every other kind is refused earlier in
+/// [`refuse_unsupported_kind`], before the image file was even opened.
 ///
 /// [`CopyOptions`]: `free_bytes` is the mount's own reading (the copy
 /// refuses up front when the tree does not fit), `replacer` stays
@@ -952,26 +949,7 @@ fn run_copy(
     windows_customization: Option<&WindowsCustomization>,
 ) -> Result<()> {
     refuse_unsupported_kind(&image.kind)?;
-    let volume = FileVolume::open(Path::new(&image.path))?;
-    let source: Box<dyn TreeSource> = match &image.kind {
-        ImageKind::Iso => Box::new(IsoSource::new(IsoReader::open(Box::new(volume))?)),
-        ImageKind::Raw => match UdfReader::open(Box::new(volume)) {
-            Ok(reader) => Box::new(UdfSource::new(reader)),
-            Err(udf_error) => {
-                return Err(CoreError::invalid(format!(
-                    "copy refuses a raw image: it is neither an ISO9660 nor a UDF tree (UDF open failed: {udf_error})"
-                )));
-            }
-        },
-        // Every other kind refused above; this names the kind rather
-        // than assuming the match is exhaustive forever.
-        other => {
-            return Err(CoreError::invalid(format!(
-                "copy refuses an image of kind '{}': no tree reader takes it",
-                kind_name(other)
-            )));
-        }
-    };
+    let source = open_image_source(Path::new(&image.path), &image.kind, "copy")?;
     let mut mounted = ctx.opener.mount_partition(filesystem)?;
     run_copy_mounted(
         ctx,
@@ -1578,6 +1556,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::fs::FileVolume;
     use crate::fs::VecVolume;
     use crate::fs::Volume;
     use crate::log::Level;
@@ -2646,6 +2625,75 @@ mod tests {
                 .any(|event| matches!(event, Event::Progress { step: "write", .. })),
             "a copy reports progress: {:?}",
             reporter.events()
+        );
+        assert_eq!(opener.mounts(), 1);
+        assert_eq!(opener.releases(), 1, "the mount is released");
+    }
+
+    #[test]
+    fn copy_walks_the_udf_payload_of_an_iso_udf_bridge() {
+        // A real bridge disc serves the ISO descriptors and the UDF
+        // recognition sequence from the same byte window with two
+        // sector views, so a flat file cannot hold both. The shared
+        // fixture's dual-view volume is registered for this one path;
+        // the production pipeline then sees an `Iso`-kind image whose
+        // ISO tree is only a stub, and must copy the UDF Windows
+        // payload instead of the stub's README.
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let bytes = crate::test_support::bridge_windows_image(false);
+        let path = scratch.path().join("bridge.iso");
+        let size = bytes.len() as u64;
+        std::fs::write(&path, &bytes).expect("bridge fixture writes");
+        crate::test_support::set_image_volume(
+            &path,
+            Rc::new(crate::test_support::bridge_volume(bytes)),
+        );
+
+        let opener = CopyOpener::new(1024 * 1024);
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            let image = copy_image(&path, size, ImageKind::Iso);
+            run(&mut ctx, &WriteMode::Copy, &image, &Filesystem::Fat32, None)
+                .expect("the bridge's UDF payload copies");
+        }
+
+        let dest = opener.scratch.path();
+        assert!(
+            !dest.join("README.TXT").exists(),
+            "the ISO stub is not the payload: {:?}",
+            std::fs::read_dir(dest)
+                .expect("the destination lists")
+                .map(|entry| entry.expect("an entry lists").file_name())
+                .collect::<Vec<_>>()
+        );
+        for (name, expected) in [
+            (
+                "boot.wim",
+                crate::test_support::wim_file(crate::test_support::BOOT_XML_19041),
+            ),
+            (
+                "install.wim",
+                crate::test_support::wim_file(crate::test_support::INSTALL_XML_TWO),
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read(dest.join("sources").join(name)).expect("a UDF WIM lands"),
+                expected,
+                "{name} comes from the UDF tree"
+            );
+        }
+        assert_eq!(
+            std::fs::read(dest.join("setup.exe")).expect("setup.exe lands"),
+            b"setup"
+        );
+        let found = infos(&reporter);
+        assert!(
+            found
+                .iter()
+                .any(|text| text.contains("bridge.iso") && text.contains("(iso)")),
+            "the opening line still names the plan's ISO kind: {found:?}"
         );
         assert_eq!(opener.mounts(), 1);
         assert_eq!(opener.releases(), 1, "the mount is released");

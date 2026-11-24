@@ -15,14 +15,22 @@
 //! An entry the adapters cannot size as data still refuses here,
 //! before any byte moves, instead of copying something wrong.
 
+use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use furus_proto::ImageKind;
+
 use crate::error::CoreError;
 use crate::error::Result;
+use crate::fs::FileVolume;
+use crate::fs::Volume;
 use crate::iso::IsoReader;
 use crate::iso::rock::RockTime;
+use crate::report::SharedVolume;
+use crate::report::TreeIndex;
 use crate::udf::UdfReader;
 
 /// One listed entry: name, kind, size, metadata and link target.
@@ -319,6 +327,77 @@ impl Source for UdfSource {
         let handle = self.reader.open_file(&resolved)?;
         self.reader.read_open_at(&handle, offset, buf)
     }
+}
+
+/// Open the file tree of one image by path: ISO, UDF, or the UDF half
+/// of an ISO/UDF bridge. Both the [`Copy`](furus_proto::WriteMode::Copy)
+/// and the bootloader path build their tree here, so the bridge
+/// decision is made in exactly one place.
+///
+/// The decision reads the ISO *tree shape*, not `report.kind`: callers
+/// only hold an [`ImageRef`](furus_proto::ImageRef) (path, size, digest
+/// and `ImageKind`), and a bridge deliberately keeps reporting `kind:
+/// "iso"` for them. Probe the UDF anchor by borrow first, then open an
+/// ISO reader and index it; a complete index of the root plus at most
+/// one harmless stub file (see
+/// [`is_udf_bridge_stub`](crate::report::is_udf_bridge_stub)) switches
+/// to the UDF payload. An ordinary ISO returns the *same* reader the
+/// shape check opened — no second open, no changed bytes. `role`
+/// names the caller in its refusals ("copy" or "bootloader"), and
+/// `Raw` stays UDF-only with the same role-specific error text.
+pub(crate) fn open_image_source(
+    path: &Path,
+    kind: &ImageKind,
+    role: &str,
+) -> Result<Box<dyn Source>> {
+    let shared = open_volume(path)?;
+    let udf_present = crate::udf::anchor::probe(shared.as_ref()).is_ok();
+    match kind {
+        ImageKind::Iso => {
+            let reader = IsoReader::open(Box::new(SharedVolume::new(Rc::clone(&shared))))?;
+            let index = TreeIndex::from_iso(&reader);
+            if crate::report::is_udf_bridge_stub(&index, udf_present) {
+                // The stub has said all it can: release it before the
+                // UDF reader claims its own shared handle.
+                drop(index);
+                drop(reader);
+                let reader = UdfReader::open(Box::new(SharedVolume::new(Rc::clone(&shared))))?;
+                Ok(Box::new(UdfSource::new(reader)))
+            } else {
+                Ok(Box::new(IsoSource::new(reader)))
+            }
+        }
+        ImageKind::Raw => match UdfReader::open(Box::new(SharedVolume::new(Rc::clone(&shared)))) {
+            Ok(reader) => Ok(Box::new(UdfSource::new(reader))),
+            Err(udf_error) => Err(CoreError::invalid(format!(
+                "{role} refuses a raw image: it is neither an ISO9660 nor a UDF tree (UDF open failed: {udf_error})"
+            ))),
+        },
+        other => Err(CoreError::invalid(format!(
+            "{role} refuses an image of kind '{}': no tree reader takes it",
+            crate::pipeline::decompress::kind_name(other)
+        ))),
+    }
+}
+
+/// The image-file open behind [`open_image_source`]: one shared store
+/// that the probes borrow before a reader consumes a clone of it.
+#[cfg(not(test))]
+fn open_volume(path: &Path) -> Result<Rc<dyn Volume>> {
+    let volume: Box<dyn Volume> = Box::new(FileVolume::open(path)?);
+    Ok(Rc::from(volume))
+}
+
+/// Test build of [`open_volume`]: an end-to-end test can register a
+/// dual-view volume for one path so the bridge fixture is visible to
+/// the production pipeline instead of only to `report::analyze`.
+#[cfg(test)]
+fn open_volume(path: &Path) -> Result<Rc<dyn Volume>> {
+    if let Some(volume) = crate::test_support::take_image_volume(path) {
+        return Ok(volume);
+    }
+    let volume: Box<dyn Volume> = Box::new(FileVolume::open(path)?);
+    Ok(Rc::from(volume))
 }
 
 /// Shared ISO fixture builders for tests: the plain primary-only

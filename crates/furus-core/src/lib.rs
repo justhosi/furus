@@ -196,6 +196,9 @@ pub use version::user_agent;
 pub use version::version;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

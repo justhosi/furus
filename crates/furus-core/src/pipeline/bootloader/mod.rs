@@ -81,20 +81,16 @@ use crate::boot::grub2 as boot_grub2;
 use crate::boot::msdos::PatchState;
 use crate::boot::syslinux as boot_syslinux;
 use crate::boot::syslinux::Family;
-use crate::copy::IsoSource;
 use crate::copy::Source as TreeSource;
-use crate::copy::UdfSource;
+use crate::copy::open_image_source;
 use crate::error::CoreError;
 use crate::error::Result;
-use crate::fs::FileVolume;
 use crate::fs::Volume;
 use crate::fs::fat32::Fat32;
-use crate::iso::IsoReader;
 use crate::part::TableKind;
 use crate::pipeline::event::Event;
 use crate::pipeline::steps::RunContext;
 use crate::pipeline::target::Target;
-use crate::udf::UdfReader;
 
 mod dos_kolibri;
 mod grub2;
@@ -598,25 +594,7 @@ pub(crate) fn run(
         // still installs. The FAT32 gate above already ran.
         return run_msdos(ctx, msdos_dir);
     }
-    let volume = FileVolume::open(Path::new(&image.path))?;
-    let source: Box<dyn TreeSource> = match &image.kind {
-        ImageKind::Iso => Box::new(IsoSource::new(IsoReader::open(Box::new(volume))?)),
-        ImageKind::Raw => match UdfReader::open(Box::new(volume)) {
-            Ok(reader) => Box::new(UdfSource::new(reader)),
-            Err(udf_error) => {
-                return Err(CoreError::invalid(format!(
-                    "bootloader refuses a raw image: it is neither an ISO9660 nor a UDF tree (UDF open failed: {udf_error})"
-                )));
-            }
-        },
-        // Every other kind refused above; this names the kind rather
-        // than assuming the match is exhaustive forever.
-        other => {
-            return Err(CoreError::invalid(format!(
-                "bootloader refuses an image of kind '{other}': no tree reader takes it"
-            )));
-        }
-    };
+    let source = open_image_source(Path::new(&image.path), &image.kind, "bootloader")?;
     let mut fat = Fat32::open(ctx.opener.partition()?)?;
     let cancelled = ctx.cancelled;
     let table = ctx.table;

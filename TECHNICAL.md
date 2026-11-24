@@ -2775,3 +2775,56 @@ read-only adapter and an unchanged multi-entry Linux ISO classification.
 a 4,096 B allowance), so `cargo xtask size --write-baseline` was run once
 as sanctioned and all six required gates then passed with zero failures;
 see `docs/handoffs/HANDOFF-S38-slice-1.md` for the verbatim results.
+
+## S38 — UDF bridge in the Copy write pipeline (slice 2/4)
+
+Slice 1 taught `report::analyze` to recognise a bridge; this slice makes
+the write pipeline consume the same fact. The decision lives in one
+function, `crate::copy::open_image_source(path, kind, role)`, which both
+`pipeline::write::run_copy` and `pipeline::bootloader::run` call — the
+former with `role = "copy"`, the latter with `"bootloader"`. Until now
+each opens the image file itself and repeats the same `ImageKind` match,
+with caller-specific refusal text; keeping two copies would let one
+path drift when bridge detection changes. Both paths also reduce to
+"build a tree source from this `ImageRef`", so the shared opener owns
+the whole choice, including the UDF-only `Raw` case and the named-kind
+refusal.
+
+The opener turns the file into one `Rc<dyn Volume>` and probes the UDF
+anchor by borrow before any reader consumes a handle. It then opens an
+`IsoReader`, builds a `TreeIndex` and asks
+`report::is_udf_bridge_stub(&index, udf_present)`. This is a **tree-shape**
+test, not a `report.kind` test: callers hold only an `ImageRef` (path,
+size, digest and kind), and a bridge deliberately keeps reporting
+`kind == "iso"` for them. When the stub gate fires, the ISO reader and
+index are dropped and a `UdfReader` opens from another shared clone, so
+the walk sees the real `/sources/boot.wim`, `/sources/install.wim` and
+`/setup.exe`. An ordinary ISO returns the *same* reader used for the
+shape check, with no second open and no changed bytes. `Raw` stays
+UDF-only and refuses with the caller's role in the message; every other
+kind names itself in the refusal, exactly as before.
+
+`report::SharedVolume` became `pub(crate)` with a `new(Rc<dyn Volume>)`
+constructor so the opener can hand each reader a read-only view of one
+store; its write refusal and `sector_size` forwarding are unchanged.
+The synthetic ISO/UDF fixture and its `BridgeVolume` dual-view adapter
+moved from `report.rs`'s private test module into a shared `#[cfg(test)]
+pub(crate) mod test_support`. A dual-signal image cannot be a flat file:
+ISO descriptors and the UDF recognition sequence both claim bytes
+32768..38912, so `BridgeVolume` answers that window per reader. For the
+end-to-end copy test, `test_support::set_image_volume(path, volume)`
+registers the dual-view store for one path; under `cfg(test)` only, the
+opener's `open_volume` consumes that registration instead of calling
+`FileVolume::open`. Production builds contain no registry and no
+fixture bytes. The new `copy_walks_the_udf_payload_of_an_iso_udf_bridge`
+test drives the real `run(WriteMode::Copy, …)` through `CopyOpener` and
+asserts the UDF payload lands on the mounted destination while the ISO
+stub's `README.TXT` does not. All existing report assertions are
+unchanged — they simply import the shared fixture.
+
+`cargo xtask ci` failed its size gate on the first run (`furus-helper`
+grew by 9,424 B, past the 4,096 B allowance), so the baseline was
+refreshed once with `cargo xtask size --write-baseline` as sanctioned;
+all six gates then passed. See
+`docs/handoffs/HANDOFF-S38-slice-2.md` for the verbatim results and
+remaining work.

@@ -79,6 +79,7 @@ pub use source::Entry;
 pub use source::IsoSource;
 pub use source::Source;
 pub use source::UdfSource;
+pub(crate) use source::open_image_source;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
