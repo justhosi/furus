@@ -2860,3 +2860,110 @@ artifact kinds. No new artifact, checksum entry or source is added, and
 the Arch recipe keeps its existing `SKIP` digest because the tarball is
 verified upstream in the workflow. See
 `docs/handoffs/HANDOFF-S38-slice-3.md` for the verbatim gate results.
+
+## S38 — final acceptance
+
+S38 lands in four reviewed, local-only commits and one final documentation
+slice. The slices are independent but cumulative:
+
+| Slice | Commit | Delivered |
+|---|---|---|
+| 1/4 | `e4e23d1` | ISO+UDF bridge detection in `report::analyze`, split-WIM and dual-arch Windows markers, one shared read-only volume and a synthetic UDF fixture |
+| 2/4 | `b759200` | `copy::open_image_source` shared by the Copy and bootloader pipelines; bridge stubs walk the UDF payload, ordinary ISOs reuse the open reader |
+| 3/4 | `7b8832e` | `RCDATA_500.bin` staged into the FHS asset path and owned by the tarball, `.deb`, `.rpm` and `.pkg.tar.zst` |
+| 4/4 | final docs commit (pending reviewer) | GUI i18n wiring, caption sanitizer, fa-IR embedded catalog, RTL render smoke, this section, the authoritative handoff and the README row |
+
+### GUI i18n wiring (slice 4/4)
+
+`CAPTIONS` grew from seven to sixteen ids. The seven originals keep their
+English literals; the nine new ones are `IDC_SELECT`, `IDS_IMAGE_OPTION_TXT`,
+`IDS_LABEL_TXT`, `IDC_EXTENDED_LABEL`, `IDC_QUICK_FORMAT`, `IDC_BAD_BLOCKS`,
+`IDC_START`, `MSG_007` and `IDCANCEL`. All sixteen also have an entry in the
+`en-US` block of `EMBEDDED_CATALOG`, so the fallback chain never has to invent
+text. `main.slint` receives nine new `in property <string>` captions with
+clean English defaults; the former hardcoded SELECT / Image option / Volume
+label / extended-label / Quick format / bad-blocks / CANCEL / START / CLOSE
+strings now bind to those properties. The Image option and Volume label text
+labels take the existing `root.rtl ? right : left` alignment branch. `render()`
+sets all sixteen captions through the same `caption(bridge, lang, id)` helper,
+so no locale decision is duplicated in the view. The Language label,
+CHECKSUM, Advanced options, passes, log controls, the confirm/checksum
+modals and the S37 WUE modal are deliberately unchanged.
+
+`EMBEDDED_CATALOG`'s `fa-IR` block now carries all sixteen real translations,
+including the five ZWNJ joins written as the actual `U+200C` character. The
+other RTL locales keep their existing `a "r"` stubs: only Persian is populated
+in the embedded fallback. A test compares the five key fa-IR captions from the
+shipped 1.36 MB asset against the embedded values and requires them to be
+byte-identical, so a dev build without FHS assets renders the same Persian
+labels as an installed build. `rtl("fa-IR")` is true from the primary subtag
+(as before), independently of catalog population.
+
+### Caption-ID deviation from the plan
+
+The S38 plan suggested `IDCANCEL` for Cancel and `IDOK` for Close. The real
+`RCDATA_500.bin` says otherwise and the implementation follows the asset:
+
+- `MSG_007` is the Cancel button in `IDD_DIALOG` (`"لغو"` in fa-IR).
+- `IDCANCEL` is the Close button there (`"خروج"` in fa-IR).
+- `IDOK` is OK / `"بستن"` and occurs only in `IDD_ABOUTBOX`; `IDCLOSE` does
+  not exist in the catalog at all.
+
+Mapping Cancel to `IDOK` would have shown a Persian "بستن" (Close) on the
+Cancel button. The footer maps `caption-cancel → MSG_007` and
+`caption-close → IDCANCEL`; no About-box id is used in the main form.
+
+### Caption sanitizer
+
+The `.loc` asset is Win32 resource text. A single `&` is an accelerator
+marker, `&&` is a literal ampersand, and some entries wrap RTL strings in
+bidi embedding/override controls (`U+202A`..`U+202E`, notably RLE `U+202B`
+and PDF `U+202C`). Slint renders neither construct correctly.
+`sanitize_caption` collapses `&&` through a private-use `U+E000` sentinel,
+drops remaining `&` and all six bidi controls, and keeps text characters
+including ZWNJ `U+200C` and the lone LRM/RLM marks `U+200E`/`U+200F`. It is
+applied inside `LocaleCatalog::translate`, the only path `caption()` uses,
+so every static caption is clean in both the asset and embedded modes. The
+core `furus_core::i18n` parser is unchanged; it already preserves non-ASCII
+bytes verbatim.
+
+### Final gate results
+
+All commands ran from the repo root with
+`export PATH="$HOME/.cargo/bin:$PATH"`, against uncommitted source on top of
+`7b8832e`. Logs are in `/tmp/opencode/s38-final/`. Every gate exited 0 after
+the one sanctioned size-baseline refresh described below.
+
+- `cargo fmt --all -- --check` — exit 0, no output.
+- `cargo clippy --workspace --all-targets -- -D warnings` — exit 0, ending
+  with `Finished` the `dev` profile in 8.65s (no warnings).
+- `cargo test --workspace` — exit 0: **2016 passed / 0 failed / 29 ignored =
+  2045** across 30 result lines (S37's floor was 2033; S38 added 12 tests).
+  The furus-gui lib line is
+  `test result: ok. 117 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.79s`
+  and the render-smoke line is
+  `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s`.
+  The existing caption test and all S37 WUE tests remain green unchanged.
+- `cargo xtask ci` — first run exited 1 only on the size gate:
+  `Error: size drift for furus-gui: baseline 12851336 bytes, measured 12855816 bytes (growth 4480 bytes exceeds allowance 4096 bytes)`.
+  Because the gate genuinely failed, `cargo xtask size --write-baseline` was
+  run once; the rerun exited 0 and ended with `advisories ok, bans ok, licenses
+  ok, sources ok`, `SKIP (not installed): cargo-audit`, `ci: all gates passed`.
+  The new
+  `size-baseline.json` values are furus 1,846,232, furus-helper 2,181,072 and
+  furus-gui 12,855,816 bytes, all within budget. No other baseline edit was
+  made in this slice.
+- `cargo xtask qa` — exit 0, ending `qa: all suites passed` with the same
+  pre-existing privilege/QEMU skips as S37.
+- `cargo xtask dist` — exit 0, ending with
+  `dist: artifacts: furus-0.1.1-x86_64-unknown-linux-gnu.tar.gz`.
+  `skip .deb: dpkg-deb not available` is unchanged. The catalog is in the tarball
+  (`usr/share/furus-linux/assets/RCDATA_500.bin`), whose SHA-256 is
+  `8440e19af0450e7a9e0e86520283f16c54fe0ea97f65ad97ff4e13b73b7d35f9`.
+- `git diff --check` — exit 0, no output.
+
+Guardrails held: no new crate or dependency, no unsafe code, no new production
+`.unwrap()`/`.expect()` (the pre-existing `LocaleCatalog::from_bytes`
+`.expect()` is unchanged), no tag or push, and the untracked user-owned
+`build/` directory was never touched. The full handoff, gotchas and manual
+sign-off checklist are in `docs/handoffs/HANDOFF-S38.md`.

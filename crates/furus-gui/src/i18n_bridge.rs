@@ -38,7 +38,41 @@ pub const CAPTIONS: &[(&str, &str)] = &[
     ("IDS_FILE_SYSTEM_TXT", "File system"),
     ("IDS_CLUSTER_SIZE_TXT", "Cluster size"),
     ("IDS_FORMAT_OPTIONS_TXT", "Format Options"),
+    ("IDC_SELECT", "Select"),
+    ("IDS_IMAGE_OPTION_TXT", "Image option"),
+    ("IDS_LABEL_TXT", "Volume label"),
+    ("IDC_EXTENDED_LABEL", "Create extended label and icon files"),
+    ("IDC_QUICK_FORMAT", "Quick format"),
+    ("IDC_BAD_BLOCKS", "Check device for bad blocks"),
+    ("IDC_START", "Start"),
+    // `MSG_007` is the Cancel button in `IDD_DIALOG`; `IDCANCEL` is Close.
+    // See TECHNICAL.md's S38 caption-ID deviation note.
+    ("MSG_007", "Cancel"),
+    ("IDCANCEL", "Close"),
 ];
+
+/// Private-use marker for a literal `&` while accelerator markers are
+/// stripped. The shipped catalogs contain no private-use characters, so the
+/// marker can never collide with real caption text.
+const ESCAPED_AMPERSAND: char = '\u{E000}';
+
+/// Make a catalog string safe to display as a static Slint caption.
+///
+/// The `.loc` asset is Win32 resource text: a single `&` is an accelerator
+/// marker and `&&` is a literal ampersand, while some entries wrap RTL text in
+/// bidi embedding controls. Slint renders neither construct, so collapse them
+/// here. ZWNJ (`U+200C`) and the lone LRM/RLM marks (`U+200E`/`U+200F`) are
+/// *content* in Persian and must survive verbatim.
+pub fn sanitize_caption(text: &str) -> String {
+    text.replace("&&", &ESCAPED_AMPERSAND.to_string())
+        .chars()
+        .filter_map(|ch| match ch {
+            ESCAPED_AMPERSAND => Some('&'),
+            '&' | '\u{202A}'..='\u{202E}' => None,
+            other => Some(other),
+        })
+        .collect()
+}
 
 /// Minimal valid UTF-8 `.loc` catalog used when no system asset is present.
 ///
@@ -56,6 +90,15 @@ t IDS_TARGET_SYSTEM_TXT \"Target system\"\n\
 t IDS_FILE_SYSTEM_TXT \"File system\"\n\
 t IDS_CLUSTER_SIZE_TXT \"Cluster size\"\n\
 t IDS_FORMAT_OPTIONS_TXT \"Format Options\"\n\
+t IDC_SELECT \"Select\"\n\
+t IDS_IMAGE_OPTION_TXT \"Image option\"\n\
+t IDS_LABEL_TXT \"Volume label\"\n\
+t IDC_EXTENDED_LABEL \"Create extended label and icon files\"\n\
+t IDC_QUICK_FORMAT \"Quick format\"\n\
+t IDC_BAD_BLOCKS \"Check device for bad blocks\"\n\
+t IDC_START \"Start\"\n\
+t MSG_007 \"Cancel\"\n\
+t IDCANCEL \"Close\"\n\
 l \"de-DE\" \"German (Deutsch)\"\n\
 b \"en-US\"\n\
 t IDS_DEVICE_TXT \"Gerät\"\n\
@@ -72,6 +115,22 @@ b \"en-US\"\n\
 l \"fa-IR\" \"Persian (پارسی)\"\n\
 a \"r\"\n\
 b \"en-US\"\n\
+t IDS_DEVICE_TXT \"درایو USB (حافظه فلش یا سایر ابزارهای ذخیره‌سازی قابل‌حمل)\"\n\
+t IDS_BOOT_SELECTION_TXT \"نوع راه‌اندازی (Boot)\"\n\
+t IDS_PARTITION_TYPE_TXT \"نوع پارتیشن\"\n\
+t IDS_TARGET_SYSTEM_TXT \"سیستم موردنظر\"\n\
+t IDS_FILE_SYSTEM_TXT \"سیستم فایل\"\n\
+t IDS_CLUSTER_SIZE_TXT \"اندازه کلاستر\"\n\
+t IDS_FORMAT_OPTIONS_TXT \"گزینه‌ها و تنظیمات\"\n\
+t IDC_SELECT \"انتخاب\"\n\
+t IDS_IMAGE_OPTION_TXT \"تنظیمات ایمیج\"\n\
+t IDS_LABEL_TXT \"نام دلخواه برای درایو USB\"\n\
+t IDC_EXTENDED_LABEL \"ایجاد آیکون و نام‌گذاری درایو USB با استفاده از فایل autorun.inf\"\n\
+t IDC_QUICK_FORMAT \"فرمت کردن سریع (Quick format)\"\n\
+t IDC_BAD_BLOCKS \"بررسی وجود بدسکتور در درایو به روشی\"\n\
+t IDC_START \"شروع\"\n\
+t MSG_007 \"لغو\"\n\
+t IDCANCEL \"خروج\"\n\
 l \"ur-PK\" \"Urdu (اردو)\"\n\
 a \"r\"\n\
 b \"en-US\"\n";
@@ -217,11 +276,15 @@ impl LocaleCatalog {
     /// the known English literal is used; otherwise the id is returned.
     pub fn translate(&self, lang: &str, msgid: &str) -> String {
         let text = Translator::new(&self.catalog, lang).t(msgid);
-        if text == msgid {
-            english_literal(msgid).unwrap_or(msgid).to_string()
+        let resolved = if text == msgid {
+            english_literal(msgid).unwrap_or(msgid)
         } else {
-            text.to_string()
-        }
+            text
+        };
+        // The asset is Win32 resource text; strip accelerator marks and bidi
+        // embedding controls before Slint renders the caption. This is the
+        // only path `main.rs::caption` uses, so every static label is clean.
+        sanitize_caption(resolved)
     }
 
     /// Whether `lang` is right-to-left, decided from its primary subtag.
@@ -241,6 +304,8 @@ impl LocaleCatalog {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// Full tag → primary subtag → English → msgid, in one small fixture.
@@ -291,5 +356,74 @@ t FULL \"German full\"\n";
         assert_eq!(bridge.translate("de_DE.UTF-8", "PRIMARY"), "German primary");
         assert_eq!(bridge.translate("de-DE", "ONLY_EN"), "English only");
         assert_eq!(bridge.translate("de-DE", "NO_SUCH_ID"), "NO_SUCH_ID");
+    }
+
+    #[test]
+    fn caption_sanitizer_strips_accelerators_and_bidi_controls_but_keeps_zwnj() {
+        assert_eq!(sanitize_caption("&Start"), "Start");
+        assert_eq!(sanitize_caption("&&"), "&");
+        assert_eq!(sanitize_caption("&&&&"), "&&");
+        // RLE/PDF and the other embedding/override controls are formatting,
+        // not content: Slint would render them as zero-width or tofu.
+        assert_eq!(
+            sanitize_caption("\u{202b}درباره Rufus\u{202c}"),
+            "درباره Rufus"
+        );
+        assert_eq!(sanitize_caption("a\u{202a}b\u{202d}c\u{202e}d"), "abcd");
+        // ZWNJ joins Persian words and LRM/RLM disambiguate punctuation; all
+        // three are content and must survive byte-for-byte.
+        let persian = "خانه\u{200c}سازی\u{200e}x\u{200f}";
+        assert_eq!(sanitize_caption(persian), persian);
+
+        // `translate` is the single funnel: a catalog carrying accelerator
+        // markers and bidi controls yields a clean caption.
+        let fixture = "l \"en-US\" \"English\"\n\
+t CAP \"&Start && \u{202b}x\u{202c}\"\n";
+        let bridge = LocaleCatalog::from_bytes(fixture.as_bytes(), Some("en-US"));
+        assert_eq!(bridge.translate("en-US", "CAP"), "Start & x");
+    }
+
+    #[test]
+    fn real_asset_fa_ir_captions_are_persian_and_match_the_embedded_fallback() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/resources/RCDATA_500.bin");
+        let bytes = std::fs::read(&path).expect("read real .loc asset");
+        let real = LocaleCatalog::from_bytes(&bytes, Some("fa-IR"));
+        let embedded = LocaleCatalog::embedded(Some("fa-IR"));
+        assert!(real.rtl("fa-IR"), "the shipped catalog marks fa-IR as RTL");
+        assert!(
+            embedded.rtl("fa-IR"),
+            "the embedded catalog marks fa-IR as RTL"
+        );
+
+        for id in [
+            "IDS_DEVICE_TXT",
+            "IDC_SELECT",
+            "IDC_START",
+            "IDS_LABEL_TXT",
+            "IDS_FILE_SYSTEM_TXT",
+        ] {
+            let from_asset = real.translate("fa-IR", id);
+            let from_embedded = embedded.translate("fa-IR", id);
+            assert_eq!(
+                from_asset, from_embedded,
+                "{id}: embedded fallback must match the shipped asset"
+            );
+            assert_ne!(from_asset, id, "{id}: untranslated id leaked");
+            assert!(
+                from_asset
+                    .chars()
+                    .any(|ch| ch.is_alphabetic() && !ch.is_ascii()),
+                "{id}: expected non-English (Persian) text, got {from_asset:?}"
+            );
+        }
+
+        // Every caption has a real fa-IR entry in the embedded catalog, so a
+        // dev build without FHS assets never falls back to an English label.
+        for (id, english) in CAPTIONS {
+            let text = embedded.translate("fa-IR", id);
+            assert_ne!(text, *english, "{id}: English default leaked into fa-IR");
+            assert_ne!(text, *id, "{id}: untranslated id leaked into fa-IR");
+        }
     }
 }

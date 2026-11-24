@@ -72,6 +72,15 @@ export component MainWindow inherits Window {
     in property <string> caption-fs;
     in property <string> caption-cluster;
     in property <string> caption-format-options;
+    in property <string> caption-select: "Select";
+    in property <string> caption-image-option: "Image option";
+    in property <string> caption-volume-label: "Volume label";
+    in property <string> caption-extended-label: "Create extended label and icon files";
+    in property <string> caption-quick-format: "Quick format";
+    in property <string> caption-bad-blocks: "Check device for bad blocks";
+    in property <string> caption-start: "Start";
+    in property <string> caption-cancel: "Cancel";
+    in property <string> caption-close: "Close";
 
     // ---- S25 run wiring (all values/callbacks come from Rust) ----
     // One flag locks every configuration control while a run is in flight.
@@ -195,7 +204,7 @@ export component MainWindow inherits Window {
                 selected(value) => { root.boot-selected(value); }
             }
             Button {
-                text: "SELECT";
+                text: root.caption-select;
                 enabled: root.form-enabled && root.select-enabled;
                 clicked => { root.select-clicked(); }
             }
@@ -210,9 +219,10 @@ export component MainWindow inherits Window {
             spacing: 8px;
             visible: root.image-option-visible;
             Text {
-                text: "Image option";
+                text: root.caption-image-option;
                 vertical-alignment: center;
                 width: 110px;
+                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             }
             ComboBox {
                 model: root.image-option-model;
@@ -279,9 +289,10 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             spacing: 8px;
             Text {
-                text: "Volume label";
+                text: root.caption-volume-label;
                 vertical-alignment: center;
                 width: 110px;
+                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             }
             LineEdit {
                 text <=> root.volume-label;
@@ -291,7 +302,7 @@ export component MainWindow inherits Window {
         }
 
         CheckBox {
-            text: "Create extended label and icon files";
+            text: root.caption-extended-label;
             checked <=> root.extended-label-checked;
             enabled: root.form-enabled;
             toggled => { root.extended-label-toggled(); }
@@ -314,7 +325,7 @@ export component MainWindow inherits Window {
                 horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             }
             CheckBox {
-                text: "Quick format";
+                text: root.caption-quick-format;
                 checked <=> root.quick-format-checked;
                 enabled: root.form-enabled;
                 toggled => { root.quick-format-toggled(); }
@@ -322,7 +333,7 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 bad-blocks-check := CheckBox {
-                    text: "Check device for bad blocks";
+                    text: root.caption-bad-blocks;
                     checked <=> root.bad-blocks-checked;
                     enabled: root.form-enabled;
                     toggled => { root.bad-blocks-toggled(); }
@@ -393,17 +404,17 @@ export component MainWindow inherits Window {
             spacing: 8px;
             alignment: end;
             Button {
-                text: "CANCEL";
+                text: root.caption-cancel;
                 enabled: root.cancel-enabled;
                 clicked => { root.cancel-clicked(); }
             }
             Button {
-                text: "START";
+                text: root.caption-start;
                 enabled: root.form-enabled && root.start-enabled;
                 clicked => { root.start-clicked(); }
             }
             Button {
-                text: "CLOSE";
+                text: root.caption-close;
                 enabled: root.close-enabled;
                 clicked => { root.close-clicked(); }
             }

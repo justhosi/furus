@@ -1164,6 +1164,29 @@ fn render(session: &Session, ui: &MainWindow) {
         lang,
         "IDS_FORMAT_OPTIONS_TXT",
     )));
+    ui.set_caption_select(SharedString::from(caption(bridge, lang, "IDC_SELECT")));
+    ui.set_caption_image_option(SharedString::from(caption(
+        bridge,
+        lang,
+        "IDS_IMAGE_OPTION_TXT",
+    )));
+    ui.set_caption_volume_label(SharedString::from(caption(bridge, lang, "IDS_LABEL_TXT")));
+    ui.set_caption_extended_label(SharedString::from(caption(
+        bridge,
+        lang,
+        "IDC_EXTENDED_LABEL",
+    )));
+    ui.set_caption_quick_format(SharedString::from(caption(
+        bridge,
+        lang,
+        "IDC_QUICK_FORMAT",
+    )));
+    ui.set_caption_bad_blocks(SharedString::from(caption(bridge, lang, "IDC_BAD_BLOCKS")));
+    ui.set_caption_start(SharedString::from(caption(bridge, lang, "IDC_START")));
+    // `MSG_007` is Cancel in IDD_DIALOG; `IDCANCEL` is Close there. `IDOK`
+    // (OK/بستن) lives only in the About box and is deliberately not used.
+    ui.set_caption_cancel(SharedString::from(caption(bridge, lang, "MSG_007")));
+    ui.set_caption_close(SharedString::from(caption(bridge, lang, "IDCANCEL")));
 
     let prefs = &session.prefs;
     ui.set_advanced_visible(prefs.advanced_visible());
