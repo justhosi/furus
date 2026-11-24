@@ -65,7 +65,7 @@ fn dist_archive_is_byte_identical() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The exact 12 paths staged by `stage_tree`, with their expected modes.
+/// The exact 13 paths staged by `stage_tree`, with their expected modes.
 /// Binaries, the helper and the postinst are 0755; all data is 0644.
 const STAGED_LAYOUT: &[(&str, u32)] = &[
     ("usr/bin/furus", 0o755),
@@ -90,6 +90,7 @@ const STAGED_LAYOUT: &[(&str, u32)] = &[
         0o644,
     ),
     ("usr/share/doc/furus/LICENSES.md", 0o644),
+    ("usr/share/furus-linux/assets/RCDATA_500.bin", 0o644),
     ("DEBIAN/control", 0o644),
     ("DEBIAN/postinst", 0o755),
 ];
@@ -115,7 +116,7 @@ fn staged_layout_has_exact_paths_and_modes() {
         assert_eq!(actual, *mode, "wrong mode for {rel}: {actual:o}");
     }
 
-    // No extra staged files beyond the 12 (collect_staged walks the tree).
+    // No extra staged files beyond the 13 (collect_staged walks the tree).
     let (_, files) = collect_staged(&staging).unwrap();
     assert_eq!(files.len(), STAGED_LAYOUT.len());
 

@@ -55,4 +55,5 @@ package() {
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.furuslinux.Furus.svg"
   install -Dm644 "${srcdir}/usr/share/doc/furus/LICENSES.md" \
     "${pkgdir}/usr/share/licenses/furus/LICENSES.md"
+  install -Dm644 "${srcdir}/usr/share/furus-linux/assets/RCDATA_500.bin" "${pkgdir}/usr/share/furus-linux/assets/RCDATA_500.bin"
 }

@@ -50,6 +50,7 @@ archived `docs/handoffs/HANDOFF-root-S27-archive.md`.
 | `arch/PKGBUILD` | release-bundle metadata for Arch source builds |
 | `rpm/furus.spec` | release-bundle metadata for RPM builds |
 | `LICENSES.md` (repository root) | `/usr/share/licenses/furus/LICENSES.md` |
+| assets/resources/RCDATA_500.bin | /usr/share/furus-linux/assets/RCDATA_500.bin |
 
 Binaries, built and installed by `xtask dist` from the release build:
 

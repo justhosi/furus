@@ -2828,3 +2828,35 @@ refreshed once with `cargo xtask size --write-baseline` as sanctioned;
 all six gates then passed. See
 `docs/handoffs/HANDOFF-S38-slice-2.md` for the verbatim results and
 remaining work.
+
+## S38 — Locale catalog packaging (slice 3/4)
+
+The locale catalog blob `assets/resources/RCDATA_500.bin` (id 500 in
+`assets/manifest.json`) now ships in every native package. At runtime
+`furus_core::paths::asset_path` resolves the catalog through the FHS
+layout to `/usr/bin/../share/furus-linux/assets/RCDATA_500.bin`, i.e.
+the installed file is `/usr/share/furus-linux/assets/RCDATA_500.bin`.
+That path is deliberately outside the `LICENSES.md` convention and
+under `furus-linux/assets`, matching the runtime resolver exactly; the
+file is a data asset (mode `0644`), not a binary, so no size-baseline
+change is involved.
+
+`xtask dist` stages the asset from the repository root with `stage_copy`
+into the same FHS tree already used for binaries and metadata. Because
+the tarball, the `.deb`, the `.rpm` and the `.pkg.tar.zst` are all built
+from that one staged tree (the RPM and Arch recipes in CI consume the
+dist tarball, they do not recompile or fetch anything), one staging
+call keeps all four formats consistent. The RPM `%install`/`%files`
+and the Arch `package()` copy the staged file into the package payload,
+and `.github/workflows/release.yml` verifies its presence in both
+package file listings. This matters because a binary-only package would
+look intact but lose the catalog at runtime: the resolver finds a path
+that no package owns.
+
+The release manifest and `SHA256SUMS` handling are unchanged: the
+asset rides inside the existing dist tarball and native packages, and
+the publish job still builds one `SHA256SUMS` over the same four
+artifact kinds. No new artifact, checksum entry or source is added, and
+the Arch recipe keeps its existing `SKIP` digest because the tarball is
+verified upstream in the workflow. See
+`docs/handoffs/HANDOFF-S38-slice-3.md` for the verbatim gate results.

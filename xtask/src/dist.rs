@@ -137,6 +137,12 @@ fn stage_tree(
     let licenses = std::fs::read(root.join("LICENSES.md"))
         .context("cannot read LICENSES.md from the repo root")?;
     stage_bytes(staging, "usr/share/doc/furus/LICENSES.md", &licenses, 0o644)?;
+    stage_copy(
+        &root.join("assets/resources/RCDATA_500.bin"),
+        staging,
+        "usr/share/furus-linux/assets/RCDATA_500.bin",
+        0o644,
+    )?;
 
     // `Architecture: any` is literal in the source; rewrite exactly that one
     // line for the concrete target (validated by validate_deb_control).
