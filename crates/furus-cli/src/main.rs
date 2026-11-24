@@ -37,10 +37,14 @@ use std::path::PathBuf;
 use clap::Parser;
 use furus_core::error::CoreError;
 use furus_core::planner;
+use furus_core::windows::wue::host_locale_to_windows_tag;
+use furus_core::windows::wue::validate_locale_tag;
+use furus_core::windows::wue::validate_username;
 use furus_linux::MountTable;
 use furus_linux::SwapEntry;
 use furus_linux::SysfsRoot;
 use furus_linux::mounts::read_swaps;
+use furus_proto::WindowsCustomization;
 use serde::Serialize;
 
 use crate::cli::Cli;
@@ -315,6 +319,14 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             persistence,
             show_all,
             confirm_serial,
+            win_bypass_tpm,
+            win_bypass_nro,
+            win_local_user,
+            win_match_locale,
+            win_locale,
+            win_disable_privacy,
+            win_disable_bitlocker,
+            win_ca_2023,
             msdos_dir,
         } => {
             // Gate first, before grading or image inspection: in every
@@ -349,6 +361,64 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     message: "confirmation serial requires --show-all".to_owned(),
                 });
             }
+            // S37: the Windows User Experience flags are gated here too,
+            // before grading or image inspection: an invalid account name
+            // or locale is exit 1 in both output modes and never reaches
+            // the plan. Both text values are trimmed once at acceptance,
+            // so the stored value is exactly the validated one.
+            let usage = |message: String| Fail {
+                exit: Exit::Usage,
+                kind: "usage",
+                message,
+            };
+            let username = win_local_user.as_deref().map(str::trim);
+            let locale = win_locale.as_deref().map(str::trim);
+            let any_win_flag = *win_bypass_tpm
+                || *win_bypass_nro
+                || username.is_some()
+                || *win_match_locale
+                || locale.is_some()
+                || *win_disable_privacy
+                || *win_disable_bitlocker
+                || *win_ca_2023;
+            let windows_customization = if any_win_flag {
+                let local_account_username = match username {
+                    Some(name) => {
+                        validate_username(name).map_err(|err| usage(err.to_string()))?;
+                        Some(name.to_owned())
+                    }
+                    None => None,
+                };
+                // An explicit tag wins over --win-match-locale: the host
+                // environment is not consulted at all in that case, so
+                // the result is deterministic for the same flags.
+                let regional_locale = if let Some(tag) = locale {
+                    validate_locale_tag(tag).map_err(|err| usage(err.to_string()))?;
+                    Some(tag.to_owned())
+                } else if *win_match_locale {
+                    match host_locale_to_windows_tag() {
+                        Some(tag) => Some(tag),
+                        None => {
+                            return Err(usage(
+                                "no host locale could be determined; use --win-locale to set the regional locale explicitly".to_owned(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some(WindowsCustomization {
+                    bypass_tpm_secure_boot_ram: *win_bypass_tpm,
+                    bypass_microsoft_account: *win_bypass_nro,
+                    local_account_username,
+                    regional_locale,
+                    disable_data_collection: *win_disable_privacy,
+                    disable_bitlocker: *win_disable_bitlocker,
+                    use_ca_2023_bootloaders: *win_ca_2023,
+                })
+            } else {
+                None
+            };
             cmd_plan(
                 json,
                 cli.dry_run,
@@ -370,6 +440,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     persistence: *persistence,
                     show_all: *show_all,
                     confirmed_serial: confirm_serial.map(str::to_owned),
+                    windows_customization,
                 },
             )
         }

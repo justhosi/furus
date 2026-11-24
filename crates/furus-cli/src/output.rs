@@ -313,6 +313,33 @@ pub(crate) fn print_human_plan(built: &Plan) {
         human_lead(built.options.persistence),
         human_lead(built.options.show_all),
     );
+    if let Some(ref wue) = built.options.windows_customization
+        && !wue.is_empty()
+    {
+        let mut tweaks = Vec::new();
+        if wue.bypass_tpm_secure_boot_ram {
+            tweaks.push("bypass-tpm".to_owned());
+        }
+        if wue.bypass_microsoft_account {
+            tweaks.push("bypass-nro".to_owned());
+        }
+        if let Some(ref username) = wue.local_account_username {
+            tweaks.push(format!("local-user={username}"));
+        }
+        if let Some(ref locale) = wue.regional_locale {
+            tweaks.push(format!("locale={locale}"));
+        }
+        if wue.disable_data_collection {
+            tweaks.push("disable-privacy".to_owned());
+        }
+        if wue.disable_bitlocker {
+            tweaks.push("disable-bitlocker".to_owned());
+        }
+        if wue.use_ca_2023_bootloaders {
+            tweaks.push("ca-2023".to_owned());
+        }
+        println!("Windows customization: {}", tweaks.join(", "));
+    }
     println!("steps:");
     for (index, step) in built.steps.iter().enumerate() {
         println!("  {:>2}. {}", index + 1, describe_step(step));

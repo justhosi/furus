@@ -170,6 +170,13 @@ pub struct Options {
     /// S06 helper can tell show-all with a typed serial apart from
     /// show-all alone (PLAN §6 rule 4).
     pub confirmed_serial: Option<String>,
+    /// Windows User Experience tweaks for a `windows` bootloader plan.
+    /// Rides unchanged into the built plan's `Options` (the last,
+    /// optionally serialized member, so an absent value keeps the old
+    /// confirm hash). The front end — CLI or GUI — validates the
+    /// username and locale before handing the value here; the helper
+    /// and the XML generator re-check it before any write.
+    pub windows_customization: Option<furus_proto::WindowsCustomization>,
 }
 
 /// The platform-supplied facts about the selected target path.
@@ -566,7 +573,7 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             show_all: options.show_all,
             confirmed_serial: options.confirmed_serial.clone(),
             msdos_dir,
-            windows_customization: None,
+            windows_customization: options.windows_customization.clone(),
         },
         steps,
         confirm: String::new(),
@@ -666,6 +673,7 @@ mod tests {
             msdos_dir: None,
             iso_mode,
             bootloader: BootloaderOpt::Auto,
+            windows_customization: None,
         }
     }
 

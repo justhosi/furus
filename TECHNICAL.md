@@ -2400,8 +2400,11 @@ than `"arm64"` to `"amd64"`, so passing the literal `"amd64"` is the
 same fallback it would apply on its own and keeps both paths
 deterministic. If a future slice discovers the architecture from the
 inspected WIM/ISO, it can pass `"arm64"` here without touching the
-generator. Tests assert that generated WUE answer files carry
-`processorArchitecture="amd64"` in both pipelines.
+generator. The unit tests of the generator itself pin the attribute
+(count and value) for every component; of the two pipeline tests, only
+the `to_go` test asserts that the written answer file carries
+`processorArchitecture="amd64"` (the Standard Copy test checks the
+answer file's presence and contents without pinning that attribute).
 
 ### Symlink safety
 
@@ -2461,3 +2464,90 @@ the sanctioned `cargo xtask size --write-baseline` command: furus
 **1,834,040 B**, furus-helper **2,171,648 B**, furus-gui
 **12,809,608 B**. All three remain inside their absolute budgets, and
 `cargo xtask ci` passes its size check against the new baseline.
+
+## S37 — Windows User Experience (slice 4/6: CLI flags and planner plumbing)
+
+Slice 4 exposes the slice-2 choices on `furus plan` and threads them
+through the shared planner. It adds no schema field: the plan's last
+`Options` member (`windows_customization`) already exists from slice 1.
+No GUI control is part of this slice (that is slice 5).
+
+### Flag spelling and mapping
+
+Eight flags land on the `Command::Plan` variant, immediately after
+`--confirm-serial`; their doc comments are the `--help` text:
+
+| Flag | `WindowsCustomization` field |
+|---|---|
+| `--win-bypass-tpm` | `bypass_tpm_secure_boot_ram` |
+| `--win-bypass-nro` | `bypass_microsoft_account` |
+| `--win-local-user <USERNAME>` | `local_account_username` |
+| `--win-match-locale` / `--win-locale <BCP47>` | `regional_locale` |
+| `--win-disable-privacy` | `disable_data_collection` |
+| `--win-disable-bitlocker` | `disable_bitlocker` |
+| `--win-ca-2023` | `use_ca_2023_bootloaders` |
+
+The `--win-*` prefix keeps the global `--locale` (the CLI's own display
+locale, still inert until S24) distinct from `--win-locale` (the locale
+written into the installed Windows).
+
+### Validation location and locale precedence
+
+All validation happens in `crates/furus-cli/src/main.rs`, in the
+`Command::Plan` dispatch arm beside the existing `cluster` and
+`confirm_serial` gates — i.e. before device grading and image
+inspection, in both human and `--json` modes. Nothing is validated
+twice: the CLI calls the slice-2 helpers
+`furus_core::windows::wue::{validate_username, validate_locale_tag,
+host_locale_to_windows_tag}` directly instead of duplicating their
+rules. Both text values are trimmed once at acceptance and the trimmed
+value is the one validated and stored. A bad value returns
+`Fail { exit: Exit::Usage, kind: "usage", message: <validator text> }`,
+so it exits 1 and never becomes part of a plan.
+
+When none of the eight flags is present the CLI builds `None`. With any
+flag present it builds `Some(WindowsCustomization { .. })` with only
+the chosen values set. For the locale, an explicit `--win-locale` wins
+over `--win-match-locale` and the host-locale helper is not consulted
+at all, so the result is deterministic for the same flags. If only
+`--win-match-locale` is given, `host_locale_to_windows_tag()` supplies
+the tag; `None` there is a usage error pointing the user at
+`--win-locale` rather than a silently guessed locale.
+
+### Where the value enters the Plan, and the hash invariant
+
+`planner::Options` gains `windows_customization:
+Option<WindowsCustomization>`, documented as a value the front end
+validates before the write. `planner::build` clones it into
+`furus_proto::Options.windows_customization` — the last serialized
+member, with `skip_serializing_if = "Option::is_none"` from slice 1.
+The CLI moves its built value into the existing `planner::Options`
+literal. `plan.confirm` computation is untouched: a plan with no WUE
+flags still serializes byte-for-byte as before and keeps its confirm
+hash. Every other `planner::Options` literal (planner tests, GUI)
+passes `None`, leaving their behavior unchanged.
+
+### Human output and tests
+
+`print_human_plan` prints one extra `Windows customization:` line
+between `options:` and `steps:` only for a non-empty customization,
+listing only the set tweaks (for example `bypass-tpm, bypass-nro,
+local-user=alice, ca-2023`). None/empty prints nothing.
+
+The CLI integration suite adds three `--dry-run` tests over the
+deterministic ISO fixture: a round trip asserting the four requested
+fields set and every other option default (plus the human line), a
+table of invalid username/locale refusals with exit 1 and the
+validator's message, and explicit-locale precedence/trimming without
+process-environment mutation. `plan --help` now asserts all eight new
+spellings. No test opens a device.
+
+### Release size baseline
+
+The new flags and the planner field grow both shipped binaries past the
+slice-3 allowance, so `size-baseline.json` was rewritten with the
+sanctioned `cargo xtask size --write-baseline`: furus **1,842,952 B**
+(+8,912), furus-gui **12,809,992 B** (+384, the new `None` in the GUI
+planner literal), furus-helper unchanged at **2,171,648 B**. All stay
+inside their absolute budgets and `cargo xtask ci` passes its size
+check against the refreshed baseline.

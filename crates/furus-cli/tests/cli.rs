@@ -298,6 +298,15 @@ fn help_lists_commands_and_documented_flags() {
         "--persistence",
         "--show-all",
         "--confirm-serial",
+        // S37 Windows User Experience.
+        "--win-bypass-tpm",
+        "--win-bypass-nro",
+        "--win-local-user",
+        "--win-match-locale",
+        "--win-locale",
+        "--win-disable-privacy",
+        "--win-disable-bitlocker",
+        "--win-ca-2023",
     ] {
         assert!(out.stdout.contains(flag), "missing plan flag {flag}");
     }
@@ -690,6 +699,142 @@ fn plan_records_the_confirmed_serial_only_with_show_all() {
         value["message"].as_str().expect("msg"),
         "confirmation serial must not be empty",
     );
+}
+
+/// S37: `--win-*` flags are parsed, validated and sealed into the plan's
+/// last (optionally serialized) options field. Nothing here touches a
+/// device: the run is `--dry-run` over the deterministic ISO fixture.
+#[test]
+fn plan_windows_customization_round_trips_into_the_plan() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(
+        [
+            "--win-bypass-tpm",
+            "--win-bypass-nro",
+            "--win-local-user",
+            "alice",
+            "--win-ca-2023",
+        ]
+        .map(str::to_owned),
+    );
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{:?}", out);
+
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        parsed.options,
+        furus_proto::Options {
+            scheme: Scheme::Mbr,
+            target: furus_proto::Target::Bios,
+            filesystem: furus_proto::Filesystem::Fat32,
+            label: None,
+            cluster_bytes: None,
+            quick_format: false,
+            bad_blocks: false,
+            verify: false,
+            persistence: false,
+            show_all: false,
+            confirmed_serial: None,
+            msdos_dir: None,
+            windows_customization: Some(furus_proto::WindowsCustomization {
+                bypass_tpm_secure_boot_ram: true,
+                bypass_microsoft_account: true,
+                local_account_username: Some("alice".to_owned()),
+                use_ca_2023_bootloaders: true,
+                ..furus_proto::WindowsCustomization::default()
+            }),
+        },
+        "only the four requested WUE fields are set; the rest stay default"
+    );
+
+    // Human rendering lists exactly the chosen tweaks, and stays silent
+    // for a plan with no customization at all.
+    let mut human_args = args.clone();
+    human_args.retain(|arg| arg != "--json");
+    let human = run_args(&human_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(human.code, 0, "{:?}", human);
+    assert!(
+        human
+            .stdout
+            .contains("Windows customization: bypass-tpm, bypass-nro, local-user=alice, ca-2023"),
+        "{}",
+        human.stdout
+    );
+    let plain = plan_args(&iso, "/dev/null", true, false);
+    let plain = run_args(&plain.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(plain.code, 0, "{:?}", plain);
+    assert!(
+        !plain.stdout.contains("Windows customization:"),
+        "no tweak means no line: {}",
+        plain.stdout
+    );
+}
+
+#[test]
+fn plan_refuses_invalid_windows_username_and_locale() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+    // Each invalid value is a usage refusal (exit 1) with the shared
+    // validator's own message, before any device/image work, and never
+    // lands in a plan.
+    for (flag, value, needle) in [
+        ("--win-local-user", "Administrator", "reserved by Windows"),
+        ("--win-local-user", "  ", "must not be empty"),
+        (
+            "--win-locale",
+            "../etc/passwd",
+            "only ASCII letters, digits and hyphens",
+        ),
+    ] {
+        let mut args = plan_args(&iso, "/dev/null", true, true);
+        args.extend([flag.to_owned(), value.to_owned()]);
+        let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(out.code, 1, "{flag} {value:?}: {:?}", out);
+        let err: serde_json::Value = serde_json::from_str(&out.stdout).expect("error json");
+        assert_eq!(err["error"], "usage", "{flag} {value:?}");
+        assert!(
+            err["message"].as_str().expect("msg").contains(needle),
+            "{flag} {value:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn plan_win_locale_alone_suffices_and_wins_over_match_locale() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    // No --win-match-locale: the explicit tag is enough, so the test
+    // never reads or mutates the process environment. Both text values
+    // are trimmed once at acceptance.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-local-user", "  alice  ", "--win-locale", "  en-US  "].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{:?}", out);
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    let wue = parsed
+        .options
+        .windows_customization
+        .as_ref()
+        .expect("wue in plan");
+    assert_eq!(wue.local_account_username.as_deref(), Some("alice"));
+    assert_eq!(wue.regional_locale.as_deref(), Some("en-US"));
+
+    // With both flags the explicit tag still wins, whatever the host
+    // locale happens to be in this environment.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-match-locale", "--win-locale", "de-DE"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{:?}", out);
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    let wue = parsed
+        .options
+        .windows_customization
+        .as_ref()
+        .expect("wue in plan");
+    assert_eq!(wue.regional_locale.as_deref(), Some("de-DE"));
 }
 
 #[test]

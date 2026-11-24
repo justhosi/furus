@@ -448,6 +448,9 @@ impl GuiState {
             persistence: false,
             show_all: false,
             confirmed_serial: None,
+            // Slice 5 adds the WUE form; until then the GUI builds stock
+            // Windows plans, exactly as before this field existed.
+            windows_customization: None,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;

@@ -248,6 +248,40 @@ pub(crate) enum Command {
         /// non-removable device; requires --show-all.
         #[arg(long, value_name = "SERIAL")]
         confirm_serial: Option<String>,
+        /// Skip the Windows installer's 4 GB+ RAM, Secure Boot and
+        /// TPM 2.0 requirements (Windows User Experience).
+        #[arg(long)]
+        win_bypass_tpm: bool,
+        /// Remove the mandatory online Microsoft-account requirement so
+        /// setup can use an offline/local account (Windows User Experience).
+        #[arg(long)]
+        win_bypass_nro: bool,
+        /// Create a local Windows account with this username (Windows
+        /// User Experience). Trimmed, then validated against the SAM rules.
+        #[arg(long, value_name = "USERNAME")]
+        win_local_user: Option<String>,
+        /// Set the installed Windows regional options from the current
+        /// host locale (Windows User Experience). An explicit
+        /// --win-locale wins when both are given.
+        #[arg(long)]
+        win_match_locale: bool,
+        /// BCP-47 regional/language tag for the installed Windows, e.g.
+        /// `en-US` (Windows User Experience). Takes precedence over
+        /// --win-match-locale; trimmed, then shape-validated.
+        #[arg(long, value_name = "BCP47")]
+        win_locale: Option<String>,
+        /// Disable Windows data collection and skip the setup privacy
+        /// questions (Windows User Experience).
+        #[arg(long)]
+        win_disable_privacy: bool,
+        /// Disable BitLocker automatic device encryption on the installed
+        /// system (Windows User Experience).
+        #[arg(long)]
+        win_disable_bitlocker: bool,
+        /// Use the Windows UEFI CA 2023 `_EX` signed bootloaders instead
+        /// of the standard ones (Windows User Experience).
+        #[arg(long)]
+        win_ca_2023: bool,
     },
 
     /// Execute a previously saved plan file.
