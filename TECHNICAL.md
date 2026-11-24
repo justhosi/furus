@@ -2267,3 +2267,90 @@ This slice rewrites `size-baseline.json` with the measured release sizes
 and furus-helper past S36's committed baseline allowance. All three stay
 within their absolute budgets. This supersedes the S36 note "do not run
 `--write-baseline`"; S37 explicitly requires it.
+
+## S37 — Windows User Experience (slice 2/6: unattend.xml generation)
+
+Slice 2 extends `crates/furus-core/src/windows/wue.rs` with the answer-file
+generator. It is a pure function of `(&WindowsCustomization, TargetMode,
+&str)`: no filesystem access, no global state, and no pipeline/CLI/GUI
+wiring (that is slice 3+). The return type is the crate's `crate::Result`
+alias, so validation failures keep the same `CoreError::InvalidInput`
+shape the helper already maps to `invalid_username` / `invalid_locale`.
+
+### When no file is emitted
+
+`render_unattend_xml` returns `Ok(None)` if none of the three passes has
+anything to say. In `TargetMode::StandardInstall` the triggers are
+`bypass_tpm_secure_boot_ram`, `bypass_microsoft_account`,
+`local_account_username`, `regional_locale`, `disable_data_collection` and
+`disable_bitlocker`; in `TargetMode::WindowsToGo` the LabConfig trigger is
+not applicable, so only the other five count. `use_ca_2023_bootloaders`
+alone is deliberately **not** a trigger: it selects the 2023-signed `_EX`
+boot files, which is a boot-file placement decision with no answer-file
+setting. Emitting an `<unattend>` with no `<settings>` children for that
+case would be noise (and could mask a wiring bug), so it yields `Ok(None)`.
+
+### Root element and the `wcm` namespace
+
+The output starts with `<?xml version="1.0" encoding="utf-8"?>` followed by
+`<unattend xmlns="urn:schemas-microsoft-com:unattend"
+xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">`. The `wcm`
+prefix is required even when the root itself uses the default namespace:
+`<LocalAccount wcm:action="add">` and `<RunSynchronousCommand
+wcm:action="add">` are WMIConfig attributes, and an undeclared prefix would
+make the answer file not well-formed. Output is indented with two spaces
+per level for reviewability; whitespace is insignificant to Setup.
+
+### Pass-by-pass structure
+
+Passes are real `<settings pass="...">` elements, emitted only when needed:
+
+1. **`windowsPE`** — standard install only, and only for
+   `bypass_tpm_secure_boot_ram`. Component `Microsoft-Windows-Setup` emits
+   one `RunSynchronous` block with exactly three `wcm:action="add"`
+   commands, orders 1..3: the `BypassTPMCheck`, `BypassSecureBootCheck`
+   and `BypassRAMCheck` `reg add` writes under
+   `HKLM\SYSTEM\Setup\LabConfig`.
+2. **`specialize`** — both modes, when `bypass_microsoft_account` or
+   `disable_bitlocker`. Component `Microsoft-Windows-Deployment` emits
+   `BypassNRO` (when Microsoft-account sign-in is skipped) and
+   `PreventDeviceEncryption` (when BitLocker is disabled) as sequential
+   `RunSynchronousCommand`s starting at order 1.
+3. **`oobeSystem`** — both modes, when a local username, a locale tag,
+   data-collection opt-out or Microsoft-account bypass is set. Component
+   `Microsoft-Windows-International-Core` carries `InputLocale`,
+   `SystemLocale`, `UILanguage` and `UserLocale` (all the same validated
+   tag) when one was supplied. Component `Microsoft-Windows-Shell-Setup`
+   is emitted only when it has content: an `<OOBE>` block when data
+   collection is disabled or the account screen is bypassed, and a
+   passwordless `<LocalAccount wcm:action="add">` with
+   `<Group>Administrators</Group>` and an empty `<Value>` +
+   `<PlainText>true</PlainText>` when a username was supplied. The
+   `HideOnlineAccountScreens` element is tied to the account bypass and
+   `ProtectYourPC=3` to the telemetry opt-out, so each flag controls only
+   its own elements.
+
+### Escaping and defence in depth
+
+`xml_escape` replaces `&` first, then `<`, `>`, `"` and `'`, so the `&`
+of an inserted entity is never escaped twice. Every interpolated plan
+value (username, locale tag) goes through it, as do the fixed component
+names and architecture string for uniformity. Independently, the
+generator re-runs `validate_username` and `validate_locale_tag` on the
+cfg's `Option` fields *before* escaping, propagating errors with `?`.
+This means a hand-built plan that bypasses the helper's pre-flight gate
+still cannot inject markup or create a reserved account: escaping keeps
+the XML well-formed, while validation keeps the value semantically safe.
+The registry command lines are fixed constants; only their numeric
+`<Order>` is computed.
+
+### Architecture mapping
+
+`arch` is normalised before use: only `"arm64"` stays `arm64`; `"amd64"`
+and anything else (including an x86_64 Windows image described as "x86")
+map to `amd64`. The result is emitted as the `processorArchitecture`
+attribute of every `<component>` element — Setup, Deployment,
+International-Core and Shell-Setup — matching real unattend.xml, where
+the attribute belongs on the component rather than on the individual
+`wcm:action` child. Tests pin the count of such attributes (four for a
+fully populated cfg) and assert the unwanted architecture never appears.

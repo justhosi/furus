@@ -1,11 +1,15 @@
-//! Windows User Experience (S37, slice 1) — validation of the host-side
-//! choices carried by [`furus_proto::WindowsCustomization`].
+//! Windows User Experience (S37, slice 2) — validation of the host-side
+//! choices carried by [`furus_proto::WindowsCustomization`], plus the
+//! unattend.xml generator those choices drive.
 //!
-//! The unattend XML generator lands in the next slice; this module owns
-//! only the fail-closed checks that make a hand-built plan's username and
-//! locale safe to interpolate into that XML. Every error is an
-//! [`CoreError::InvalidInput`] with a message fit for the helper's
+//! The validators are defence in depth: they make a hand-built plan's
+//! username and locale safe to interpolate even if it bypassed the helper's
+//! pre-flight gate. [`render_unattend_xml`] emits only the setup passes the
+//! chosen tweaks need and escapes every interpolated value. Every error is
+//! a [`CoreError::InvalidInput`] with a message fit for the helper's
 //! `invalid_username` / `invalid_locale` refusals.
+
+use furus_proto::WindowsCustomization;
 
 use crate::error::CoreError;
 
@@ -143,11 +147,232 @@ fn parse_host_locale(raw: &str) -> Option<String> {
     Some(tag)
 }
 
+/// Which Windows setup the answer file targets.
+///
+/// A Windows To Go image is not a bootable installer flow, so the
+/// `windowsPE` LabConfig checks are emitted only for a standard install.
+/// The `specialize` and `oobeSystem` passes are shared by both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMode {
+    /// Regular Windows installer booted from the prepared media.
+    StandardInstall,
+    /// Windows To Go image written to the target.
+    WindowsToGo,
+}
+
+/// Escape `value` for unattend XML text or attribute values.
+///
+/// `&` is replaced first so the ampersands introduced by the later entity
+/// replacements are never escaped a second time.
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Append one indented line to the answer file under construction.
+fn push_line(out: &mut String, indent: usize, text: impl AsRef<str>) {
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+    out.push_str(text.as_ref());
+    out.push('\n');
+}
+
+/// Open a `<component>` element.
+///
+/// `name` is one of the fixed component names below and `arch` has been
+/// normalised to `amd64`/`arm64` by the caller. Both still go through
+/// [`xml_escape`] so no interpolated value can inject markup.
+fn component_open(name: &str, arch: &str) -> String {
+    let name = xml_escape(name);
+    let arch = xml_escape(arch);
+    format!(
+        "<component name=\"{name}\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">"
+    )
+}
+
+/// Build a pass's `RunSynchronous`/`RunSynchronousCommand` block, numbering
+/// commands from 1 in insertion order.
+fn push_synchronous_commands(out: &mut String, commands: &[&str]) {
+    push_line(out, 3, "<RunSynchronous>");
+    for (index, command) in commands.iter().enumerate() {
+        let order = index + 1;
+        let command = xml_escape(command);
+        push_line(out, 4, "<RunSynchronousCommand wcm:action=\"add\">");
+        push_line(out, 5, format!("<Order>{order}</Order>"));
+        push_line(out, 5, format!("<CommandLine>{command}</CommandLine>"));
+        push_line(out, 4, "</RunSynchronousCommand>");
+    }
+    push_line(out, 3, "</RunSynchronous>");
+}
+
+/// Render the unattend answer file for `cfg`, or `None` when no tweak needs
+/// one.
+///
+/// The three registry command literals are fixed constants. The only values
+/// interpolated from a plan are the username and the locale tag, both
+/// revalidated here before escaping so a hand-built plan cannot smuggle
+/// markup past the helper's pre-flight gate. `use_ca_2023_bootloaders` is a
+/// boot-file-only choice and never produces XML on its own.
+pub fn render_unattend_xml(
+    cfg: &WindowsCustomization,
+    mode: TargetMode,
+    arch: &str,
+) -> crate::Result<Option<String>> {
+    if let Some(user) = cfg.local_account_username.as_deref() {
+        validate_username(user)?;
+    }
+    if let Some(tag) = cfg.regional_locale.as_deref() {
+        validate_locale_tag(tag)?;
+    }
+
+    let windows_pe = mode == TargetMode::StandardInstall && cfg.bypass_tpm_secure_boot_ram;
+    let specialize = cfg.bypass_microsoft_account || cfg.disable_bitlocker;
+    let oobe_system = cfg.local_account_username.is_some()
+        || cfg.regional_locale.is_some()
+        || cfg.disable_data_collection
+        || cfg.bypass_microsoft_account;
+    if !windows_pe && !specialize && !oobe_system {
+        return Ok(None);
+    }
+
+    // The only component architecture Windows images need here is amd64 or
+    // arm64; an "x86" description of an x86_64 image (or any other value)
+    // falls back to amd64 so the answer file is never malformed.
+    let arch = if arch == "arm64" { "arm64" } else { "amd64" };
+
+    let mut xml = String::new();
+    push_line(&mut xml, 0, "<?xml version=\"1.0\" encoding=\"utf-8\"?>");
+    push_line(
+        &mut xml,
+        0,
+        "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">",
+    );
+
+    if windows_pe {
+        push_line(&mut xml, 1, "<settings pass=\"windowsPE\">");
+        push_line(&mut xml, 2, component_open("Microsoft-Windows-Setup", arch));
+        push_synchronous_commands(
+            &mut xml,
+            &[
+                r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f",
+                r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f",
+                r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f",
+            ],
+        );
+        push_line(&mut xml, 2, "</component>");
+        push_line(&mut xml, 1, "</settings>");
+    }
+
+    if specialize {
+        push_line(&mut xml, 1, "<settings pass=\"specialize\">");
+        push_line(
+            &mut xml,
+            2,
+            component_open("Microsoft-Windows-Deployment", arch),
+        );
+        let mut commands = Vec::new();
+        if cfg.bypass_microsoft_account {
+            commands.push(
+                r"reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f",
+            );
+        }
+        if cfg.disable_bitlocker {
+            commands.push(
+                r"reg add HKLM\SYSTEM\CurrentControlSet\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f",
+            );
+        }
+        push_synchronous_commands(&mut xml, &commands);
+        push_line(&mut xml, 2, "</component>");
+        push_line(&mut xml, 1, "</settings>");
+    }
+
+    if oobe_system {
+        push_line(&mut xml, 1, "<settings pass=\"oobeSystem\">");
+        if let Some(tag) = cfg.regional_locale.as_deref() {
+            let tag = xml_escape(tag);
+            push_line(
+                &mut xml,
+                2,
+                component_open("Microsoft-Windows-International-Core", arch),
+            );
+            for element in ["InputLocale", "SystemLocale", "UILanguage", "UserLocale"] {
+                push_line(&mut xml, 3, format!("<{element}>{tag}</{element}>"));
+            }
+            push_line(&mut xml, 2, "</component>");
+        }
+
+        let oobe = cfg.disable_data_collection || cfg.bypass_microsoft_account;
+        let local_account = cfg.local_account_username.as_deref();
+        if oobe || local_account.is_some() {
+            push_line(
+                &mut xml,
+                2,
+                component_open("Microsoft-Windows-Shell-Setup", arch),
+            );
+            if oobe {
+                push_line(&mut xml, 3, "<OOBE>");
+                push_line(&mut xml, 4, "<HideEULAPage>true</HideEULAPage>");
+                push_line(
+                    &mut xml,
+                    4,
+                    "<HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>",
+                );
+                if cfg.bypass_microsoft_account {
+                    push_line(
+                        &mut xml,
+                        4,
+                        "<HideOnlineAccountScreens>true</HideOnlineAccountScreens>",
+                    );
+                }
+                push_line(
+                    &mut xml,
+                    4,
+                    "<HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>",
+                );
+                if cfg.disable_data_collection {
+                    push_line(&mut xml, 4, "<ProtectYourPC>3</ProtectYourPC>");
+                }
+                push_line(&mut xml, 3, "</OOBE>");
+            }
+            if let Some(user) = local_account {
+                let user = xml_escape(user);
+                push_line(&mut xml, 3, "<UserAccounts>");
+                push_line(&mut xml, 4, "<LocalAccounts>");
+                push_line(&mut xml, 5, "<LocalAccount wcm:action=\"add\">");
+                push_line(&mut xml, 6, format!("<Name>{user}</Name>"));
+                push_line(&mut xml, 6, format!("<DisplayName>{user}</DisplayName>"));
+                push_line(&mut xml, 6, "<Group>Administrators</Group>");
+                push_line(&mut xml, 6, "<Password>");
+                push_line(&mut xml, 7, "<Value></Value>");
+                push_line(&mut xml, 7, "<PlainText>true</PlainText>");
+                push_line(&mut xml, 6, "</Password>");
+                push_line(&mut xml, 5, "</LocalAccount>");
+                push_line(&mut xml, 4, "</LocalAccounts>");
+                push_line(&mut xml, 3, "</UserAccounts>");
+            }
+            push_line(&mut xml, 2, "</component>");
+        }
+        push_line(&mut xml, 1, "</settings>");
+    }
+
+    push_line(&mut xml, 0, "</unattend>");
+    Ok(Some(xml))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::TargetMode;
+    use super::WindowsCustomization;
     use super::parse_host_locale;
+    use super::render_unattend_xml;
     use super::validate_locale_tag;
     use super::validate_username;
+    use super::xml_escape;
 
     fn refused(result: Result<(), crate::error::CoreError>) -> String {
         match result {
@@ -258,5 +483,216 @@ mod tests {
         assert_eq!(parse_host_locale("POSIX"), None);
         assert_eq!(parse_host_locale(""), None);
         assert_eq!(parse_host_locale("not a locale"), None);
+    }
+
+    fn full_customization() -> WindowsCustomization {
+        WindowsCustomization {
+            bypass_tpm_secure_boot_ram: true,
+            bypass_microsoft_account: true,
+            local_account_username: Some("alice".to_string()),
+            regional_locale: Some("en-US".to_string()),
+            disable_data_collection: true,
+            disable_bitlocker: true,
+            use_ca_2023_bootloaders: true,
+        }
+    }
+
+    fn rendered(cfg: &WindowsCustomization, mode: TargetMode, arch: &str) -> String {
+        match render_unattend_xml(cfg, mode, arch) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => panic!("expected unattend XML, got None"),
+            Err(error) => panic!("rendering failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn xml_escape_replaces_all_five_entities_in_order() {
+        assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
+        assert_eq!(xml_escape("already safe"), "already safe");
+        assert_eq!(
+            xml_escape("a&b <c> \"d\" 'e'"),
+            "a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;"
+        );
+    }
+
+    #[test]
+    fn empty_configuration_emits_no_xml() {
+        assert!(matches!(
+            render_unattend_xml(
+                &WindowsCustomization::default(),
+                TargetMode::StandardInstall,
+                "amd64"
+            ),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn bootloaders_only_emits_no_xml() {
+        let cfg = WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        assert!(matches!(
+            render_unattend_xml(&cfg, TargetMode::StandardInstall, "amd64"),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn full_customization_emits_every_pass() {
+        let xml = rendered(&full_customization(), TargetMode::StandardInstall, "amd64");
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"));
+        assert!(xml.contains(
+            "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">"
+        ));
+        // Passes are real `settings pass="..."` elements; the pass names
+        // windowsPE/specialize/oobeSystem are their attribute values.
+        assert!(xml.contains("pass=\"windowsPE\""));
+        assert!(xml.contains("pass=\"specialize\""));
+        assert!(xml.contains("pass=\"oobeSystem\""));
+        for command in [
+            r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f",
+            r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f",
+            r"reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f",
+            r"reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f",
+            r"reg add HKLM\SYSTEM\CurrentControlSet\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f",
+        ] {
+            assert!(xml.contains(command), "'{command}' missing");
+        }
+        for order in ["<Order>1</Order>", "<Order>2</Order>", "<Order>3</Order>"] {
+            assert!(xml.contains(order), "'{order}' missing");
+        }
+        for element in ["InputLocale", "SystemLocale", "UILanguage", "UserLocale"] {
+            assert!(
+                xml.contains(&format!("<{element}>en-US</{element}>")),
+                "'{element}' missing"
+            );
+        }
+        assert!(xml.contains("<ProtectYourPC>3</ProtectYourPC>"));
+        assert!(xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
+        assert!(xml.contains("<LocalAccount wcm:action=\"add\">"));
+        assert!(xml.contains("<Name>alice</Name>"));
+        assert!(xml.contains("<DisplayName>alice</DisplayName>"));
+        assert!(xml.contains("<Group>Administrators</Group>"));
+        assert!(xml.contains("<Value></Value>"));
+        assert!(xml.contains("<PlainText>true</PlainText>"));
+        assert!(xml.ends_with("</unattend>\n"));
+        assert_eq!(
+            xml.matches("RunSynchronousCommand wcm:action=\"add\"")
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn windows_to_go_skips_the_windows_pe_pass() {
+        let xml = rendered(&full_customization(), TargetMode::WindowsToGo, "amd64");
+        assert!(!xml.contains("pass=\"windowsPE\""));
+        assert!(xml.contains("pass=\"specialize\""));
+        assert!(xml.contains("pass=\"oobeSystem\""));
+    }
+
+    #[test]
+    fn bitlocker_only_emits_the_specialize_pass() {
+        let cfg = WindowsCustomization {
+            disable_bitlocker: true,
+            ..WindowsCustomization::default()
+        };
+        let xml = rendered(&cfg, TargetMode::StandardInstall, "amd64");
+        assert!(xml.contains("pass=\"specialize\""));
+        assert!(xml.contains("PreventDeviceEncryption"));
+        assert!(!xml.contains("pass=\"windowsPE\""));
+        assert!(!xml.contains("pass=\"oobeSystem\""));
+        assert!(!xml.contains("<OOBE>"));
+        assert!(!xml.contains("<UserAccounts>"));
+    }
+
+    #[test]
+    fn locale_only_emits_locale_tags_without_shell_setup() {
+        let cfg = WindowsCustomization {
+            regional_locale: Some("fa-IR".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let xml = rendered(&cfg, TargetMode::StandardInstall, "amd64");
+        assert!(xml.contains("pass=\"oobeSystem\""));
+        for element in ["InputLocale", "SystemLocale", "UILanguage", "UserLocale"] {
+            assert!(
+                xml.contains(&format!("<{element}>fa-IR</{element}>")),
+                "'{element}' missing"
+            );
+        }
+        assert!(!xml.contains("<OOBE>"));
+        assert!(!xml.contains("<UserAccounts>"));
+        assert!(!xml.contains("Microsoft-Windows-Shell-Setup"));
+        assert!(!xml.contains("pass=\"windowsPE\""));
+        assert!(!xml.contains("pass=\"specialize\""));
+    }
+
+    #[test]
+    fn oobe_flags_gate_their_own_elements() {
+        let account_only = WindowsCustomization {
+            bypass_microsoft_account: true,
+            ..WindowsCustomization::default()
+        };
+        let xml = rendered(&account_only, TargetMode::StandardInstall, "amd64");
+        assert!(xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
+        assert!(!xml.contains("<ProtectYourPC>3</ProtectYourPC>"));
+
+        let telemetry_only = WindowsCustomization {
+            disable_data_collection: true,
+            ..WindowsCustomization::default()
+        };
+        let xml = rendered(&telemetry_only, TargetMode::StandardInstall, "amd64");
+        assert!(xml.contains("<ProtectYourPC>3</ProtectYourPC>"));
+        assert!(!xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
+        assert!(xml.contains("<HideEULAPage>true</HideEULAPage>"));
+    }
+
+    #[test]
+    fn architecture_is_normalized_to_amd64_or_arm64() {
+        let cfg = full_customization();
+        for (input, expected) in [
+            ("arm64", "arm64"),
+            ("x86_64", "amd64"),
+            ("x86", "amd64"),
+            ("", "amd64"),
+        ] {
+            let xml = rendered(&cfg, TargetMode::StandardInstall, input);
+            let pattern = format!("processorArchitecture=\"{expected}\"");
+            assert_eq!(xml.matches(&pattern).count(), 4, "'{input}' mapped wrongly");
+            let other = if expected == "arm64" {
+                "amd64"
+            } else {
+                "arm64"
+            };
+            assert!(!xml.contains(&format!("processorArchitecture=\"{other}\"")));
+        }
+    }
+
+    #[test]
+    fn invalid_username_in_cfg_is_refused_before_rendering() {
+        let cfg = WindowsCustomization {
+            local_account_username: Some("Administrator".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let error = match render_unattend_xml(&cfg, TargetMode::StandardInstall, "amd64") {
+            Ok(_) => panic!("expected a refusal, got XML"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn invalid_locale_in_cfg_is_refused_before_rendering() {
+        let cfg = WindowsCustomization {
+            regional_locale: Some("en_US".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let error = match render_unattend_xml(&cfg, TargetMode::StandardInstall, "amd64") {
+            Ok(_) => panic!("expected a refusal, got XML"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("regional locale"), "{error}");
     }
 }
