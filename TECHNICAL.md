@@ -2672,3 +2672,31 @@ so `size-baseline.json` was refreshed with the sanctioned
 furus-helper **2,171,648 B** unchanged, furus-gui **12,849,032 B**
 (+39,040). All remain inside their absolute budgets and `cargo xtask ci`
 passes its size check against the refreshed baseline.
+
+## S37 — Windows User Experience (slice 6/6: final acceptance)
+
+The final gate was run from the repo root with
+`export PATH="$HOME/.cargo/bin:$PATH"` after all five code slices landed;
+every command exited 0. `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` were clean;
+`cargo test --workspace` reported **2004 passed / 0 failed / 29 ignored =
+2033** across 30 result lines (up from S36's 1990); `cargo xtask ci` ended
+`advisories ok, bans ok, licenses ok, sources ok` / `SKIP (not installed):
+cargo-audit` / `ci: all gates passed`; `cargo xtask qa` ended
+`qa: all suites passed`; and `git diff --check` was clean. Pre-existing
+environment skips remain the `tier1/pipeline-loop` privilege skip, one
+caller-supplied-`grldr` QEMU ignore, absent `dpkg-deb` (`.deb` not built),
+and cargo-deny's duplicate-`zbus` warnings from Slint's pinned tree.
+
+`cargo xtask dist` (default out-dir only, never `./build`) built release
+binaries within all budgets — furus 1,842,952 B / 3,000,000, furus-helper
+2,171,648 B / 2,500,000, furus-gui 12,849,032 B / 14,000,000 — and produced
+the single artifact
+`target/dist/x86_64-unknown-linux-gnu/furus-0.1.1-x86_64-unknown-linux-gnu.tar.gz`
+(8,283,864 B, SHA256
+`23652e4b90c4e8042713b0194ec8fe2141d7e2cdc3347c8ff379c4dc9c17aa2a`,
+`sha256sum -c SHA256SUMS` → OK). `size-baseline.json` was last written in
+slice 5 and was not touched here. The authoritative six-slice record,
+guardrails and manual sign-off checklist live in
+`docs/handoffs/HANDOFF-S37.md`. No tag or push was made; publication is left
+to manual maintainer / `Publisher` sign-off.
