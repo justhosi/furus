@@ -2700,3 +2700,78 @@ slice 5 and was not touched here. The authoritative six-slice record,
 guardrails and manual sign-off checklist live in
 `docs/handoffs/HANDOFF-S37.md`. No tag or push was made; publication is left
 to manual maintainer / `Publisher` sign-off.
+
+## S38 — UDF+ISO9660 bridge Windows detection (slice 1/4)
+
+### Why a bridge needs two readers
+
+`analyze` used to consume the one `Box<dyn Volume>` into whichever
+reader the first positive probe selected. A bridge image carries both
+signals: the ISO9660 `CD001` magic at `0x8001` and a valid UDF anchor at
+sector 256. The ISO side of a bridge is typically a tiny stub (a root
+and a `README.TXT`), while the Windows install payload lives in the UDF
+tree, so classifying only the ISO side reported `is_windows: false`.
+
+The fix begins before either reader is opened: `analyze` converts the
+box into `Rc<dyn Volume>`, probes ISO magic and the UDF anchor through
+borrows of that one store, then hands each reader a boxed `SharedVolume`
+holding a clone of the `Rc`. `SharedVolume` forwards `total_bytes`,
+`read_exact_at` and the backend `sector_size`, and refuses
+`write_all_at` with `CoreError::invalid("shared image volume is
+read-only")`; `flush` keeps its default. No new crate, no `unsafe`, no
+clone of the underlying image bytes.
+
+Pure ISO and pure UDF paths keep their old semantics. A dual-signal
+image is treated as a bridge only when `is_udf_bridge_stub` agrees: UDF
+probed positive, the ISO index is complete and holds at most the root
+plus one entry, and no Windows/Linux boot, install, metadata, EFI or
+bootloader marker appears in that ISO tree. A truncated index vetoes the
+bridge — "not seen within the cap" is not "absent" — so a hostile image
+cannot hide a real installer behind a stub-sized index.
+
+### One UDF tail for both paths
+
+The UDF half of `analyze` moved unchanged into `analyze_udf(reader,
+iso_catalog, iso_labels)`. Pure UDF calls it with `None`/`None` and keeps
+`kind: "udf"`, `is_iso: false`. The bridge calls it with the ISO primary
+and highest-level Joliet labels and with the owned El Torito
+`BootCatalog` that the ISO reader produced; the catalog is parsed into
+an owned value before the switch, so no `WimFile<'a>` or other borrow
+outlives its reader. The returned report is then rewritten to
+`kind: "iso"` and `is_iso: true` while `is_udf: true` and
+`labels.udf: Some(..)` survive. The CLI/GUI branch on `kind == "iso"`,
+so the label stays compatible while the UDF metadata is no longer
+thrown away. Passing the ISO catalog into `classify_boot` preserves
+`has_bios`/`has_efi` from the El Torito validation, initial entry and
+sections; on a pure UDF image those flags still come from the EFI file
+fallback alone.
+
+### Windows payload markers
+
+`classify_windows` now treats `/sources/install.swm`, the
+`/x64/sources/...` and `/x86/sources/...` copies of boot.wim,
+install.wim, install.esd and install.swm, and `/bootmgr.efi` paired with
+`/setup.exe` as Windows marks. All comparisons go through
+`TreeIndex::has` (ASCII-case-insensitive, optional leading slash), so
+the marker lists double as WIM-open candidates:
+`open_iso_wim_first`/`open_udf_wim_first` try root, then x64, then x86,
+for each of WIM, split SWM and ESD. Priority stays plain WIM over split
+SWM over ESD; `udf_wants_entries` triggers the one extra walk for the
+same paths, keeping the walk budget at one per analysis.
+
+### Fixtures and proof
+
+The report tests now build a shared synthetic UDF fixture (2048-byte
+blocks, anchor at 256, partition at 300, embedded file entries) that a
+later slice can reuse. A `BridgeVolume` test adapter gives the ISO
+reader its descriptors and the UDF reader its recognition sequence over
+the bytes both claim at 32768..38912 — the same per-reader view a real
+bridge disc presents; it never appears in production code. Bridge tests
+pin `kind == "iso"` with `is_iso && is_udf`, the UDF label and WIM
+editions, and BIOS+EFI flags from an El Torito catalog; separate tests
+pin split SWM, x64/x86 WIM trees, `bootmgr.efi`, the stub gate, the
+read-only adapter and an unchanged multi-entry Linux ISO classification.
+`cargo xtask ci` first failed its size gate (the CLI grew 4,384 B against
+a 4,096 B allowance), so `cargo xtask size --write-baseline` was run once
+as sanctioned and all six required gates then passed with zero failures;
+see `docs/handoffs/HANDOFF-S38-slice-1.md` for the verbatim results.

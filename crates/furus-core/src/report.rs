@@ -36,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -133,14 +134,17 @@ pub struct ImageReport {
     /// The image family label: `"iso"` when bytes `0x8001..0x8006`
     /// read `CD001`, `"udf"` when the sector-256 anchor probe
     /// validates, `"raw"` for anything else. An image carrying both
-    /// signals reads as `"iso"`: the ISO probe runs first.
+    /// signals still reads as `"iso"`: the ISO probe runs first, and
+    /// the `"iso"` label is what the CLI/GUI callers key off even for a
+    /// bridge image whose ISO tree is only a stub).
     pub kind: String,
     /// True when the ISO probe matched (see [`kind`](Self::kind)).
     pub is_iso: bool,
-    /// True when the UDF anchor probe validated and no ISO magic
-    /// matched: ISO wins over UDF, so a bridge image carrying both
-    /// reads as ISO with this false and [`labels`](Self::labels)
-    /// `udf` unset.
+    /// True when the UDF anchor probe validated. A bridge image whose
+    /// ISO tree is only a stub carries both signals: it keeps
+    /// [`kind`](Self::kind) `"iso"` for the callers, but this stays
+    /// true and [`labels`](Self::labels) `udf` is filled from the UDF
+    /// descriptor. A pure ISO image leaves this false.
     pub is_udf: bool,
     /// True when slice 3/6 proves a Windows payload (path rules over
     /// the tree index plus the WIM contents below).
@@ -182,8 +186,9 @@ pub struct ImageReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wim_images: Vec<WimImage>,
     /// Label candidates from the volume descriptors (slice 1 fills
-    /// these). ISO wins over UDF: on a bridge image only `primary`
-    /// and `joliet` fill, `udf` stays `None`.
+    /// these). On a pure ISO image only `primary`/`joliet` fill; on a
+    /// bridge image the UDF label fills too, so all three are present
+    /// even though [`kind`](Self::kind) stays `"iso"`.
     pub labels: Labels,
     /// True when the tree index hit [`MAX_ENTRIES`] or [`MAX_DEPTH`],
     /// or when the underlying walk refused partway: an absent path
@@ -386,6 +391,57 @@ impl TreeIndex {
     }
 }
 
+/// True when the ISO side of a dual-signal image is only a bridge stub:
+/// the UDF anchor probed positive, the ISO walk completed within its
+/// caps, and the ISO tree holds nothing but the root and at most one
+/// harmless file (typically `README.TXT`).
+///
+/// Windows and Linux installers must never be reinterpreted through
+/// UDF just because the image also has a UDF descriptor, so every boot,
+/// install, distro-metadata and bootloader marker vetoes the bridge —
+/// including the x64/x86 trees and the EFI files. A truncated index
+/// vetoes it too: "not seen within the cap" must not be mistaken for
+/// "absent". Later slices reuse this to decide whether a bridge's WIM
+/// payload is worth opening from the UDF side.
+pub(crate) fn is_udf_bridge_stub(iso_index: &TreeIndex, udf_present: bool) -> bool {
+    if !udf_present || iso_index.is_truncated() || iso_index.nodes().len() > 2 {
+        return false;
+    }
+    const VETO: &[&str] = &[
+        BOOTMGR,
+        BOOTMGR_EFI,
+        SETUP_EXE,
+        TXTSETUP_SIF,
+        TXTSETUP_SIF_I386,
+        TXTSETUP_SIF_AMD64,
+        MININT,
+        DISK_INFO,
+        README_DISKDEFINES,
+        CASPER_DIR,
+        CASPER_KERNEL,
+        LIVE_SQUASHFS,
+        LIVE_KERNEL,
+        ISOLINUX_CFG,
+        GRUB_CFG,
+        KOLIBRI_IMG,
+        SETUPLDR_SYS,
+        FREELDR_SYS,
+        KERNEL_SYS,
+        FDCONFIG_SYS,
+        IO_SYS,
+        MSDOS_SYS,
+    ];
+    let any = |paths: &[&str]| paths.iter().any(|marker| iso_index.has(marker));
+    !any(VETO)
+        && !any(BOOT_WIM_PATHS)
+        && !any(INSTALL_WIM_PATHS)
+        && !any(INSTALL_SWM_PATHS)
+        && !any(INSTALL_ESD_PATHS)
+        && !any(EFI_FILES)
+        && !any(SYSLINUX_MARKERS)
+        && !any(GRUB_MARKERS)
+}
+
 /// True when bytes `0x8001..0x8006` read `CD001`. Size-guarded: a
 /// volume shorter than the window simply has no magic and reads as
 /// absent. An I/O refusal at a covered window is a real error and is
@@ -432,8 +488,38 @@ const INSTALL_WIM: &str = "/sources/install.wim";
 /// The edition payload as a solid archive (ESD).
 const INSTALL_ESD: &str = "/sources/install.esd";
 
+/// The first part of a split edition payload (SWM). Later parts
+/// (`install2.swm`, ...) are not named here: the first part carries the
+/// same WIM XML the report reads.
+const INSTALL_SWM: &str = "/sources/install.swm";
+
+/// WIM-family paths in preference order: root, x64, x86. Every entry is
+/// used both as an `is_windows` marker and as a WIM-open candidate, so
+/// the classification and the version/edition metadata always agree on
+/// which payload won.
+const BOOT_WIM_PATHS: &[&str] = &[BOOT_WIM, "/x64/sources/boot.wim", "/x86/sources/boot.wim"];
+const INSTALL_WIM_PATHS: &[&str] = &[
+    INSTALL_WIM,
+    "/x64/sources/install.wim",
+    "/x86/sources/install.wim",
+];
+const INSTALL_SWM_PATHS: &[&str] = &[
+    INSTALL_SWM,
+    "/x64/sources/install.swm",
+    "/x86/sources/install.swm",
+];
+const INSTALL_ESD_PATHS: &[&str] = &[
+    INSTALL_ESD,
+    "/x64/sources/install.esd",
+    "/x86/sources/install.esd",
+];
+
 /// BIOS boot manager at the root.
 const BOOTMGR: &str = "/bootmgr";
+
+/// UEFI boot manager at the root: the EFI counterpart of [`BOOTMGR`],
+/// paired with [`SETUP_EXE`] exactly like it.
+const BOOTMGR_EFI: &str = "/bootmgr.efi";
 
 /// Installer at the root.
 const SETUP_EXE: &str = "/setup.exe";
@@ -926,13 +1012,19 @@ fn classify_windows(
     let has_txtsetup =
         index.has(TXTSETUP_SIF) || index.has(TXTSETUP_SIF_I386) || index.has(TXTSETUP_SIF_AMD64);
     // Each clause of the ANY below, in brief order: the WinPE/boot
-    // image, the edition payloads (WIM or solid ESD), the BIOS boot
-    // manager together with the installer, any text-mode setup marker,
-    // the WinPE/minint tree.
-    let is_windows = index.has(BOOT_WIM)
-        || index.has(INSTALL_WIM)
-        || index.has(INSTALL_ESD)
-        || (index.has(BOOTMGR) && index.has(SETUP_EXE))
+    // image (root, x64 or x86 tree), the edition payloads (WIM, split
+    // SWM or solid ESD, each in the same three trees), the BIOS or EFI
+    // boot manager together with the installer, any text-mode setup
+    // marker, the WinPE/minint tree. `has` is case-insensitive and
+    // leading-slash tolerant (see [`TreeIndex::has`]).
+    let has_boot_or_install = BOOT_WIM_PATHS
+        .iter()
+        .chain(INSTALL_WIM_PATHS)
+        .chain(INSTALL_SWM_PATHS)
+        .chain(INSTALL_ESD_PATHS)
+        .any(|marker| index.has(marker));
+    let is_windows = has_boot_or_install
+        || ((index.has(BOOTMGR) || index.has(BOOTMGR_EFI)) && index.has(SETUP_EXE))
         || has_txtsetup
         || index.has(MININT);
     let boot_xml = match boot {
@@ -1534,9 +1626,12 @@ fn classify_boot(
 /// a persistence tree with no config marker — never pays for the extra
 /// walk.
 fn udf_wants_entries(index: &TreeIndex) -> bool {
-    index.has(BOOT_WIM)
-        || index.has(INSTALL_WIM)
-        || index.has(INSTALL_ESD)
+    BOOT_WIM_PATHS
+        .iter()
+        .chain(INSTALL_WIM_PATHS)
+        .chain(INSTALL_SWM_PATHS)
+        .chain(INSTALL_ESD_PATHS)
+        .any(|marker| index.has(marker))
         || index.has(DISK_INFO)
         || index.has(README_DISKDEFINES)
         || ((index.has(CASPER_DIR)
@@ -1596,7 +1691,72 @@ fn open_udf_wim<'a>(
     }))
 }
 
+/// First readable WIM-family file from `paths` (root, x64, x86 in
+/// order) through the ISO reader. The first hit wins; a missing marker
+/// or a directory at one tries the next, and any real open error
+/// propagates (see [`open_iso_wim`]).
+fn open_iso_wim_first<'a>(
+    reader: &'a IsoReader,
+    index: &TreeIndex,
+    paths: &[&str],
+) -> Result<Option<WimFile<'a>>> {
+    for marker in paths {
+        if let Some(file) = open_iso_wim(reader, index, marker)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// UDF counterpart of [`open_iso_wim_first`]: the same preference over
+/// the already-walked entries, with the length read once per hit.
+fn open_udf_wim_first<'a>(
+    reader: &'a UdfReader,
+    walked: &[(String, crate::udf::Entry)],
+    paths: &[&str],
+) -> Result<Option<WimFile<'a>>> {
+    for marker in paths {
+        if let Some(file) = open_udf_wim(reader, walked, marker)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// Read-only view over the one shared image volume: both readers can
+/// own a handle while the probes keep the original. Writes are refused
+/// — analysis never modifies an image — and the backend's sector size
+/// is forwarded rather than assuming the 512-byte default.
+struct SharedVolume {
+    inner: Rc<dyn Volume>,
+}
+
+impl Volume for SharedVolume {
+    fn total_bytes(&self) -> u64 {
+        self.inner.total_bytes()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_exact_at(offset, buf)
+    }
+
+    fn write_all_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<()> {
+        Err(CoreError::invalid("shared image volume is read-only"))
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+}
+
 /// Analyse `volume`: probe ISO, then UDF, else report `"raw"`.
+///
+/// Both probes borrow the same store before any reader consumes a
+/// handle, so a dual-signal image can be opened through both readers:
+/// when the ISO tree is only a bridge stub (see
+/// [`is_udf_bridge_stub`]) the UDF payload supplies the Windows facts
+/// while the report keeps `kind: "iso"` for the CLI/GUI callers and
+/// carries the ISO El Torito catalog across.
 ///
 /// A reader that fails on a volume that probed positive is a real
 /// error and is returned (never silently downgraded to `"raw"`).
@@ -1606,19 +1766,25 @@ fn open_udf_wim<'a>(
 /// Cost note: the tree index is built, used in place for the Windows
 /// rules below, then dropped with the reader, so the return type stays
 /// [`ImageReport`]. A UDF volume carrying a WIM marker pays for one
-/// extra walk (see the UDF arm); a later slice that needs the index
+/// extra walk (see [`analyze_udf`]); a later slice that needs the index
 /// beyond [`analyze`] will return it alongside the report.
 pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
-    if has_iso_magic(volume.as_ref())? {
-        let reader = IsoReader::open(volume)?;
+    // One shared, read-only handle for every reader: the probes borrow
+    // it first, then each reader owns a clone of it.
+    let shared: Rc<dyn Volume> = Rc::from(volume);
+    let iso_present = has_iso_magic(shared.as_ref())?;
+    let udf_present = crate::udf::anchor::probe(shared.as_ref()).is_ok();
+    if iso_present {
+        let reader = IsoReader::open(Box::new(SharedVolume {
+            inner: Rc::clone(&shared),
+        }))?;
         let index = TreeIndex::from_iso(&reader);
-        let boot = open_iso_wim(&reader, &index, BOOT_WIM)?;
-        // The plain payload wins over the solid one when both mark.
-        let install = open_iso_wim(&reader, &index, INSTALL_WIM)?.or(open_iso_wim(
-            &reader,
-            &index,
-            INSTALL_ESD,
-        )?);
+        let boot = open_iso_wim_first(&reader, &index, BOOT_WIM_PATHS)?;
+        // The plain payload wins over the split and solid ones when
+        // several mark; each family tries root, x64, then x86.
+        let install = open_iso_wim_first(&reader, &index, INSTALL_WIM_PATHS)?
+            .or(open_iso_wim_first(&reader, &index, INSTALL_SWM_PATHS)?)
+            .or(open_iso_wim_first(&reader, &index, INSTALL_ESD_PATHS)?);
         let windows = classify_windows(&index, boot.as_ref(), install.as_ref())?;
         let labels = Labels {
             primary: Some(reader.primary().label.clone()),
@@ -1654,7 +1820,8 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
         // The catalog only exists when a boot record names it; a corrupt
         // catalog degrades to "no catalog" so the file-based EFI
         // fallback below still runs — a broken catalog never fails the
-        // report.
+        // report. It is owned here, so it survives the switch to the
+        // UDF reader on the bridge path below.
         let catalog = if reader.boot_records().is_empty() {
             None
         } else {
@@ -1667,6 +1834,23 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
             }
         };
         let boot_info = classify_boot(&index, catalog.as_ref(), &bin_iso)?;
+        if is_udf_bridge_stub(&index, udf_present) {
+            let mut report = analyze_udf(
+                UdfReader::open(Box::new(SharedVolume {
+                    inner: Rc::clone(&shared),
+                }))?,
+                catalog.as_ref(),
+                Some((
+                    reader.primary().label.clone(),
+                    highest_joliet_label(&reader),
+                )),
+            )?;
+            // Callers branch on `kind == "iso"`; a bridge keeps that
+            // label while `is_udf` and `labels.udf` carry the UDF side.
+            report.kind = "iso".to_string();
+            report.is_iso = true;
+            return Ok(report);
+        }
         return Ok(ImageReport {
             kind: "iso".to_string(),
             is_iso: true,
@@ -1688,92 +1872,117 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
             ..ImageReport::default()
         });
     }
-    if crate::udf::anchor::probe(volume.as_ref()).is_ok() {
-        let reader = UdfReader::open(volume)?;
-        let index = TreeIndex::from_udf(&reader);
-        // The index drops the walked entries the file handles need, so
-        // a marked volume pays for one extra walk here (see
-        // [`udf_wants_entries`]); any other volume never does. One extra
-        // walk total, serving the WIM, text/distro/persistence and
-        // binary reasons together — capped here, never one walk per
-        // reason. This is the second extra walk overall — the first was
-        // slice 3's WIM-only walk, whose trigger set this extends — and
-        // a shared entry-carrying index is owed by a later slice.
-        let walked = if udf_wants_entries(&index) {
-            Some(reader.walk()?)
-        } else {
-            None
-        };
-        let empty: &[(String, crate::udf::Entry)] = &[];
-        let walked = walked.as_deref().unwrap_or(empty);
-        let boot = open_udf_wim(&reader, walked, BOOT_WIM)?;
-        let install = open_udf_wim(&reader, walked, INSTALL_WIM)?.or(open_udf_wim(
-            &reader,
-            walked,
-            INSTALL_ESD,
-        )?);
-        let windows = classify_windows(&index, boot.as_ref(), install.as_ref())?;
-        let labels = Labels {
-            primary: None,
-            joliet: None,
-            udf: Some(reader.volume_label().to_string()),
-        };
-        let disk_info = read_udf_text(&reader, walked, DISK_INFO)?;
-        let diskdefines = read_udf_text(&reader, walked, README_DISKDEFINES)?;
-        let distro = classify_distro(
-            &index,
-            &labels,
-            disk_info.as_deref(),
-            diskdefines.as_deref(),
+    if udf_present {
+        return analyze_udf(
+            UdfReader::open(Box::new(SharedVolume {
+                inner: Rc::clone(&shared),
+            }))?,
+            None,
+            None,
         );
-        let track_markers = index.has(CASPER_DIR)
-            || index.has(CASPER_KERNEL)
-            || index.has(LIVE_SQUASHFS)
-            || index.has(LIVE_KERNEL);
-        let isolinux_cfg = if track_markers {
-            read_udf_text(&reader, walked, ISOLINUX_CFG)?
-        } else {
-            None
-        };
-        let grub_cfg = if track_markers {
-            read_udf_text(&reader, walked, GRUB_CFG)?
-        } else {
-            None
-        };
-        let persistence =
-            classify_persistence(&index, isolinux_cfg.as_deref(), grub_cfg.as_deref());
-        // UDF carries no El Torito catalog: on this arm EFI comes from
-        // the file fallback alone (see [`classify_boot`]).
-        let bin_udf = |marker: &str| -> Result<Option<Vec<u8>>> {
-            match open_bin_udf(&reader, walked, marker) {
-                Some(file) => read_bin(&file),
-                None => Ok(None),
-            }
-        };
-        let boot_info = classify_boot(&index, None, &bin_udf)?;
-        return Ok(ImageReport {
-            kind: "udf".to_string(),
-            is_udf: true,
-            is_windows: windows.is_windows,
-            windows_version: windows.windows_version,
-            build: windows.build,
-            is_windows_to_go: windows.is_windows_to_go,
-            wim_images: windows.wim_images,
-            distro,
-            persistence,
-            has_efi: boot_info.has_efi,
-            has_bios: boot_info.has_bios,
-            has_grub: boot_info.has_grub,
-            grub_version: boot_info.grub_version,
-            has_syslinux: boot_info.has_syslinux,
-            syslinux_version: boot_info.syslinux_version,
-            labels,
-            truncated: index.is_truncated(),
-            ..ImageReport::default()
-        });
     }
     Ok(ImageReport {
         kind: "raw".to_string(),
+        ..ImageReport::default()
+    })
+}
+
+/// The UDF analysis tail, shared by pure UDF images and by bridges.
+///
+/// `iso_catalog` and `iso_labels` carry the ISO side of a bridge: a UDF
+/// image has no El Torito catalog of its own, so passing the ISO one
+/// keeps `has_bios`/`has_efi` from being lost when the payload lives in
+/// UDF. A pure UDF image passes `None` for both and classifies boot
+/// from the file fallback alone.
+fn analyze_udf(
+    reader: UdfReader,
+    iso_catalog: Option<&BootCatalog>,
+    iso_labels: Option<(String, Option<String>)>,
+) -> Result<ImageReport> {
+    let index = TreeIndex::from_udf(&reader);
+    // The index drops the walked entries the file handles need, so
+    // a marked volume pays for one extra walk here (see
+    // [`udf_wants_entries`]); any other volume never does. One extra
+    // walk total, serving the WIM, text/distro/persistence and
+    // binary reasons together — capped here, never one walk per
+    // reason. This is the second extra walk overall — the first was
+    // slice 3's WIM-only walk, whose trigger set this extends — and
+    // a shared entry-carrying index is owed by a later slice.
+    let walked = if udf_wants_entries(&index) {
+        Some(reader.walk()?)
+    } else {
+        None
+    };
+    let empty: &[(String, crate::udf::Entry)] = &[];
+    let walked = walked.as_deref().unwrap_or(empty);
+    let boot = open_udf_wim_first(&reader, walked, BOOT_WIM_PATHS)?;
+    let install = open_udf_wim_first(&reader, walked, INSTALL_WIM_PATHS)?
+        .or(open_udf_wim_first(&reader, walked, INSTALL_SWM_PATHS)?)
+        .or(open_udf_wim_first(&reader, walked, INSTALL_ESD_PATHS)?);
+    let windows = classify_windows(&index, boot.as_ref(), install.as_ref())?;
+    let labels = match iso_labels {
+        Some((primary, joliet)) => Labels {
+            primary: Some(primary),
+            joliet,
+            udf: Some(reader.volume_label().to_string()),
+        },
+        None => Labels {
+            primary: None,
+            joliet: None,
+            udf: Some(reader.volume_label().to_string()),
+        },
+    };
+    let disk_info = read_udf_text(&reader, walked, DISK_INFO)?;
+    let diskdefines = read_udf_text(&reader, walked, README_DISKDEFINES)?;
+    let distro = classify_distro(
+        &index,
+        &labels,
+        disk_info.as_deref(),
+        diskdefines.as_deref(),
+    );
+    let track_markers = index.has(CASPER_DIR)
+        || index.has(CASPER_KERNEL)
+        || index.has(LIVE_SQUASHFS)
+        || index.has(LIVE_KERNEL);
+    let isolinux_cfg = if track_markers {
+        read_udf_text(&reader, walked, ISOLINUX_CFG)?
+    } else {
+        None
+    };
+    let grub_cfg = if track_markers {
+        read_udf_text(&reader, walked, GRUB_CFG)?
+    } else {
+        None
+    };
+    let persistence = classify_persistence(&index, isolinux_cfg.as_deref(), grub_cfg.as_deref());
+    // On a bridge the ISO catalog carries the BIOS/EFI answers; on a
+    // pure UDF image there is none and EFI comes from the file fallback
+    // alone (see [`classify_boot`]).
+    let bin_udf = |marker: &str| -> Result<Option<Vec<u8>>> {
+        match open_bin_udf(&reader, walked, marker) {
+            Some(file) => read_bin(&file),
+            None => Ok(None),
+        }
+    };
+    let boot_info = classify_boot(&index, iso_catalog, &bin_udf)?;
+    Ok(ImageReport {
+        kind: "udf".to_string(),
+        is_udf: true,
+        is_windows: windows.is_windows,
+        windows_version: windows.windows_version,
+        build: windows.build,
+        is_windows_to_go: windows.is_windows_to_go,
+        wim_images: windows.wim_images,
+        distro,
+        persistence,
+        has_efi: boot_info.has_efi,
+        has_bios: boot_info.has_bios,
+        has_grub: boot_info.has_grub,
+        grub_version: boot_info.grub_version,
+        has_syslinux: boot_info.has_syslinux,
+        syslinux_version: boot_info.syslinux_version,
+        labels,
+        truncated: index.is_truncated(),
         ..ImageReport::default()
     })
 }
@@ -2146,10 +2355,369 @@ mod tests {
     /// editions.
     const INSTALL_XML_EMPTY: &str = "<WIM><TOTALBYTES>0</TOTALBYTES></WIM>";
 
-    // `from_udf` and the `analyze` UDF arm have no coverage here: the
-    // minimal UDF fixture builder lives private inside `udf/reader.rs`
-    // tests, and duplicating it is out of scope. A shared UDF fixture
-    // is owed to a later slice.
+    /// UDF fixture blocks are 2048 bytes so the UDF tree shares one
+    /// byte-addressed image with the ISO tree below. The layout mirrors
+    /// `udf/reader.rs`'s 512-byte fixture: anchor at 256, six-descriptor
+    /// main sequence at 96..102, partition at 300, FSD at 308 and root
+    /// at 310, with payload entries from 311 on. Kept here (rather than
+    /// behind a shared test crate) so later slices can reuse it.
+    const UDF_BLOCK: u32 = SECTOR_BYTES as u32;
+    const UDF_ANCHOR_BLOCK: u32 = 256;
+    const UDF_MAIN_BLOCK: u32 = 96;
+    const UDF_PART_BLOCK: u32 = 300;
+    const UDF_FSD_REL: u32 = 8;
+    const UDF_ROOT_REL: u32 = 10;
+    const UDF_TOTAL_BLOCKS: u32 = 384;
+
+    /// UDF volume recognition sequence: BEA01, NSR03, TEA01.
+    fn udf_recognition() -> Vec<u8> {
+        let mut region = vec![0u8; 3 * UDF_BLOCK as usize];
+        for (index, id) in [*b"BEA01", *b"NSR03", *b"TEA01"].iter().enumerate() {
+            let base = index * UDF_BLOCK as usize;
+            region[base] = 0;
+            region[base + 1..base + 6].copy_from_slice(id);
+            region[base + 6] = 1;
+        }
+        region
+    }
+
+    /// Anchor with a main descriptor sequence at [`UDF_MAIN_BLOCK`] and
+    /// no reserve, CRC fixed.
+    fn udf_anchor() -> Vec<u8> {
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        block[16..20].copy_from_slice(&(8 * UDF_BLOCK).to_le_bytes());
+        block[20..24].copy_from_slice(&UDF_MAIN_BLOCK.to_le_bytes());
+        crate::udf::stamp_tag(&mut block, 2, (UDF_BLOCK - 16) as u16, UDF_ANCHOR_BLOCK);
+        block
+    }
+
+    /// A descriptor block carrying only its tag (`id`): primary (1),
+    /// unallocated (7), implementation use (4) or terminator (8).
+    fn udf_tagged(id: u16, lbn: u32) -> Vec<u8> {
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        crate::udf::stamp_tag(&mut block, id, (UDF_BLOCK - 16) as u16, lbn);
+        block
+    }
+
+    /// Partition descriptor: partition 0 at [`UDF_PART_BLOCK`], 64
+    /// blocks long, contents `+NSR03`.
+    fn udf_partition(lbn: u32) -> Vec<u8> {
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        block[22..24].copy_from_slice(&0u16.to_le_bytes());
+        block[25..31].copy_from_slice(b"+NSR03");
+        block[188..192].copy_from_slice(&UDF_PART_BLOCK.to_le_bytes());
+        block[192..196].copy_from_slice(&64u32.to_le_bytes());
+        crate::udf::stamp_tag(&mut block, 5, (UDF_BLOCK - 16) as u16, lbn);
+        block
+    }
+
+    /// Logical volume descriptor: label `LABEL`, revision 2.01, one
+    /// type-1 map to partition 0, FSD at partition-relative
+    /// [`UDF_FSD_REL`].
+    fn udf_logical(lbn: u32) -> Vec<u8> {
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        block[84] = 8;
+        block[85..90].copy_from_slice(b"LABEL");
+        block[84 + 127] = 6;
+        block[212..216].copy_from_slice(&UDF_BLOCK.to_le_bytes());
+        block[217..236].copy_from_slice(b"*OSTA UDF Compliant");
+        block[240..242].copy_from_slice(&0x0201u16.to_le_bytes());
+        block[248..252].copy_from_slice(&UDF_BLOCK.to_le_bytes());
+        block[252..256].copy_from_slice(&UDF_FSD_REL.to_le_bytes());
+        block[264..268].copy_from_slice(&6u32.to_le_bytes());
+        block[268..272].copy_from_slice(&1u32.to_le_bytes());
+        block[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+        crate::udf::stamp_tag(&mut block, 6, (446 - 16) as u16, lbn);
+        block
+    }
+
+    /// File set descriptor at partition-relative `lbn`, root ICB at
+    /// [`UDF_ROOT_REL`] (one block).
+    fn udf_fsd(lbn: u32) -> Vec<u8> {
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        block[400..404].copy_from_slice(&UDF_BLOCK.to_le_bytes());
+        block[404..408].copy_from_slice(&UDF_ROOT_REL.to_le_bytes());
+        crate::udf::stamp_tag(&mut block, 256, (UDF_BLOCK - 16) as u16, lbn);
+        block
+    }
+
+    /// Extended file entry with `data` embedded and file type `ftype`
+    /// (4 for directories, 5 for regular files), claiming
+    /// partition-relative `rel`.
+    fn udf_ext_entry(rel: u32, data: &[u8], ftype: u8) -> Vec<u8> {
+        assert!(
+            data.len() <= UDF_BLOCK as usize - 216,
+            "the fixture entry must fit in one 2048-byte block"
+        );
+        let mut block = vec![0u8; UDF_BLOCK as usize];
+        block[27] = ftype;
+        block[16 + 18..16 + 20].copy_from_slice(&3u16.to_le_bytes());
+        block[56..64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        block[208..212].copy_from_slice(&0u32.to_le_bytes());
+        block[212..216].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        block[216..216 + data.len()].copy_from_slice(data);
+        crate::udf::stamp_tag(&mut block, 266, (UDF_BLOCK - 16) as u16, rel);
+        block
+    }
+
+    /// One file identifier descriptor: characteristics `char`, ICB at
+    /// partition-relative `lbn`, OSTA-compressed-Unicode `name`, and tag
+    /// location `loc` (the directory block holding this record).
+    fn udf_fid(characteristics: u8, lbn: u32, name: &[u8], loc: u32) -> Vec<u8> {
+        let body = 38 + name.len();
+        let total = body + (4 - body % 4) % 4;
+        let mut record = vec![0u8; total];
+        record[16..18].copy_from_slice(&1u16.to_le_bytes());
+        record[18] = characteristics;
+        record[19] = name.len() as u8;
+        record[20..24].copy_from_slice(&UDF_BLOCK.to_le_bytes());
+        record[24..28].copy_from_slice(&lbn.to_le_bytes());
+        record[38..38 + name.len()].copy_from_slice(name);
+        crate::udf::stamp_tag(&mut record, 257, (total - 16) as u16, loc);
+        record
+    }
+
+    /// A dual-view store for the synthetic bridge: the ISO descriptor
+    /// sequence and the UDF recognition sequence both claim bytes
+    /// 32768..38912. A real bridge disc serves each reader its own
+    /// sector view of that overlap; this fixture does the same by
+    /// answering the one 6144-byte recognition read from the UDF side
+    /// and every other read from the ISO side. Production code knows
+    /// nothing about it.
+    struct BridgeVolume {
+        image: VecVolume,
+        recognition: Vec<u8>,
+    }
+
+    impl Volume for BridgeVolume {
+        fn total_bytes(&self) -> u64 {
+            self.image.total_bytes()
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            const RECOGNITION_AT: u64 = 32768;
+            if offset == RECOGNITION_AT && buf.len() == 3 * UDF_BLOCK as usize {
+                let at = usize::try_from(offset.saturating_sub(RECOGNITION_AT))
+                    .map_err(|_| CoreError::invalid("bridge fixture offset is not addressable"))?;
+                let bytes = self
+                    .recognition
+                    .get(at..at.saturating_add(buf.len()))
+                    .ok_or_else(|| {
+                        CoreError::invalid("bridge recognition window is out of bounds")
+                    })?;
+                buf.copy_from_slice(bytes);
+                Ok(())
+            } else {
+                self.image.read_exact_at(offset, buf)
+            }
+        }
+
+        fn write_all_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<()> {
+            Err(CoreError::invalid("bridge fixture is read-only"))
+        }
+    }
+
+    fn bridge_volume(bytes: Vec<u8>) -> BridgeVolume {
+        BridgeVolume {
+            image: memory_volume(&bytes),
+            recognition: udf_recognition(),
+        }
+    }
+
+    /// One 2048-byte El Torito catalog sector: a bootable BIOS
+    /// validation/initial pair plus a bootable EFI section, so a bridge
+    /// can pin both boot flags.
+    fn bridge_boot_catalog() -> [u8; SECTOR_BYTES] {
+        let mut sector = [0u8; SECTOR_BYTES];
+        sector[0] = 0x01; // validation id
+        sector[1] = PLATFORM_BIOS;
+        sector[28..32].copy_from_slice(&[0xAA, 0x55, 0x55, 0xAA]); // checksum + key
+        for at in [32usize, 96] {
+            sector[at] = 0x88; // bootable initial/section entry
+            sector[at + 7] = 4; // sector count
+            sector[at + 8..at + 12].copy_from_slice(&34u32.to_le_bytes());
+        }
+        sector[64] = 0x91; // final section header
+        sector[65] = PLATFORM_EFI;
+        sector[66..68].copy_from_slice(&1u16.to_le_bytes());
+        sector
+    }
+
+    /// Dual-signal fixture: an ISO stub (`README.TXT` only) around a
+    /// UDF Windows tree (`/sources/boot.wim`, `/sources/install.wim`,
+    /// `/setup.exe`). With `catalog` the ISO boot record also names a
+    /// BIOS+EFI El Torito catalog.
+    fn bridge_windows_image(catalog: bool) -> Vec<u8> {
+        let mut image = vec![0u8; UDF_TOTAL_BLOCKS as usize * UDF_BLOCK as usize];
+        let put = |image: &mut Vec<u8>, block: u32, bytes: &[u8]| {
+            let base = block as usize * UDF_BLOCK as usize;
+            assert!(
+                base + bytes.len() <= image.len(),
+                "the fixture block fits in the image"
+            );
+            image[base..base + bytes.len()].copy_from_slice(bytes);
+        };
+        // ISO side: descriptors, stub root, one README.
+        put(
+            &mut image,
+            16,
+            &primary_sector("ISOSTUB", ROOT_SECTOR, SECTOR_BYTES as u32),
+        );
+        if catalog {
+            let mut boot = [0u8; SECTOR_BYTES];
+            boot[0] = 0;
+            boot[1..6].copy_from_slice(b"CD001");
+            boot[6] = 1;
+            boot[71..75].copy_from_slice(&19u32.to_le_bytes());
+            put(&mut image, 17, &boot);
+            put(&mut image, 18, &terminator_sector());
+            put(&mut image, 19, &bridge_boot_catalog());
+        } else {
+            put(&mut image, 17, &terminator_sector());
+        }
+        put(
+            &mut image,
+            ROOT_SECTOR,
+            &dir_sector(&[
+                encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x00"),
+                encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                encode_record(22, 9, 0, b"README.TXT;1"),
+            ]),
+        );
+        put(&mut image, 22, b"plain txt");
+        // UDF side: descriptor chain, anchor, FSD, root and payload.
+        put(&mut image, UDF_MAIN_BLOCK, &udf_tagged(1, UDF_MAIN_BLOCK));
+        put(
+            &mut image,
+            UDF_MAIN_BLOCK + 1,
+            &udf_logical(UDF_MAIN_BLOCK + 1),
+        );
+        put(
+            &mut image,
+            UDF_MAIN_BLOCK + 2,
+            &udf_partition(UDF_MAIN_BLOCK + 2),
+        );
+        put(
+            &mut image,
+            UDF_MAIN_BLOCK + 3,
+            &udf_tagged(7, UDF_MAIN_BLOCK + 3),
+        );
+        put(
+            &mut image,
+            UDF_MAIN_BLOCK + 4,
+            &udf_tagged(4, UDF_MAIN_BLOCK + 4),
+        );
+        put(
+            &mut image,
+            UDF_MAIN_BLOCK + 5,
+            &udf_tagged(8, UDF_MAIN_BLOCK + 5),
+        );
+        put(&mut image, UDF_ANCHOR_BLOCK, &udf_anchor());
+        put(
+            &mut image,
+            UDF_PART_BLOCK + UDF_FSD_REL,
+            &udf_fsd(UDF_FSD_REL),
+        );
+        let sources_rel = 11u32;
+        let boot_rel = 12u32;
+        let install_rel = 13u32;
+        let setup_rel = 14u32;
+        let mut root = udf_fid(0x0A, UDF_ROOT_REL, &[], UDF_ROOT_REL);
+        root.extend_from_slice(&udf_fid(
+            0x02,
+            sources_rel,
+            &[8, b's', b'o', b'u', b'r', b'c', b'e', b's'],
+            UDF_ROOT_REL,
+        ));
+        root.extend_from_slice(&udf_fid(
+            0x00,
+            setup_rel,
+            &[8, b's', b'e', b't', b'u', b'p', b'.', b'e', b'x', b'e'],
+            UDF_ROOT_REL,
+        ));
+        put(
+            &mut image,
+            UDF_PART_BLOCK + UDF_ROOT_REL,
+            &udf_ext_entry(UDF_ROOT_REL, &root, 4),
+        );
+        let mut sources = udf_fid(0x0A, UDF_ROOT_REL, &[], sources_rel);
+        sources.extend_from_slice(&udf_fid(
+            0x00,
+            boot_rel,
+            &[8, b'b', b'o', b'o', b't', b'.', b'w', b'i', b'm'],
+            sources_rel,
+        ));
+        sources.extend_from_slice(&udf_fid(
+            0x00,
+            install_rel,
+            &[
+                8, b'i', b'n', b's', b't', b'a', b'l', b'l', b'.', b'w', b'i', b'm',
+            ],
+            sources_rel,
+        ));
+        put(
+            &mut image,
+            UDF_PART_BLOCK + sources_rel,
+            &udf_ext_entry(sources_rel, &sources, 4),
+        );
+        put(
+            &mut image,
+            UDF_PART_BLOCK + boot_rel,
+            &udf_ext_entry(boot_rel, &wim_file(BOOT_XML_19041), 5),
+        );
+        put(
+            &mut image,
+            UDF_PART_BLOCK + install_rel,
+            &udf_ext_entry(install_rel, &wim_file(INSTALL_XML_TWO), 5),
+        );
+        put(
+            &mut image,
+            UDF_PART_BLOCK + setup_rel,
+            &udf_ext_entry(setup_rel, b"setup", 5),
+        );
+        image
+    }
+
+    /// ISO with `/<dir>/SOURCES/<file>` — the two-level tree the
+    /// x64/x86 payload rules need (`multi_dir_iso` only makes one
+    /// level).
+    fn nested_dir_iso(dir: &[u8], file_id: &[u8], bytes: &[u8]) -> Vec<u8> {
+        image_with(&[
+            (
+                16,
+                primary_sector("TESTVOL", ROOT_SECTOR, SECTOR_BYTES as u32).to_vec(),
+            ),
+            (17, terminator_sector().to_vec()),
+            (
+                ROOT_SECTOR,
+                dir_sector(&[
+                    encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x00"),
+                    encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                    encode_record(21, SECTOR_BYTES as u32, FLAG_DIRECTORY, dir),
+                ])
+                .to_vec(),
+            ),
+            (
+                21,
+                dir_sector(&[
+                    encode_record(21, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x00"),
+                    encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                    encode_record(22, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"SOURCES"),
+                ])
+                .to_vec(),
+            ),
+            (
+                22,
+                dir_sector(&[
+                    encode_record(22, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x00"),
+                    encode_record(21, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                    encode_record(23, bytes.len() as u32, 0, file_id),
+                ])
+                .to_vec(),
+            ),
+            (23, bytes.to_vec()),
+        ])
+    }
 
     #[test]
     fn iso_volume_reports_kind_and_labels() {
@@ -3211,5 +3779,150 @@ mod tests {
         );
         let report = analyze(Box::new(memory_volume(&iso))).expect("the fixture analyses");
         assert_eq!(report.distro.as_deref(), Some("KolibriOS"));
+    }
+
+    #[test]
+    fn iso_udf_bridge_reports_windows_from_the_udf_payload() {
+        let report = analyze(Box::new(bridge_volume(bridge_windows_image(true))))
+            .expect("the bridge fixture analyses");
+        // Downstream callers key off `kind == "iso"`, while the UDF
+        // side still reports itself and supplies the label/payload.
+        assert_eq!(report.kind, "iso");
+        assert!(report.is_iso);
+        assert!(report.is_udf);
+        assert!(report.is_windows);
+        assert_eq!(report.labels.primary.as_deref(), Some("ISOSTUB"));
+        assert_eq!(report.labels.udf.as_deref(), Some("LABEL"));
+        assert_eq!(report.build, Some(19041));
+        assert_eq!(report.wim_images.len(), 2);
+        // The ISO El Torito catalog survives the switch to UDF.
+        assert!(report.has_bios);
+        assert!(report.has_efi);
+        assert_eq!(report.boot_mode(), BootMode::Both);
+    }
+
+    #[test]
+    fn iso_udf_bridge_without_a_catalog_keeps_the_iso_shape() {
+        let report = analyze(Box::new(bridge_volume(bridge_windows_image(false))))
+            .expect("the bridge fixture analyses");
+        assert_eq!(report.kind, "iso");
+        assert!(report.is_iso && report.is_udf && report.is_windows);
+        assert!(!report.has_bios);
+        assert!(!report.has_efi);
+    }
+
+    #[test]
+    fn split_install_swm_marks_a_windows_iso() {
+        let install = wim_file(INSTALL_XML_TWO);
+        let iso = one_dir_iso(
+            b"SOURCES",
+            &[],
+            &[(b"INSTALL.SWM;1".as_slice(), 23, install.as_slice())],
+        );
+        let report = analyze(Box::new(memory_volume(&iso))).expect("the fixture analyses");
+        assert_eq!(report.kind, "iso");
+        assert!(report.is_windows);
+        // The split payload feeds the same WIM metadata rule.
+        assert_eq!(report.build, Some(19041));
+        assert_eq!(report.wim_images.len(), 2);
+    }
+
+    #[test]
+    fn dual_arch_install_wim_marks_a_windows_iso() {
+        let install = wim_file(INSTALL_XML_TWO);
+        for dir in [b"X64".as_slice(), b"X86".as_slice()] {
+            let iso = nested_dir_iso(dir, b"INSTALL.WIM;1", &install);
+            let report = analyze(Box::new(memory_volume(&iso))).expect("the fixture analyses");
+            assert_eq!(report.kind, "iso");
+            assert!(report.is_windows, "dir {}", String::from_utf8_lossy(dir));
+            assert_eq!(report.build, Some(19041));
+            assert_eq!(report.wim_images.len(), 2);
+        }
+    }
+
+    #[test]
+    fn bootmgr_efi_with_setup_marks_a_windows_iso() {
+        let iso = one_dir_iso(
+            b"SOURCES",
+            &[
+                (b"BOOTMGR.EFI;1".as_slice(), 22, b"boot".as_slice()),
+                (b"SETUP.EXE;1".as_slice(), 23, b"setup".as_slice()),
+            ],
+            &[],
+        );
+        let report = analyze(Box::new(memory_volume(&iso))).expect("the fixture analyses");
+        assert!(report.is_windows);
+        assert_eq!(report.build, None);
+    }
+
+    #[test]
+    fn an_ordinary_linux_iso_is_not_a_bridge() {
+        let info = "Ubuntu 24.04.1 LTS \"Noble Numbat\" - Release amd64 (20240827)\n";
+        let iso = multi_dir_iso(
+            "Ubuntu 24.04.1 LTS amd64",
+            Vec::new(),
+            vec![
+                (
+                    b".DISK".as_slice(),
+                    vec![(
+                        b"INFO;1".as_slice(),
+                        23u32,
+                        info.len() as u32,
+                        info.as_bytes().to_vec(),
+                    )],
+                ),
+                (
+                    b"CASPER".as_slice(),
+                    vec![(b"VMLINUZ;1".as_slice(), 24u32, 6, b"kernel".to_vec())],
+                ),
+            ],
+        );
+        let report = analyze(Box::new(memory_volume(&iso))).expect("the fixture analyses");
+        assert_eq!(report.kind, "iso");
+        assert!(report.is_iso);
+        assert!(!report.is_udf);
+        assert!(!report.is_windows);
+        assert_eq!(
+            report.distro.as_deref(),
+            Some("Ubuntu 24.04.1 LTS \"Noble Numbat\"")
+        );
+        assert_eq!(report.persistence.as_deref(), Some("casper"));
+    }
+
+    #[test]
+    fn bridge_stub_gate_vetoes_marked_and_truncated_indexes() {
+        let reader = IsoReader::open(Box::new(memory_volume(&label_fixture_bytes())))
+            .expect("the fixture opens");
+        let bare = TreeIndex::from_iso(&reader);
+        assert!(is_udf_bridge_stub(&bare, true));
+        assert!(!is_udf_bridge_stub(&bare, false));
+        let reader = IsoReader::open(Box::new(memory_volume(&tree_fixture_bytes())))
+            .expect("the windows fixture opens");
+        let windows = TreeIndex::from_iso(&reader);
+        assert!(!is_udf_bridge_stub(&windows, true));
+        let truncated = TreeIndex {
+            truncated: true,
+            ..TreeIndex::default()
+        };
+        assert!(!is_udf_bridge_stub(&truncated, true));
+    }
+
+    #[test]
+    fn shared_volume_forwards_reads_but_refuses_writes() {
+        let store = memory_volume(b"image bytes");
+        let mut shared = SharedVolume {
+            inner: Rc::from(Box::new(store) as Box<dyn Volume>),
+        };
+        assert_eq!(shared.total_bytes(), 11);
+        assert_eq!(shared.sector_size(), 512);
+        let mut buf = [0u8; 5];
+        shared
+            .read_exact_at(6, &mut buf)
+            .expect("the forwarded read fills");
+        assert_eq!(&buf, b"bytes");
+        let error = shared
+            .write_all_at(0, b"xxxxx")
+            .expect_err("a shared volume refuses writes");
+        assert!(error.to_string().contains("read-only"));
     }
 }
