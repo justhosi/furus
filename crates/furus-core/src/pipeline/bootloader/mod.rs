@@ -102,6 +102,7 @@ mod windows;
 use dos_kolibri::install_freedos;
 use dos_kolibri::install_kolibri;
 use dos_kolibri::install_msdos;
+use dos_kolibri::run_freedos;
 use dos_kolibri::run_msdos;
 use grub2::install_grub2;
 use grub4dos::install_grub4dos;
@@ -509,11 +510,14 @@ pub(super) fn filesystem_name(filesystem: &Filesystem) -> &'static str {
 /// the shared [`check_mode`] table passes for every wired mode today
 /// (it stays as the fail-closed gate for future variants), no
 /// filesystem gate against FAT32, no image tree, no `Fat32` volume.
-/// `MsDos` short-circuits past the image-tree setup below
-/// ([`run_msdos`]): after the kind and FAT32 gates, the install goes
-/// straight onto the partition under the `msdos_dir` requirement —
-/// the image tree never opens, so the plan's image needs no readable
-/// tree at all (the CLI still requires the `--image` argument as the
+/// `Freedos` short-circuits past the image-tree setup below
+/// ([`run_freedos`]): after the kind and FAT32 gates, the embedded
+/// payloads install straight onto the partition, so the plan's image
+/// needs no readable tree at all. `MsDos` does the same
+/// ([`run_msdos`]): after those gates, the install goes straight
+/// onto the partition under the `msdos_dir` requirement — the image
+/// tree never opens, so the plan's image needs no readable tree at
+/// all (the CLI still requires the `--image` argument as the
 /// detection record). `Windows` takes the mount-based path
 /// ([`run_windows`]) before the gates below: it formats the ESP,
 /// applies the WIM onto the mounted partitions and reports one
@@ -586,6 +590,14 @@ pub(crate) fn run(
             "bootloader installation needs a FAT32 volume, the plan carries {}: only FAT32 is wired",
             filesystem_name(filesystem)
         )));
+    }
+    if *mode == BootloaderMode::Freedos {
+        // Embedded assets by design (see `install_freedos`): the arm
+        // never reads the image tree, so it short-circuits here past
+        // the tree setup below — a plan whose image has no readable
+        // tree still installs. The kind and FAT32 gates above ran,
+        // keeping it in step with the `MsDos` arm.
+        return run_freedos(ctx);
     }
     if *mode == BootloaderMode::MsDos {
         // User-supplied files by design (see `install_msdos`): the

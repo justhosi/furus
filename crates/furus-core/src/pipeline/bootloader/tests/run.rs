@@ -26,32 +26,33 @@ fn run_none_reports_and_writes_nothing() {
 
 #[test]
 fn run_wired_modes_reach_the_image() {
-    // `Freedos` and `Kolibri` are wired: with a bogus image path
-    // the run gets past the shared gate to the image open (an I/O
-    // refusal naming the path), never `NotImplemented` — and the
-    // partition still never opens.
-    for mode in [BootloaderMode::Freedos, BootloaderMode::Kolibri] {
-        let partitions = Rc::new(Cell::new(0usize));
-        let opener = CountingOpener {
-            partitions: Rc::clone(&partitions),
-        };
-        let mut reporter = Recorder::default();
-        let mut ctx = run_context(&opener, &mut reporter);
-        let error = run(
-            &mut ctx,
-            &mode,
-            &image_ref("missing.iso", furus_proto::ImageKind::Iso),
-            &furus_proto::Filesystem::Fat32,
-            None,
-            None,
-        )
-        .expect_err("a missing image refuses");
-        assert!(
-            !matches!(error, CoreError::NotImplemented { .. }),
-            "a wired mode is never NotImplemented: {error:?}"
-        );
-        assert_eq!(partitions.get(), 0, "the partition never opens");
-    }
+    // `Kolibri` is wired and does read the image tree: with a bogus
+    // image path the run gets past the shared gate to the image open
+    // (an I/O refusal naming the path), never `NotImplemented` — and
+    // the partition still never opens. `Freedos` is wired too but
+    // short-circuits before the tree (see the test below), so it no
+    // longer belongs in this table.
+    let mode = BootloaderMode::Kolibri;
+    let partitions = Rc::new(Cell::new(0usize));
+    let opener = CountingOpener {
+        partitions: Rc::clone(&partitions),
+    };
+    let mut reporter = Recorder::default();
+    let mut ctx = run_context(&opener, &mut reporter);
+    let error = run(
+        &mut ctx,
+        &mode,
+        &image_ref("missing.iso", furus_proto::ImageKind::Iso),
+        &furus_proto::Filesystem::Fat32,
+        None,
+        None,
+    )
+    .expect_err("a missing image refuses");
+    assert!(
+        !matches!(error, CoreError::NotImplemented { .. }),
+        "a wired mode is never NotImplemented: {error:?}"
+    );
+    assert_eq!(partitions.get(), 0, "the partition never opens");
 }
 
 #[test]
@@ -186,5 +187,82 @@ fn run_uefi_ntfs_without_a_table_refuses() {
         target.bytes().expect("the disk reads back"),
         before,
         "no byte moved in 67108864 bytes of disk"
+    );
+}
+
+/// An [`Opener`](crate::pipeline::opener::Opener) serving one shared
+/// formatted FAT32 volume as the data partition, so a full `run`
+/// can install embedded assets without a real device. Counts
+/// `partition()` calls to prove the arm reached the volume.
+struct FreedosOpener {
+    volume: SharedVolume,
+    partitions: Rc<Cell<usize>>,
+}
+
+impl crate::pipeline::opener::Opener for FreedosOpener {
+    fn device(&self) -> Result<Box<dyn crate::pipeline::target::Target>> {
+        Err(CoreError::invalid("test opener has no device"))
+    }
+
+    fn partition(&self) -> Result<Box<dyn Volume>> {
+        self.partitions.set(self.partitions.get() + 1);
+        Ok(Box::new(self.volume.clone()))
+    }
+
+    fn partition_path(&self) -> Result<std::path::PathBuf> {
+        Err(CoreError::invalid("test opener has no partition node"))
+    }
+}
+
+#[test]
+fn run_freedos_succeeds_without_a_readable_image_tree() {
+    // FreeDOS installs only embedded payloads, so a standalone plan
+    // whose image is not a readable ISO/UDF tree still succeeds:
+    // mirroring `MsDos`, the tree is never opened. The install lands
+    // on the FAT32 partition with the embedded COMMAND.COM and the
+    // summary line reported.
+    seed_exe_assets();
+    let volume = SharedVolume::blank(64 * 1024 * 1024);
+    Fat32::format(
+        Box::new(volume.clone()),
+        &FormatOptions {
+            volume_id: 0x1234_5678,
+            ..Default::default()
+        },
+    )
+    .expect("the volume formats");
+    let partitions = Rc::new(Cell::new(0usize));
+    let opener = FreedosOpener {
+        volume: volume.clone(),
+        partitions: Rc::clone(&partitions),
+    };
+    let mut reporter = Recorder::default();
+    let mut ctx = run_context_table(&opener, &mut reporter, None);
+    run(
+        &mut ctx,
+        &BootloaderMode::Freedos,
+        &image_ref("not-an-iso.bin", furus_proto::ImageKind::Raw),
+        &furus_proto::Filesystem::Fat32,
+        None,
+        None,
+    )
+    .expect("freedos installs without reading the image");
+    assert_eq!(partitions.get(), 1, "the data partition opens once");
+    let mut fat = Fat32::open(Box::new(volume.clone())).expect("the volume reopens");
+    let back = fat
+        .read_file("/COMMAND.COM")
+        .expect("COMMAND.COM reads back");
+    assert!(!back.is_empty(), "the embedded payload landed");
+    let texts: Vec<&str> = reporter
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            crate::pipeline::event::Event::Message { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("installed freedos")),
+        "the completion line reports: {texts:?}"
     );
 }

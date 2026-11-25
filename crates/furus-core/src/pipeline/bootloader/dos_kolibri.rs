@@ -241,3 +241,49 @@ pub(super) fn run_msdos(ctx: &mut RunContext<'_>, msdos_dir: Option<&Path>) -> R
     });
     Ok(())
 }
+
+/// Run the FreeDOS arm: the embedded payloads, the locale files and
+/// the FreeDOS record onto the freshly formatted FAT32 data
+/// partition, without ever opening the image tree (the write step
+/// already copied it; the install reads only embedded assets and
+/// the rendered locale pair).
+///
+/// The shared path above already ran the kind and FAT32 gates, so a
+/// plan whose image is not a readable ISO/UDF tree still installs —
+/// like the MS-DOS arm, this one short-circuits before the tree
+/// setup. One flush of the partition follows the install, then the
+/// locale lines and the completion line.
+pub(super) fn run_freedos(ctx: &mut RunContext<'_>) -> Result<()> {
+    let cancelled = ctx.cancelled;
+    if cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let mut fat = Fat32::open(ctx.opener.partition()?)?;
+    if cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    let installed = install_freedos(&mut fat, cancelled)?;
+    fat.flush()?;
+    for message in installed.messages() {
+        ctx.reporter.event(Event::Message {
+            level: "info",
+            text: message.clone(),
+        });
+    }
+    let Installed::Freedos {
+        files_written,
+        files_kept,
+        bytes,
+        ..
+    } = installed
+    else {
+        return Err(CoreError::invalid(
+            "freedos install reported no FreeDOS facts: refusing".to_string(),
+        ));
+    };
+    ctx.reporter.event(Event::Message {
+        level: "info",
+        text: freedos_summary(files_written, files_kept, bytes),
+    });
+    Ok(())
+}

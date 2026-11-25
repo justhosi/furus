@@ -910,8 +910,18 @@ fn release_after_failure(
 /// Copy the image's file tree onto the freshly formatted data
 /// partition. The order below is the contract, and it reads in
 /// order: build the tree source first (a malformed image never
-/// mounts anything), mount through the opener, read the free space,
-/// walk the tree, then release the mount.
+/// mounts anything), release the whole-disk handle, mount through
+/// the opener, read the free space, walk the tree, then release the
+/// mount.
+///
+/// The release sits between the source and the mount because the
+/// mount needs its own claim on the partition node: on a real
+/// device the opener holds an exclusive (`O_EXCL`) whole-disk
+/// handle from `Mkfs`, and mounting the partition while that claim
+/// is live fails with `EBUSY`. [`RunContext::release_device`]
+/// flushes and drops the pipeline's handle and tells the opener to
+/// forget its cached one, exactly as the Windows arm does before
+/// its mounts.
 ///
 /// The tree source comes from [`open_image_source`], shared with the
 /// bootloader path: `Iso` opens through the ISO reader unless the ISO
@@ -950,6 +960,10 @@ fn run_copy(
 ) -> Result<()> {
     refuse_unsupported_kind(&image.kind)?;
     let source = open_image_source(Path::new(&image.path), &image.kind, "copy")?;
+    // Release first: the mount wants its own claim on the partition
+    // node, and an open exclusive whole-disk handle makes that claim
+    // fail with EBUSY (see `RunContext::release_device`).
+    ctx.release_device()?;
     let mut mounted = ctx.opener.mount_partition(filesystem)?;
     run_copy_mounted(
         ctx,
@@ -1551,6 +1565,7 @@ mod compressed {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::cell::RefCell;
     use std::path::Path;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -1848,6 +1863,60 @@ mod tests {
         }
     }
 
+    /// A recording [`Opener`] for the copy step's teardown order:
+    /// `release` logs the whole-disk release, `mount` logs the
+    /// partition mount, and the scratch directory stands in for the
+    /// mount point (no privileges, no real mounts). The shared log
+    /// is readable after the [`RunContext`] borrow ends.
+    struct OrderOpener {
+        scratch: tempfile::TempDir,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        mounts: Cell<usize>,
+        releases: Rc<Cell<usize>>,
+    }
+
+    impl OrderOpener {
+        fn new(events: &Rc<RefCell<Vec<&'static str>>>) -> Self {
+            Self {
+                scratch: tempfile::tempdir().expect("scratch fits"),
+                events: Rc::clone(events),
+                mounts: Cell::new(0),
+                releases: Rc::new(Cell::new(0)),
+            }
+        }
+    }
+
+    impl Opener for OrderOpener {
+        fn device(&self) -> Result<Box<dyn Target>> {
+            Ok(Box::new(
+                VecTarget::new(4096, 512).expect("fixture target fits"),
+            ))
+        }
+
+        fn partition(&self) -> Result<Box<dyn Volume>> {
+            Err(CoreError::invalid("test opener has no partition"))
+        }
+
+        fn partition_path(&self) -> Result<PathBuf> {
+            Err(CoreError::invalid("test opener has no partition node"))
+        }
+
+        fn release(&self) -> Result<()> {
+            self.events.borrow_mut().push("release");
+            Ok(())
+        }
+
+        fn mount_partition(&self, _filesystem: &Filesystem) -> Result<Box<dyn MountedPartition>> {
+            self.events.borrow_mut().push("mount");
+            self.mounts.set(self.mounts.get() + 1);
+            Ok(Box::new(CopyGuard {
+                path: self.scratch.path().to_path_buf(),
+                releases: Rc::clone(&self.releases),
+                free: 1024 * 1024,
+            }))
+        }
+    }
+
     /// The shared
     /// [`fixture_bytes`](crate::copy::source::fixture::fixture_bytes)
     /// ISO on disk: returns its path and length. The tree holds
@@ -1968,6 +2037,96 @@ mod tests {
             );
             assert_eq!(opener.mounts(), 0, "no mount for {tag}");
         }
+    }
+
+    #[test]
+    fn copy_releases_the_whole_disk_before_mounting() {
+        // The cached whole-disk handle from an earlier step (say
+        // `Mkfs`) must go before the mount: an exclusive `O_EXCL`
+        // claim on `/dev/sdX` makes mounting `/dev/sdX1` fail with
+        // `EBUSY` on a real device. The recording opener proves the
+        // order is release-then-mount and that the handle is gone.
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let (path, size) = iso_fixture(&scratch);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let opener = OrderOpener::new(&events);
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = RunContext {
+                opener: &opener,
+                target: Some(Box::new(
+                    VecTarget::new(4096, 512).expect("fixture target fits"),
+                )),
+                table: None,
+                partitioned: None,
+                logger: Logger::new(Level::Info),
+                reporter: &mut reporter,
+                cancelled: &never,
+                options: crate::pipeline::RunOptions {
+                    verify: false,
+                    badblocks: false,
+                    retries: 3,
+                    retry_delay: Duration::ZERO,
+                    reset_usb: false,
+                },
+            };
+            let image = copy_image(&path, size, ImageKind::Iso);
+            run_copy(&mut ctx, &image, &Filesystem::Fat32, None).expect("the iso tree copies");
+            assert!(
+                ctx.target.is_none(),
+                "the cached whole-disk handle is dropped before the mount"
+            );
+        }
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["release", "mount"],
+            "the whole disk releases before the partition mounts: {:?}",
+            events.borrow()
+        );
+        assert_eq!(opener.mounts.get(), 1, "one mount");
+        assert_eq!(opener.releases.get(), 1, "the mount is released");
+    }
+
+    #[test]
+    fn copy_with_a_missing_image_neither_releases_nor_mounts() {
+        // The tree source is built before the teardown: a malformed
+        // image refuses from `open_image_source`, so neither the
+        // whole-disk handle nor the mount is touched.
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let missing = scratch.path().join("absent.iso");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let opener = OrderOpener::new(&events);
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = RunContext {
+                opener: &opener,
+                target: Some(Box::new(
+                    VecTarget::new(4096, 512).expect("fixture target fits"),
+                )),
+                table: None,
+                partitioned: None,
+                logger: Logger::new(Level::Info),
+                reporter: &mut reporter,
+                cancelled: &never,
+                options: crate::pipeline::RunOptions {
+                    verify: false,
+                    badblocks: false,
+                    retries: 3,
+                    retry_delay: Duration::ZERO,
+                    reset_usb: false,
+                },
+            };
+            let image = copy_image(&missing, 0, ImageKind::Iso);
+            run_copy(&mut ctx, &image, &Filesystem::Fat32, None)
+                .expect_err("a missing image refuses");
+        }
+        assert!(
+            events.borrow().is_empty(),
+            "no release and no mount after a failed image open: {:?}",
+            events.borrow()
+        );
     }
 
     #[test]
