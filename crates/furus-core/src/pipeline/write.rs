@@ -27,7 +27,9 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::io::Write as _;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -38,6 +40,7 @@ use furus_proto::WindowsCustomization;
 use furus_proto::WriteMode;
 
 use crate::copy::CopyOptions;
+use crate::copy::Entry;
 use crate::copy::Source as TreeSource;
 use crate::copy::open_image_source;
 use crate::error::CoreError;
@@ -49,6 +52,10 @@ use crate::pipeline::event::Event;
 use crate::pipeline::event::Reporter;
 use crate::pipeline::opener::MountedPartition;
 use crate::pipeline::steps::RunContext;
+use crate::windows::arch::WindowsArch;
+use crate::windows::safe_paths::find_case_insensitive;
+use crate::windows::safe_paths::refuse_symlink_chain;
+use crate::windows::safe_paths::symlink_in_chain;
 use crate::windows::wue;
 use crate::windows::wue::TargetMode;
 
@@ -975,6 +982,182 @@ fn run_copy(
     )
 }
 
+/// The seam through which the FAT32 `install.wim` split runs.
+///
+/// Production uses [`WimlibSplitter`] (wimlib, through
+/// [`crate::windows::split::split_for_fat32`]); tests inject a tiny fake
+/// so the copy path can be exercised without a 4 GiB fixture or a host
+/// WIM. The trait keeps the "split before the walk" step in this file
+/// while the wimlib contract stays owned by `windows::split`.
+trait Fat32Splitter {
+    /// True when a file of `size` bytes must be split. The production
+    /// answer is the real FAT32 limit; tests lower the threshold so a
+    /// few bytes can exercise both branches.
+    fn should_split(&self, size: u64) -> bool {
+        crate::windows::split::needs_split(size)
+    }
+
+    /// Split the host-side copy at `wim` into parts under `dest_dir`,
+    /// returning the bytes the parts occupy on the destination so the
+    /// copy's capacity check can account for them.
+    fn split(
+        &self,
+        wim: &Path,
+        dest_dir: &Path,
+        reporter: &mut dyn Reporter,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64>;
+}
+
+/// The production splitter: wimlib owns part naming, progress,
+/// cancellation, never-clobber and cleanup (see [`crate::windows::split`]).
+struct WimlibSplitter;
+
+impl Fat32Splitter for WimlibSplitter {
+    fn split(
+        &self,
+        wim: &Path,
+        dest_dir: &Path,
+        reporter: &mut dyn Reporter,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64> {
+        let split = crate::windows::split::split_for_fat32(wim, dest_dir, reporter, cancelled)?;
+        Ok(split.bytes)
+    }
+}
+
+/// Locate `sources/install.wim` in a tree, case-insensitively as the
+/// copy engine stores it. A symlinked source is not a WIM we may split
+/// (readers never follow links), so it is skipped.
+fn find_install_wim(source: &dyn TreeSource) -> Result<Option<(Vec<Vec<u8>>, u64)>> {
+    let root = source.root_entries()?;
+    let Some(sources) = root
+        .iter()
+        .find(|entry| entry.is_dir && entry.name.eq_ignore_ascii_case(b"sources"))
+    else {
+        return Ok(None);
+    };
+    let dir = [sources.name.clone()];
+    let children = source.child_entries(&dir)?;
+    Ok(children.into_iter().find_map(|entry| {
+        if !entry.is_symlink() && !entry.is_dir && entry.name.eq_ignore_ascii_case(b"install.wim") {
+            Some((vec![sources.name.clone(), entry.name], entry.size))
+        } else {
+            None
+        }
+    }))
+}
+
+/// A source that hides one already-split file: the `.swm` parts are
+/// written straight onto the mounted destination before the walk, so
+/// the oversized `install.wim` must not be copied again (and would be
+/// refused by the copy's FAT32 limit). Everything else is untouched.
+struct WithoutInstallWim<'a> {
+    inner: &'a dyn TreeSource,
+    hidden: Vec<Vec<u8>>,
+}
+
+impl TreeSource for WithoutInstallWim<'_> {
+    fn root_entries(&self) -> Result<Vec<Entry>> {
+        self.inner.root_entries()
+    }
+
+    fn child_entries(&self, dir: &[Vec<u8>]) -> Result<Vec<Entry>> {
+        let mut entries = self.inner.child_entries(dir)?;
+        entries.retain(|entry| {
+            !(dir.len() == 1 && dir[0] == self.hidden[0] && entry.name == self.hidden[1])
+        });
+        Ok(entries)
+    }
+
+    fn read_bytes(&self, file: &[Vec<u8>], offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_bytes(file, offset, buf)
+    }
+}
+
+/// A private scratch directory under the system temp dir, removed on
+/// every path. Splitting an ISO-embedded WIM needs a host file because
+/// wimlib opens a path; the copy's streamed source becomes that file
+/// here, with the same cancellation and progress cadence as a copy.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("furus-split-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).map_err(|error| CoreError::io(&path, error))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stream `sources/install.wim` at `path` into a host-side file and
+/// split it into the mounted destination's `sources` directory.
+///
+/// Progress goes to the same `"write"` step as the split's own samples
+/// (a throttled sample for the materialisation, then wimlib's samples).
+/// Cancellation is checked between chunks and passed to the splitter.
+/// Both the `sources` directory and the scratch file are guarded by the
+/// shared symlink-chain check before anything is created or written.
+fn split_fat32_install_wim(
+    source: &dyn TreeSource,
+    root: &Path,
+    path: &[Vec<u8>],
+    size: u64,
+    reporter: &mut dyn Reporter,
+    cancelled: &dyn Fn() -> bool,
+    splitter: &dyn Fat32Splitter,
+) -> Result<u64> {
+    let scratch = ScratchDir::new()?;
+    let wim = scratch.path().join("install.wim");
+    let mut file = File::create(&wim).map_err(|error| CoreError::io(&wim, error))?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut ema = RateEma::new();
+    let mut last_sample = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut done = 0u64;
+    while done < size {
+        if cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let placed = source.read_bytes(path, done, &mut buf)?;
+        if placed == 0 {
+            return Err(CoreError::invalid(format!(
+                "copy of 'sources/install.wim' ends at {done} of {size} bytes: refusing a short read"
+            )));
+        }
+        file.write_all(&buf[..placed])
+            .map_err(|error| CoreError::io(&wim, error))?;
+        ema.observe(placed as u64, last_sample.elapsed());
+        last_sample = Instant::now();
+        done += placed as u64;
+        emit_progress_to(
+            reporter,
+            "write",
+            done,
+            Some(size),
+            &ema,
+            &mut last_emit,
+            done >= size,
+        );
+    }
+    drop(file);
+
+    let sources = find_case_insensitive(root, "sources")?;
+    refuse_symlink_chain(root, &sources, "write", "the sources directory")?;
+    std::fs::create_dir_all(&sources).map_err(|error| CoreError::io(&sources, error))?;
+    refuse_symlink_chain(root, &sources, "write", "the sources directory")?;
+    splitter.split(&wim, &sources, reporter, cancelled)
+}
+
 /// The mounted half of [`run_copy`]: pre-flight the mount's free
 /// space, walk the tree under [`CopyProgress`], apply any WUE choices,
 /// then release the mount on every path (see [`run_copy`] for the
@@ -991,6 +1174,28 @@ fn run_copy_mounted(
     mounted: &mut dyn MountedPartition,
     windows_customization: Option<&WindowsCustomization>,
 ) -> Result<()> {
+    run_copy_mounted_with(
+        ctx,
+        image,
+        filesystem,
+        source,
+        mounted,
+        windows_customization,
+        &WimlibSplitter,
+    )
+}
+
+/// [`run_copy_mounted`] with the splitter injected, so a test can drive
+/// the FAT32 branch with a small synthetic tree instead of a 4 GiB WIM.
+fn run_copy_mounted_with(
+    ctx: &mut RunContext<'_>,
+    image: &ImageRef,
+    filesystem: &Filesystem,
+    source: &dyn TreeSource,
+    mounted: &mut dyn MountedPartition,
+    windows_customization: Option<&WindowsCustomization>,
+    splitter: &dyn Fat32Splitter,
+) -> Result<()> {
     let free = match mounted.free_bytes() {
         Ok(free) => free,
         Err(error) => {
@@ -1006,8 +1211,68 @@ fn run_copy_mounted(
             kind_name(&image.kind)
         ),
     });
+    // Architecture comes from the image, never from the plan: both WUE
+    // and the CA-2023 fallback loader need it. Detect before the walk
+    // while the source tree is still available.
+    let arch = WindowsArch::from_source(source);
+    // FAT32 split: `CopyOptions::fat32_limit` only refuses an oversized
+    // file, so an `install.wim` above the limit is materialised and
+    // split into the mounted `sources` directory first. The walk then
+    // sees a tree with that one file hidden; its parts are already
+    // there. Every other filesystem, and a WIM that already fits,
+    // follows the unchanged copy path.
+    let mut hidden: Option<Vec<Vec<u8>>> = None;
+    let mut split_bytes = 0u64;
+    if matches!(filesystem, Filesystem::Fat32) {
+        match find_install_wim(source) {
+            Ok(Some((path, size))) if splitter.should_split(size) => {
+                if size > free {
+                    release_after_failure(ctx, mounted, "the FAT32 split capacity check");
+                    return Err(CoreError::invalid(format!(
+                        "copy needs {size} bytes for the FAT32 split of sources/install.wim but the destination reports {free} free: refusing before any write"
+                    )));
+                }
+                match split_fat32_install_wim(
+                    source,
+                    mounted.path(),
+                    &path,
+                    size,
+                    &mut *ctx.reporter,
+                    ctx.cancelled,
+                    splitter,
+                ) {
+                    Ok(bytes) => {
+                        split_bytes = bytes;
+                        hidden = Some(path);
+                    }
+                    Err(error) => {
+                        release_after_failure(ctx, mounted, "the FAT32 split");
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                release_after_failure(ctx, mounted, "the FAT32 split pre-flight");
+                return Err(error);
+            }
+        }
+    }
+    let filtered;
+    let copy_source: &dyn TreeSource = match &hidden {
+        Some(path) => {
+            filtered = WithoutInstallWim {
+                inner: source,
+                hidden: path.clone(),
+            };
+            &filtered
+        }
+        None => source,
+    };
     let options = CopyOptions {
-        free_bytes: Some(free),
+        // The split parts already occupy the mount; charge them to the
+        // walk's capacity check so it cannot over-commit the device.
+        free_bytes: Some(free.saturating_sub(split_bytes)),
         // No bootloader replacement table yet: the next slice wires
         // it in, so every file copies verbatim here.
         replacer: None,
@@ -1016,7 +1281,13 @@ fn run_copy_mounted(
     let cancelled = ctx.cancelled;
     let summary = {
         let mut progress = CopyProgress::new(&mut *ctx.reporter);
-        crate::copy::walk(source, mounted.path(), &options, &mut progress, cancelled)
+        crate::copy::walk(
+            copy_source,
+            mounted.path(),
+            &options,
+            &mut progress,
+            cancelled,
+        )
     };
     match summary {
         Ok(summary) => {
@@ -1027,7 +1298,7 @@ fn run_copy_mounted(
             // follows the same teardown rule as a failed walk — the
             // mount is released and the WUE error is the one reported.
             if let Some(cfg) = windows_customization
-                && let Err(error) = apply_windows_customization(ctx, mounted.path(), cfg)
+                && let Err(error) = apply_windows_customization(ctx, mounted.path(), cfg, arch)
             {
                 release_after_failure(ctx, mounted, "the windows customization");
                 return Err(error);
@@ -1061,13 +1332,21 @@ fn apply_windows_customization(
     ctx: &mut RunContext<'_>,
     root: &Path,
     cfg: &WindowsCustomization,
+    arch: WindowsArch,
 ) -> Result<()> {
-    // The plan carries no image architecture, so WUE defaults to
-    // amd64 (the same fallback the generator applies to any other
-    // value, including an x86_64 image described as "x86").
-    if let Some(xml) = wue::render_unattend_xml(cfg, TargetMode::StandardInstall, "amd64")? {
-        let path = root.join("autounattend.xml");
-        refuse_wue_symlink(&path, "autounattend.xml")?;
+    // The plan carries no image architecture: `arch` was detected
+    // from the image's EFI loader before the walk, with amd64 as the
+    // explicit fallback (also the generator's normalisation for x86).
+    if let Some(xml) = wue::render_unattend_xml(cfg, TargetMode::StandardInstall, arch.wue_arch())?
+    {
+        // Resolve an existing mixed-case answer file in place instead
+        // of creating a second spelling on a case-sensitive tree.
+        let path = match find_case_insensitive(root, "autounattend.xml") {
+            Ok(path) => path,
+            Err(CoreError::InvalidInput { .. }) => root.join("autounattend.xml"),
+            Err(error) => return Err(error),
+        };
+        refuse_symlink_chain(root, &path, "write", "autounattend.xml")?;
         std::fs::write(&path, xml.as_bytes()).map_err(|error| CoreError::io(&path, error))?;
         ctx.reporter.event(Event::Message {
             level: "info",
@@ -1075,18 +1354,21 @@ fn apply_windows_customization(
         });
     }
     if cfg.use_ca_2023_bootloaders {
-        replace_with_ex_loader(ctx, root)?;
+        replace_with_ex_loader(ctx, root, arch)?;
     }
     Ok(())
 }
 
-/// Replace `efi/boot/bootx64.efi` with a CA 2023 `_EX` loader shipped
-/// by the media, or warn once when there is none. Candidates are tried
-/// in a fixed order so two builds of the same ISO always pick the same
-/// file. A symlinked candidate is skipped, never followed; the
-/// destination refuses a symlink so a crafted image cannot redirect
-/// the copy outside the mount. Real I/O errors propagate.
-fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path) -> Result<()> {
+/// Replace the firmware fallback loader (`EFI/Boot/<arch>.EFI`) with a
+/// CA 2023 `_EX` loader shipped by the media, or warn once when there
+/// is none. Candidates are tried in a fixed order so two builds of the
+/// same ISO always pick the same file; each is resolved
+/// case-insensitively because a case-sensitive tree may hold the same
+/// path in a different spelling than the candidates' literals.
+/// A symlinked candidate (or one behind a symlinked ancestor) is
+/// skipped, never followed; every path written is guarded from the
+/// mount root down. Real I/O errors propagate.
+fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path, arch: WindowsArch) -> Result<()> {
     const CANDIDATES: [&str; 3] = [
         "efi/microsoft/boot/bootmgfw_ex.efi",
         "EFI/MICROSOFT/BOOT/BOOTMGFW_EX.EFI",
@@ -1094,8 +1376,14 @@ fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path) -> Result<()> {
     ];
     let mut found = None;
     for candidate in CANDIDATES {
-        let path = root.join(candidate);
-        if ex_loader_candidate(&path)? {
+        let path = match find_case_insensitive(root, candidate) {
+            Ok(path) => path,
+            // A symlinked candidate is skipped, like a leaf link was
+            // before; other failures are real and must surface.
+            Err(CoreError::InvalidInput { .. }) => continue,
+            Err(error) => return Err(error),
+        };
+        if ex_loader_candidate(root, &path)? {
             found = Some((candidate, path));
             break;
         }
@@ -1103,51 +1391,60 @@ fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path) -> Result<()> {
     let Some((candidate, source)) = found else {
         ctx.reporter.event(Event::Message {
             level: "warn",
-            text: "windows: this ISO does not ship a CA 2023 _EX loader; keeping the standard efi/boot/bootx64.efi".to_string(),
+            text: format!(
+                "windows: this ISO does not ship a CA 2023 _EX loader; keeping the standard efi/boot/{}",
+                arch.firmware_loader_name()
+            ),
         });
         return Ok(());
     };
-    let efi = root.join("efi");
-    let boot = efi.join("boot");
-    refuse_wue_symlink(&efi, "the efi directory")?;
-    refuse_wue_symlink(&boot, "the efi/boot directory")?;
+    // Resolve the mixed-case `EFI/Boot` directory against the actual
+    // destination instead of writing a second, differently-cased copy
+    // beside an existing fallback loader.
+    // Start from the historical lowercase spelling so a destination
+    // with no such directory still gets `efi/boot`; an existing
+    // mixed-case directory is matched in place.
+    let boot = find_case_insensitive(root, "efi/boot")?;
+    refuse_symlink_chain(root, &boot, "write", "the efi/boot directory")?;
     std::fs::create_dir_all(&boot).map_err(|error| CoreError::io(&boot, error))?;
-    let dest = boot.join("bootx64.efi");
-    refuse_wue_symlink(&dest, "efi/boot/bootx64.efi")?;
+    refuse_symlink_chain(root, &boot, "write", "the efi/boot directory")?;
+    let mut dest = None;
+    for name in [
+        arch.firmware_loader_name(),
+        "BOOTX64.EFI",
+        "BOOTAA64.EFI",
+        "BOOTIA32.EFI",
+    ] {
+        let candidate = find_case_insensitive(&boot, name)?;
+        if candidate.is_file() {
+            dest = Some(candidate);
+            break;
+        }
+    }
+    let dest = dest.unwrap_or_else(|| boot.join(arch.firmware_loader_name().to_ascii_lowercase()));
+    refuse_symlink_chain(root, &dest, "write", "the firmware fallback loader")?;
     std::fs::copy(&source, &dest).map_err(|error| CoreError::io(&dest, error))?;
     ctx.reporter.event(Event::Message {
         level: "info",
         text: format!(
-            "windows: replaced efi/boot/bootx64.efi with the CA 2023 loader from {candidate}"
+            "windows: replaced efi/boot/{} with the CA 2023 loader from {candidate}",
+            dest.file_name().unwrap_or_default().to_string_lossy()
         ),
     });
     Ok(())
 }
 
-/// Is `path` a regular file we may read as an `_EX` loader? A symlink
-/// is skipped (never followed), a missing path simply is not a
-/// candidate, and anything else that goes wrong is a real I/O error.
-fn ex_loader_candidate(path: &Path) -> Result<bool> {
+/// Is `path` a regular file we may read as an `_EX` loader, with no
+/// symlink anywhere between the mount root and it? A symlink is skipped
+/// (never followed), a missing path simply is not a candidate, and
+/// anything else that goes wrong is a real I/O error.
+fn ex_loader_candidate(root: &Path, path: &Path) -> Result<bool> {
+    if symlink_in_chain(root, path)? {
+        return Ok(false);
+    }
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Ok(false),
         Ok(meta) => Ok(meta.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(CoreError::io(path, error)),
-    }
-}
-
-/// Refuse when `path` is a symlink, naming what would have been
-/// written there. `symlink_metadata` never follows the link, so a
-/// crafted image cannot redirect a WUE write outside the mount. A
-/// missing path is not a symlink: the caller may create it.
-fn refuse_wue_symlink(path: &Path, what: &str) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::invalid(format!(
-            "refusing to write {what} through a symlink at {}: a crafted image must not redirect access outside the mounted partition",
-            path.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(CoreError::io(path, error)),
     }
 }
@@ -2979,5 +3276,413 @@ mod tests {
             landed,
             (0..300_001).map(|i| (i % 251) as u8).collect::<Vec<u8>>()
         );
+    }
+
+    // -- FAT32 install.wim split, architecture and case folding (S40 slice 6) --
+
+    const EX_BYTES: &[u8] = b"ca-2023-loader";
+
+    /// A source with `sources/install.wim` (declared `install_size`
+    /// bytes, filled with zeros so no large fixture is needed), an ARM64
+    /// firmware loader and a CA-2023 `_EX` candidate under mixed-case
+    /// `EFI` directories. The copy walk sees all but the WIM.
+    struct SplitSource {
+        install_size: u64,
+        loader: &'static [u8],
+    }
+
+    impl SplitSource {
+        fn entry(name: &[u8], is_dir: bool, size: u64) -> crate::copy::Entry {
+            crate::copy::Entry {
+                name: name.to_vec(),
+                is_dir,
+                size,
+                mode: None,
+                modified: None,
+                accessed: None,
+                link: None,
+            }
+        }
+    }
+
+    impl crate::copy::Source for SplitSource {
+        fn root_entries(&self) -> Result<Vec<crate::copy::Entry>> {
+            Ok(vec![
+                Self::entry(b"sources", true, 0),
+                Self::entry(b"EFI", true, 0),
+            ])
+        }
+
+        fn child_entries(&self, dir: &[Vec<u8>]) -> Result<Vec<crate::copy::Entry>> {
+            let names: Vec<&[u8]> = dir.iter().map(Vec::as_slice).collect();
+            if names.len() == 1 && names[0].eq_ignore_ascii_case(b"sources") {
+                Ok(vec![Self::entry(b"install.wim", false, self.install_size)])
+            } else if names.len() == 1 && names[0].eq_ignore_ascii_case(b"efi") {
+                Ok(vec![
+                    Self::entry(b"Boot", true, 0),
+                    Self::entry(b"microsoft", true, 0),
+                ])
+            } else if names.len() == 2
+                && names[0].eq_ignore_ascii_case(b"efi")
+                && names[1].eq_ignore_ascii_case(b"microsoft")
+            {
+                Ok(vec![Self::entry(b"boot", true, 0)])
+            } else if names.len() == 2
+                && names[0].eq_ignore_ascii_case(b"efi")
+                && names[1].eq_ignore_ascii_case(b"boot")
+            {
+                Ok(vec![Self::entry(self.loader, false, 1)])
+            } else if names.len() == 3
+                && names[0].eq_ignore_ascii_case(b"efi")
+                && names[1].eq_ignore_ascii_case(b"microsoft")
+                && names[2].eq_ignore_ascii_case(b"boot")
+            {
+                Ok(vec![Self::entry(
+                    b"bootmgfw_ex.efi",
+                    false,
+                    EX_BYTES.len() as u64,
+                )])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn read_bytes(&self, file: &[Vec<u8>], offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let name = file.last().map(Vec::as_slice).unwrap_or_default();
+            let size = if name.eq_ignore_ascii_case(b"install.wim") {
+                self.install_size
+            } else if name.eq_ignore_ascii_case(b"bootmgfw_ex.efi") {
+                EX_BYTES.len() as u64
+            } else {
+                1
+            };
+            if offset >= size {
+                return Ok(0);
+            }
+            let placed = (size - offset).min(buf.len() as u64) as usize;
+            if name.eq_ignore_ascii_case(b"bootmgfw_ex.efi") {
+                buf[..placed].copy_from_slice(&EX_BYTES[offset as usize..offset as usize + placed]);
+            } else {
+                buf[..placed].fill(0);
+            }
+            Ok(placed)
+        }
+    }
+
+    /// A splitter that writes one tiny part and records how often it
+    /// ran. Lowering the threshold keeps the test off a 4 GiB fixture.
+    struct FakeSplitter {
+        threshold: u64,
+        calls: Cell<usize>,
+    }
+
+    impl FakeSplitter {
+        fn new(threshold: u64) -> Self {
+            Self {
+                threshold,
+                calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl Fat32Splitter for FakeSplitter {
+        fn should_split(&self, size: u64) -> bool {
+            size > self.threshold
+        }
+
+        fn split(
+            &self,
+            _wim: &Path,
+            dest_dir: &Path,
+            reporter: &mut dyn Reporter,
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<u64> {
+            self.calls.set(self.calls.get() + 1);
+            let part = dest_dir.join("install.swm");
+            std::fs::write(&part, b"fake-split-part")
+                .map_err(|error| CoreError::io(&part, error))?;
+            reporter.event(Event::Message {
+                level: "info",
+                text: "test: split install.wim".to_string(),
+            });
+            Ok(14)
+        }
+    }
+
+    /// Drive the copy arm with the injected splitter and a source that
+    /// needs no image file at all.
+    fn run_split_copy(
+        filesystem: &Filesystem,
+        source: &dyn TreeSource,
+        customization: Option<&WindowsCustomization>,
+        splitter: &dyn Fat32Splitter,
+    ) -> (CopyOpener, VecReporter) {
+        let opener = CopyOpener::new(u64::MAX);
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            let image = copy_image(Path::new("split.iso"), 0, ImageKind::Iso);
+            let mut mounted = opener
+                .mount_partition(filesystem)
+                .expect("the test mount opens");
+            run_copy_mounted_with(
+                &mut ctx,
+                &image,
+                filesystem,
+                source,
+                mounted.as_mut(),
+                customization,
+                splitter,
+            )
+            .expect("the copy must succeed");
+        }
+        (opener, reporter)
+    }
+
+    #[test]
+    fn copy_fat32_splits_an_oversized_install_wim_before_the_walk() {
+        let splitter = FakeSplitter::new(8);
+        let source = SplitSource {
+            install_size: 16,
+            loader: b"BOOTX64.EFI",
+        };
+        let (opener, reporter) = run_split_copy(&Filesystem::Fat32, &source, None, &splitter);
+        let dest = opener.scratch.path();
+        assert_eq!(splitter.calls.get(), 1, "the oversized WIM was split once");
+        assert_eq!(
+            std::fs::read(dest.join("sources/install.swm")).expect("the part must land"),
+            b"fake-split-part"
+        );
+        assert!(
+            !dest.join("sources/install.wim").exists(),
+            "the original must not be copied to FAT32"
+        );
+        assert!(
+            reporter.events().iter().any(|event| matches!(
+                event,
+                Event::Message { text, .. } if text.contains("split install.wim")
+            )),
+            "the splitter's progress/messages reach the reporter: {:?}",
+            reporter.events()
+        );
+        assert_eq!(opener.releases(), 1, "the mount is released");
+    }
+
+    #[test]
+    fn copy_fat32_does_not_split_a_wim_that_fits() {
+        let splitter = FakeSplitter::new(8);
+        let source = SplitSource {
+            install_size: 4,
+            loader: b"BOOTX64.EFI",
+        };
+        let (opener, _) = run_split_copy(&Filesystem::Fat32, &source, None, &splitter);
+        let dest = opener.scratch.path();
+        assert_eq!(splitter.calls.get(), 0, "a fitting WIM is never split");
+        assert!(
+            dest.join("sources/install.wim").exists(),
+            "a fitting WIM is copied verbatim"
+        );
+        assert!(
+            !dest.join("sources/install.swm").exists(),
+            "no part is written"
+        );
+    }
+
+    #[test]
+    fn copy_non_fat32_never_splits_an_oversized_wim() {
+        let splitter = FakeSplitter::new(8);
+        let source = SplitSource {
+            install_size: 16,
+            loader: b"BOOTX64.EFI",
+        };
+        let (opener, _) = run_split_copy(&Filesystem::Exfat, &source, None, &splitter);
+        assert_eq!(splitter.calls.get(), 0, "exfat has no 4 GiB file limit");
+        assert!(
+            !opener.scratch.path().join("sources/install.swm").exists(),
+            "no part is written off FAT32"
+        );
+    }
+
+    #[test]
+    fn copy_detects_arm64_from_the_source_for_wue_and_the_loader() {
+        let splitter = FakeSplitter::new(0);
+        let cfg = WindowsCustomization {
+            local_account_username: Some("alice".to_string()),
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        let source = SplitSource {
+            install_size: 4,
+            loader: b"BOOTAA64.EFI",
+        };
+        let (opener, _) = run_split_copy(&Filesystem::Fat32, &source, Some(&cfg), &splitter);
+        let dest = opener.scratch.path();
+        let xml = std::fs::read_to_string(dest.join("autounattend.xml"))
+            .expect("the answer file must land");
+        assert!(xml.contains("processorArchitecture=\"arm64\""), "{xml}");
+        assert!(!xml.contains("processorArchitecture=\"amd64\""), "{xml}");
+        assert_eq!(
+            std::fs::read(dest.join("EFI/Boot/BOOTAA64.EFI"))
+                .expect("arm64 fallback must be replaced"),
+            EX_BYTES,
+            "the CA-2023 loader lands under the detected architecture's name"
+        );
+        assert!(
+            !dest.join("EFI/Boot/BOOTX64.EFI").exists(),
+            "amd64 must not be hard-coded"
+        );
+    }
+
+    /// The WIM can be backed by a directory with an oversized declared
+    /// size and tiny real bytes: the split's materialisation loop must
+    /// still refuse when a symlinked `sources` ancestor would redirect
+    /// the part write outside the mount.
+    #[cfg(unix)]
+    #[test]
+    fn copy_fat32_split_refuses_a_symlinked_sources_ancestor() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside must create");
+        let host = outside.join("install.swm");
+        std::fs::write(&host, b"host-secret-must-survive").expect("host file must write");
+        let opener = CopyOpener::new(u64::MAX);
+        std::os::unix::fs::symlink(&outside, opener.scratch.path().join("sources"))
+            .expect("sources symlink must create");
+        let splitter = FakeSplitter::new(8);
+        let source = SplitSource {
+            install_size: 16,
+            loader: b"BOOTX64.EFI",
+        };
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            let image = copy_image(Path::new("split.iso"), 0, ImageKind::Iso);
+            let mut mounted = opener
+                .mount_partition(&Filesystem::Fat32)
+                .expect("the test mount opens");
+            let error = run_copy_mounted_with(
+                &mut ctx,
+                &image,
+                &Filesystem::Fat32,
+                &source,
+                mounted.as_mut(),
+                None,
+                &splitter,
+            )
+            .expect_err("a symlinked sources dir must refuse");
+            assert!(
+                matches!(error, CoreError::InvalidInput { .. }),
+                "must be InvalidInput, got {error}"
+            );
+            assert!(error.to_string().contains("symlink"), "{error}");
+        }
+        assert_eq!(splitter.calls.get(), 0, "no split runs through the link");
+        assert_eq!(
+            std::fs::read(&host).expect("host file must read"),
+            b"host-secret-must-survive",
+            "nothing was written outside the mount"
+        );
+        assert_eq!(opener.releases(), 1, "a failed split still releases");
+    }
+
+    /// A destination whose `EFI/Boot` spelling differs from the
+    /// candidate literals must be replaced in place, not duplicated
+    /// under a second spelling.
+    #[test]
+    fn copy_ca_2023_matches_mixed_case_efi_boot_in_place() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let (path, size) = iso_fixture(&scratch);
+        let opener = CopyOpener::new(1024 * 1024);
+        let boot = opener.scratch.path().join("Efi/bOoT");
+        std::fs::create_dir_all(&boot).expect("mixed case boot dir must create");
+        std::fs::write(boot.join("bootX64.eFI"), b"standard-loader")
+            .expect("mixed case loader must write");
+        let ex = opener
+            .scratch
+            .path()
+            .join("eFI/microsoft/boot/bootMGfw_ex.eFI");
+        std::fs::create_dir_all(ex.parent().expect("ex has a parent"))
+            .expect("mixed case ex dir must create");
+        std::fs::write(&ex, EX_BYTES).expect("ex loader must write");
+        let cfg = WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            let image = copy_image(&path, size, ImageKind::Iso);
+            run(
+                &mut ctx,
+                &WriteMode::Copy,
+                &image,
+                &Filesystem::Fat32,
+                Some(&cfg),
+            )
+            .expect("the copy with a loader swap must succeed");
+        }
+        assert_eq!(
+            std::fs::read(boot.join("bootX64.eFI")).expect("the existing spelling is replaced"),
+            EX_BYTES
+        );
+        assert!(
+            !opener.scratch.path().join("EFI/Boot/BOOTX64.EFI").exists(),
+            "the canonical spelling must not create a second loader"
+        );
+    }
+
+    /// A symlinked `EFI` ancestor cannot redirect the loader swap: the
+    /// `_EX` candidate under the plain `Windows` tree is found, then
+    /// the destination refuses before any byte is written.
+    #[cfg(unix)]
+    #[test]
+    fn copy_ca_2023_refuses_a_symlinked_efi_ancestor() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let (path, size) = iso_fixture(&scratch);
+        let opener = CopyOpener::new(1024 * 1024);
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside must create");
+        let host = outside.join("bootx64.efi");
+        std::fs::write(&host, b"host-secret-must-survive").expect("host file must write");
+        std::os::unix::fs::symlink(&outside, opener.scratch.path().join("EFI"))
+            .expect("EFI symlink must create");
+        let ex = opener
+            .scratch
+            .path()
+            .join("Windows/Boot/EFI_EX/bootmgfw_EX.efi");
+        std::fs::create_dir_all(ex.parent().expect("ex has a parent")).expect("ex dir must create");
+        std::fs::write(&ex, EX_BYTES).expect("ex loader must write");
+        let cfg = WindowsCustomization {
+            use_ca_2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            let image = copy_image(&path, size, ImageKind::Iso);
+            let error = run(
+                &mut ctx,
+                &WriteMode::Copy,
+                &image,
+                &Filesystem::Fat32,
+                Some(&cfg),
+            )
+            .expect_err("a symlinked EFI dir must refuse");
+            assert!(
+                matches!(error, CoreError::InvalidInput { .. }),
+                "must be InvalidInput, got {error}"
+            );
+            assert!(error.to_string().contains("symlink"), "{error}");
+        }
+        assert_eq!(
+            std::fs::read(&host).expect("host file must read"),
+            b"host-secret-must-survive",
+            "nothing was written through the link"
+        );
+        assert_eq!(opener.releases(), 1, "the failed swap still releases");
     }
 }

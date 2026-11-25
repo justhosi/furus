@@ -5,16 +5,26 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
 
-**Current: Slice 5/12** — Windows `regf.rs`: multi-level `ri` index
+**Current: Slice 6/12** — Windows path hardening: a shared
+symlink-free ancestor-chain helper now guards the BCD template, SYSTEM
+hive, Panther/unattend, WUE and `_EX` loader destinations; an
+oversized FAT32 `sources/install.wim` is split with wimlib before the
+copy walk; architecture is detected from the image's EFI loader file
+name (explicit amd64 fallback); `EFI/Boot` is matched case-insensitively;
+and `wue::validate_username` rejects the numbered COM/LPT devices plus
+the console aliases. Implemented and gate-verified; awaiting reviewer
+audit and commit (coder does not commit). Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-6.md`.
+
+**Previous: Slice 5/12** — Windows `regf.rs`: multi-level `ri` index
 lists are flattened on read and on write, `lh` lists carry their own
 multiply-by-37 hash instead of the `lf` first-four-bytes word, and name
 lookup/sorting share one case-insensitive comparator. Hostile lists
 (cycles, deep nesting, forged counts, non-list targets) fail closed with
-`CoreError::invalid`. Implemented and gate-verified; awaiting reviewer
-audit and commit (coder does not commit). Authoritative record:
-`docs/handoffs/HANDOFF-S40-slice-5.md`.
+`CoreError::invalid`. Reviewed and committed as `d112ff1` (`(slice
+5/12)`). Record: `docs/handoffs/HANDOFF-S40-slice-5.md`.
 
-**Previous: Slice 4/12** — MBR-only gate for GRUB2 / GRUB4DOS: the
+**Before that: Slice 4/12** — MBR-only gate for GRUB2 / GRUB4DOS: the
 shared `gap_end` bound refuses `TableKind::Gpt` before planning the
 post-MBR gap, `planner::build` turns the pairing into a
 `PlanError::Usage`, and the helper's `check_steps` refuses the same
@@ -29,23 +39,23 @@ semantic checks, image digest, live device identity and safety verdict),
 committed as `fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`.
 **Slice 1/12** — whole-disk release before copy mount and FreeDOS
 short-circuit, committed as `34f73ea`; record
-`docs/handoffs/HANDOFF-S40-slice-1.md`. All five slices are summarised
+`docs/handoffs/HANDOFF-S40-slice-1.md`. All six slices are summarised
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 6/12** — Windows path hardening: ancestor symlink
-validation on the install path, FAT32 WIM split for
-`install.wim >= 4 GiB`, propagate the Windows architecture instead of
-hardcoding `amd64`, case-insensitive `EFI/BOOT` matching, and reserved
-device names in `wue::validate_username`. Wait for the main session's
-diagnosis and hand it through coder → reviewer one command at a time. Do
-not push, tag or invoke `publisher`: the user has not authorized
-publication of any S40 slice.
+**Next: Slice 7/12** — graceful symlink fallback on FAT32/exFAT
+`EPERM`/`EOPNOTSUPP`/`ENOSYS` in
+`crates/furus-core/src/copy/{mod.rs:1171-1180,dest.rs:150-165}`: when a
+target filesystem cannot create symlinks, the copy must fall back
+instead of failing, with a warning that names the entry. Wait for the
+main session's diagnosis and hand it through coder → reviewer one
+command at a time. Do not push, tag or invoke `publisher`: the user has
+not authorized publication of any S40 slice.
 
-Gates at slice 5: see `docs/handoffs/HANDOFF-S40-slice-5.md` for the
+Gates at slice 6: see `docs/handoffs/HANDOFF-S40-slice-6.md` for the
 exact results of `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2058 passed / 0 failed / 29 ignored) and
+`cargo test --workspace` (2078 passed / 0 failed / 29 ignored) and
 `git diff --check`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 

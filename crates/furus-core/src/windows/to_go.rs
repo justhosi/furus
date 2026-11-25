@@ -67,8 +67,10 @@ use crate::error::CoreError;
 use crate::error::Result;
 use crate::pipeline::MountedPartition;
 use crate::windows::apply::Applied;
+use crate::windows::arch::WindowsArch;
 use crate::windows::bcd;
 use crate::windows::boot_files;
+use crate::windows::safe_paths::refuse_symlink_chain;
 use crate::windows::wue;
 use crate::windows::wue::TargetMode;
 
@@ -312,10 +314,10 @@ pub fn install(
         )));
     }
     // 1. The applied image's own template: absent or unreadable means
-    // the WIM was not a Windows image at all. A symlink refuses
-    // without being followed (see above).
+    // the WIM was not a Windows image at all. Every component from the
+    // mount root down refuses a symlink without following it (see above).
     let template_path = data_root.join("Windows/System32/config/BCD-Template");
-    refuse_symlink(&template_path, "read", "the BCD template")?;
+    refuse_symlink_chain(&data_root, &template_path, "read", "the BCD template")?;
     let template = match std::fs::read(&template_path) {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -365,12 +367,15 @@ pub fn install(
         &bios_store,
         request.use_2023_bootloaders,
     )?;
-    // 5. Windows User Experience answer file. Plan carries no image
-    // architecture, so WUE defaults to amd64 (the same fallback the
-    // generator itself applies). None, or a CA-2023-only choice that
-    // renders no XML, leaves the image exactly as before.
+    // 5. Windows User Experience answer file. The plan carries no image
+    // architecture, so it is detected from the applied tree's EFI
+    // loader; an image with none keeps amd64 as the explicit fallback
+    // (the generator's own normalisation). None, or a CA-2023-only
+    // choice that renders no XML, leaves the image exactly as before.
+    let arch = WindowsArch::from_tree(&data_root);
     let unattend_written = match request.windows_customization {
-        Some(cfg) => match wue::render_unattend_xml(cfg, TargetMode::WindowsToGo, "amd64")? {
+        Some(cfg) => match wue::render_unattend_xml(cfg, TargetMode::WindowsToGo, arch.wue_arch())?
+        {
             Some(xml) => {
                 write_unattend_xml(&data_root, &xml)?;
                 true
@@ -381,9 +386,9 @@ pub fn install(
     };
     // 6. The SAN policy on the applied SYSTEM hive, staged beside
     // the original and renamed over it. Both the read and the write
-    // back refuse a symlink without following it (see above).
+    // back refuse a symlink in any component without following it.
     let system_path = data_root.join("Windows/System32/config/SYSTEM");
-    refuse_symlink(&system_path, "read", "the SYSTEM hive")?;
+    refuse_symlink_chain(&data_root, &system_path, "read", "the SYSTEM hive")?;
     let system = match std::fs::read(&system_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -395,7 +400,7 @@ pub fn install(
         Err(error) => return Err(CoreError::io(&system_path, error)),
     };
     let patched = offline_san_policy(&system)?;
-    replace_system_hive(&system_path, &patched)?;
+    replace_system_hive(&data_root, &system_path, &patched)?;
     // 7. The apply counts plus both placements, UEFI then BIOS.
     let mut files = uefi.files;
     files.extend(bios.files);
@@ -407,54 +412,37 @@ pub fn install(
 }
 
 /// Write the rendered answer file under `data_root`, refusing a symlink
-/// at both the `Windows/Panther` directory and the final file so a
-/// crafted image cannot redirect the write outside the mount. The
-/// directory is created only after both checks, and the file write is
-/// a plain `std::fs::write` — overwriting an existing regular file is
-/// intentional (re-running an install writes the same path).
+/// anywhere from the mount root down to the `Windows/Panther`
+/// directory or the final file so a crafted image cannot redirect the
+/// write outside the mount (an ancestor link defeats a leaf-only
+/// check). The directory is created only after both checks, and both
+/// paths are checked again immediately before the write to catch a
+/// link swapped in between. The file write is a plain `std::fs::write`
+/// — overwriting an existing regular file is intentional (re-running
+/// an install writes the same path).
 fn write_unattend_xml(data_root: &Path, xml: &str) -> Result<()> {
     let panther = data_root.join("Windows/Panther");
-    refuse_symlink(&panther, "write", "the Panther directory")?;
+    refuse_symlink_chain(data_root, &panther, "write", "the Panther directory")?;
     let path = panther.join("unattend.xml");
-    refuse_symlink(&path, "write", "the unattend file")?;
+    refuse_symlink_chain(data_root, &path, "write", "the unattend file")?;
     std::fs::create_dir_all(&panther).map_err(|error| CoreError::io(&panther, error))?;
+    refuse_symlink_chain(data_root, &path, "write", "the unattend file")?;
     std::fs::write(&path, xml.as_bytes()).map_err(|error| CoreError::io(&path, error))
-}
-
-/// Refuse when `path` is a symlink, naming the path: `verb` is
-/// `"read"` or `"write"` and `what` names the target (`"the BCD
-/// template"`, `"the SYSTEM hive"`, `"the Panther directory"` or
-/// `"the unattend file"`). The check uses
-/// [`std::fs::symlink_metadata`] so the link is never followed — a
-/// crafted WIM can restore any of these paths as a symlink to a host
-/// path, and following it would read or write outside the mount
-/// roots. A missing path is not a symlink: `Ok` lets the caller
-/// report the absent file its own way.
-fn refuse_symlink(path: &Path, verb: &str, what: &str) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::invalid(format!(
-            "refusing to {verb} {what} through a symlink at {}: a crafted image must not redirect access outside the mounted partitions",
-            path.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CoreError::io(path, error)),
-    }
 }
 
 /// Stage `patched` in a temporary file in the same directory as
 /// `path` and rename it over the original, removing the temporary on
 /// failure: a failed rewrite never truncates the original in place.
-/// The write back refuses a symlink without following it (see
-/// [`refuse_symlink`]), so a link swapped in between the read and
-/// this write still cannot redirect bytes outside the mount roots —
-/// the rename would replace the link itself, but the refusal fires
-/// first. The staging file itself is created with `create_new` so a
-/// symlink planted at the deterministic `SYSTEM.tmp` name refuses
-/// instead of redirecting the write outside the mounts.
-fn replace_system_hive(path: &Path, patched: &[u8]) -> Result<()> {
-    refuse_symlink(path, "write", "the SYSTEM hive")?;
+/// `root` is the mount root: both the hive path and the staging name
+/// are checked component by component (see [`refuse_symlink_chain`]),
+/// so a link swapped in between the read and this write cannot
+/// redirect bytes outside the mount. The staging file is created with
+/// `create_new` so a symlink planted at the deterministic `SYSTEM.tmp`
+/// name refuses instead of redirecting the write.
+fn replace_system_hive(root: &Path, path: &Path, patched: &[u8]) -> Result<()> {
+    refuse_symlink_chain(root, path, "write", "the SYSTEM hive")?;
     let tmp = path.with_extension("tmp");
+    refuse_symlink_chain(root, &tmp, "write", "the staging SYSTEM hive")?;
     let mut staged = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1124,7 +1112,8 @@ mod tests {
         let root = tempfile::tempdir().expect("scratch dir must create");
         let hive = root.path().join("SYSTEM");
         std::fs::write(&hive, b"original-hive-bytes").expect("hive must write");
-        replace_system_hive(&hive, b"patched-hive-bytes").expect("the rewrite must land");
+        replace_system_hive(root.path(), &hive, b"patched-hive-bytes")
+            .expect("the rewrite must land");
         assert_eq!(
             std::fs::read(&hive).expect("hive must read"),
             b"patched-hive-bytes"
@@ -1135,7 +1124,8 @@ mod tests {
         );
         // A missing parent refuses as I/O and leaves nothing behind.
         let missing = root.path().join("no-such-dir/SYSTEM");
-        let err = replace_system_hive(&missing, b"patched").expect_err("a missing parent refuses");
+        let err = replace_system_hive(root.path(), &missing, b"patched")
+            .expect_err("a missing parent refuses");
         assert!(matches!(err, CoreError::Io { .. }), "must be Io, got {err}");
         assert!(err.to_string().is_ascii(), "{err}");
         assert!(
@@ -1155,7 +1145,8 @@ mod tests {
         std::fs::write(&outside, b"host-secret-must-survive").expect("outside must write");
         let link = root.path().join("SYSTEM");
         std::os::unix::fs::symlink(&outside, &link).expect("symlink must create");
-        let err = replace_system_hive(&link, b"patched").expect_err("a symlinked hive refuses");
+        let err = replace_system_hive(root.path(), &link, b"patched")
+            .expect_err("a symlinked hive refuses");
         assert!(
             matches!(err, CoreError::InvalidInput { .. }),
             "must be InvalidInput, got {err}"
@@ -1200,8 +1191,8 @@ mod tests {
         std::fs::write(&hive, b"original-hive-bytes").expect("hive must write");
         let tmp = root.path().join("SYSTEM.tmp");
         std::os::unix::fs::symlink(&outside, &tmp).expect("symlink must create");
-        let err =
-            replace_system_hive(&hive, b"patched-hive-bytes").expect_err("a symlinked tmp refuses");
+        let err = replace_system_hive(root.path(), &hive, b"patched-hive-bytes")
+            .expect_err("a symlinked tmp refuses");
         assert!(
             matches!(err, CoreError::InvalidInput { .. }),
             "must be InvalidInput, got {err}"
@@ -1716,6 +1707,132 @@ mod tests {
         assert!(
             !xml.contains("pass=\"windowsPE\""),
             "Windows To Go skips the LabConfig pass: {xml}"
+        );
+    }
+
+    /// The architecture comes from the applied image, not from a
+    /// hard-coded string: an `EFI/Boot/BOOTAA64.EFI` loader makes WUE
+    /// render arm64 components while the amd64 fallback still applies
+    /// to a tree with no loader at all.
+    #[test]
+    fn install_detects_arm64_from_the_applied_tree() {
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let (data, esp) = seeded_windows_tree(root.path());
+        let boot = data.join("EFI/Boot");
+        std::fs::create_dir_all(&boot).expect("boot dir must create");
+        std::fs::write(boot.join("BOOTAA64.EFI"), b"loader").expect("loader must write");
+        let cfg = WindowsCustomization {
+            local_account_username: Some("alice".to_string()),
+            ..WindowsCustomization::default()
+        };
+        let mut data_mount = FakeMount::new(data.clone(), u64::MAX);
+        let mut esp_mount = FakeMount::new(esp.clone(), u64::MAX);
+        let request = Request {
+            identity: test_identity(),
+            esp_identity: test_identity(),
+            description: None,
+            use_2023_bootloaders: false,
+            windows_customization: Some(&cfg),
+        };
+        install(
+            &mut data_mount,
+            &mut esp_mount,
+            &request,
+            Applied { bytes: 0, files: 0 },
+        )
+        .expect("install must succeed");
+        let xml = std::fs::read_to_string(data.join("Windows/Panther/unattend.xml"))
+            .expect("answer file must read");
+        assert!(
+            xml.contains("processorArchitecture=\"arm64\""),
+            "the detected architecture must reach WUE: {xml}"
+        );
+        assert!(
+            !xml.contains("processorArchitecture=\"amd64\""),
+            "amd64 must not be hard-coded: {xml}"
+        );
+        assert!(
+            std::fs::read(esp.join("EFI/Boot/BOOTAA64.EFI")).is_ok(),
+            "the arm64 loader name must reach boot file placement"
+        );
+    }
+
+    /// A symlinked ancestor is refused even when every leaf of the
+    /// intended path is a plain regular file: a leaf-only check would
+    /// let `create_dir_all` and `std::fs::write` escape the mount.
+    #[cfg(unix)]
+    #[test]
+    fn write_unattend_xml_refuses_a_symlinked_windows_ancestor() {
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let data = root.path().join("data");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&data).expect("data root must create");
+        std::fs::create_dir_all(&outside).expect("outside must create");
+        std::os::unix::fs::symlink(&outside, data.join("Windows")).expect("link must create");
+        let error =
+            write_unattend_xml(&data, "<unattend/>").expect_err("a linked ancestor refuses");
+        assert!(
+            matches!(error, CoreError::InvalidInput { .. }),
+            "must be InvalidInput, got {error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("Panther"), "{text}");
+        assert!(text.contains("symlink"), "{text}");
+        assert!(text.is_ascii(), "{text}");
+        assert_eq!(
+            std::fs::read_dir(&outside)
+                .expect("outside must list")
+                .count(),
+            0,
+            "nothing was written through the link"
+        );
+    }
+
+    /// The BCD template read follows the same whole-chain guard: a
+    /// symlinked `Windows` component refuses before any hive parsing,
+    /// with nothing written on either mount.
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_a_symlinked_windows_ancestor() {
+        let root = tempfile::tempdir().expect("scratch dir must create");
+        let (data, esp) = seeded_windows_tree(root.path());
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside must create");
+        let config = data.join("Windows/System32/config");
+        let template = config.join("BCD-Template");
+        let copy = outside.join("BCD-Template");
+        std::fs::copy(&template, &copy).expect("template must copy outside");
+        let before = std::fs::read(&copy).expect("copied template must read");
+        std::fs::remove_dir_all(data.join("Windows")).expect("plain Windows must be replaced");
+        std::os::unix::fs::symlink(&outside, data.join("Windows")).expect("link must create");
+        let mut data_mount = FakeMount::new(data.clone(), u64::MAX);
+        let mut esp_mount = FakeMount::new(esp, u64::MAX);
+        let request = Request {
+            identity: test_identity(),
+            esp_identity: test_identity(),
+            description: None,
+            use_2023_bootloaders: false,
+            windows_customization: None,
+        };
+        let error = install(
+            &mut data_mount,
+            &mut esp_mount,
+            &request,
+            Applied { bytes: 0, files: 0 },
+        )
+        .expect_err("a linked ancestor must refuse the template read");
+        assert!(
+            matches!(error, CoreError::InvalidInput { .. }),
+            "must be InvalidInput, got {error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("BCD template"), "{text}");
+        assert!(text.contains("symlink"), "{text}");
+        assert!(text.is_ascii(), "{text}");
+        assert_eq!(
+            std::fs::read(&copy).expect("outside template must read"),
+            before,
+            "nothing was written through the link"
         );
     }
 

@@ -61,10 +61,19 @@ pub fn validate_username(name: &str) -> Result<(), CoreError> {
         "aux",
         "nul",
     ];
-    if RESERVED
+    // Windows also reserves the serial and parallel port device names
+    // (`COM1`..`COM9`, `LPT1`..`LPT9`) and the console aliases with a
+    // trailing `$`. Generate the numbered names so every digit is
+    // covered without a literal list that could drift.
+    let is_reserved = RESERVED
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
-    {
+        || (1..=9).any(|digit| trimmed.eq_ignore_ascii_case(&format!("com{digit}")))
+        || (1..=9).any(|digit| trimmed.eq_ignore_ascii_case(&format!("lpt{digit}")))
+        || ["conin$", "conout$"]
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(trimmed));
+    if is_reserved {
         return Err(CoreError::invalid(
             "local account username is reserved by Windows; choose another name",
         ));
@@ -400,9 +409,29 @@ mod tests {
             "PRN",
             "aux",
             "nul",
+            "com1",
+            "COM9",
+            "lpt1",
+            "LPT9",
+            "conin$",
+            "CONOUT$",
         ] {
             let message = refused(validate_username(name));
             assert!(message.contains("reserved"), "'{name}': {message}");
+        }
+        // Every numbered port, not just the representatives above.
+        for digit in 1..=9 {
+            for name in [format!("com{digit}"), format!("lpt{digit}")] {
+                let message = refused(validate_username(&name));
+                assert!(message.contains("reserved"), "'{name}': {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_misses_of_reserved_device_names_are_accepted() {
+        for name in ["com0", "com10", "lpt0", "lpt10", "LPTA", "conin", "com"] {
+            validate_username(name).unwrap_or_else(|error| panic!("'{name}': {error}"));
         }
     }
 

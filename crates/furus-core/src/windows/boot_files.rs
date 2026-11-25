@@ -7,7 +7,8 @@
 //!
 //! What real Furus does: it copies the applied image's own boot files —
 //! `Windows/Boot/EFI/bootmgfw.efi` onto the ESP as both
-//! `EFI/Microsoft/Boot/bootmgfw.efi` and `EFI/Boot/BOOTX64.EFI`,
+//! `EFI/Microsoft/Boot/bootmgfw.efi` and the architecture's firmware
+//! fallback (`EFI/Boot/BOOTX64.EFI`, `BOOTAA64.EFI` or `BOOTIA32.EFI`),
 //! `Windows/Boot/PCAT/bootmgr` onto the data partition root, plus
 //! `boot.sdi`, `memtest.exe`/`memtest.efi` and the `Fonts` contents —
 //! and writes the built BCD store next to them. Upstream Furus uses
@@ -51,17 +52,25 @@
 //! UI locale to the BCD builder ([`is_valid_locale_tag`] is the shared
 //! validator). Unreadable trees, symlinks and malformed tags are ignored.
 //!
-//! Limitations, stated plainly: the firmware fallback name is always
-//! `BOOTX64.EFI`; ARM64 (`BOOTAA64.EFI`) and 32-bit (`BOOTIA32.EFI`)
-//! media are not distinguished yet.
+//! The firmware fallback name is detected from the applied image's
+//! `EFI/Boot` directory (see [`WindowsArch`](super::arch::WindowsArch)):
+//! `BOOTX64.EFI`, `BOOTAA64.EFI` or `BOOTIA32.EFI`. An image with no
+//! recognisable loader keeps `BOOTX64.EFI` as an explicit fallback, so
+//! synthetic trees and existing fixtures behave as before.
+//!
+//! Limitations, stated plainly: detection is by file name, not by the
+//! PE/COFF machine type inside the loader, so a medium that renames its
+//! firmware loader falls back to amd64.
 
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::error::CoreError;
 use crate::error::Result;
+use crate::windows::arch::WindowsArch;
 use crate::windows::bcd::Firmware;
 use crate::windows::bcd::is_valid_locale_tag;
+use crate::windows::safe_paths::refuse_symlink_chain;
 
 /// What one [`install`] wrote onto the target, in write order.
 ///
@@ -170,21 +179,6 @@ fn read_source(path: &Path, description: &str) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|cause| CoreError::io(path, cause))
 }
 
-/// Refuse when `dest` itself is a symlink, without following it: a
-/// crafted image that ships a destination as a link must not redirect
-/// the write outside the mount root.
-fn refuse_dest_symlink(dest: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dest) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(CoreError::invalid(format!(
-            "refusing to write {}: a crafted image must not redirect writes outside the mounted partition",
-            dest.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(CoreError::io(dest, error)),
-    }
-}
-
 /// Require an existing `probe` to resolve inside `root`: canonicalize
 /// both and refuse unless the probe starts with the root. Names
 /// `dest` (the file about to be written) so the refusal points at
@@ -201,40 +195,23 @@ fn require_existing_inside(root: &Path, probe: &Path, dest: &Path) -> Result<()>
     Ok(())
 }
 
-/// Require the nearest existing ancestor of `parent` to resolve inside
-/// `root`, before `parent` is created: a symlinked prefix (an applied
-/// image that ships `boot` or `EFI` as a link) refuses here instead of
-/// letting `create_dir_all` build directories outside the mount root.
-fn require_prefix_inside(root: &Path, parent: &Path, dest: &Path) -> Result<()> {
-    let mut probe: &Path = parent;
-    loop {
-        match std::fs::symlink_metadata(probe) {
-            Ok(_) => return require_existing_inside(root, probe, dest),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => match probe.parent() {
-                Some(next) if !next.as_os_str().is_empty() => {
-                    probe = next;
-                }
-                _ => return require_existing_inside(root, root, dest),
-            },
-            Err(error) => return Err(CoreError::io(probe, error)),
-        }
-    }
-}
-
 /// Write `bytes` to `dest` under `root`, creating parent directories as
 /// needed and recording the path. Existing files are overwritten, so
-/// re-running is idempotent. Before every write the destination's
-/// parent chain must resolve inside `root` (canonicalized) and the
-/// destination itself must not be a symlink, or the write refuses.
+/// re-running is idempotent. Before every write the whole chain from
+/// `root` down to `dest` must be symlink-free (shared with the other
+/// Windows writers via [`refuse_symlink_chain`]) and the created parent
+/// must resolve inside `root` after canonicalization. Both checks run
+/// again after `create_dir_all` so a link swapped in between refuses.
 fn write_dest(root: &Path, dest: &Path, bytes: &[u8], files: &mut Vec<PathBuf>) -> Result<()> {
-    refuse_dest_symlink(dest)?;
+    let what = dest.display().to_string();
+    refuse_symlink_chain(root, dest, "write", &what)?;
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        require_prefix_inside(root, parent, dest)?;
+        refuse_symlink_chain(root, parent, "write", &what)?;
         std::fs::create_dir_all(parent).map_err(|cause| CoreError::io(parent, cause))?;
         require_existing_inside(root, parent, dest)?;
-        refuse_dest_symlink(dest)?;
+        refuse_symlink_chain(root, dest, "write", &what)?;
     }
     std::fs::write(dest, bytes).map_err(|cause| CoreError::io(dest, cause))?;
     files.push(dest.to_path_buf());
@@ -256,12 +233,13 @@ fn write_fonts(
     if fonts.is_empty() {
         return Ok(());
     }
-    require_prefix_inside(root, dest_dir, dest_dir)?;
+    let what = dest_dir.display().to_string();
+    refuse_symlink_chain(root, dest_dir, "write", &what)?;
     std::fs::create_dir_all(dest_dir).map_err(|cause| CoreError::io(dest_dir, cause))?;
     require_existing_inside(root, dest_dir, dest_dir)?;
     for (name, bytes) in fonts {
         let dest = dest_dir.join(name);
-        refuse_dest_symlink(&dest)?;
+        refuse_symlink_chain(root, &dest, "write", &dest.display().to_string())?;
         require_existing_inside(root, dest_dir, &dest)?;
         std::fs::write(&dest, bytes).map_err(|cause| CoreError::io(&dest, cause))?;
         files.push(dest);
@@ -390,7 +368,9 @@ pub fn locale_from_tree(data_root: &Path) -> Option<String> {
 /// certificate, so the default stays `false`.
 ///
 /// UEFI writes the loader as both `EFI/Microsoft/Boot/bootmgfw.efi`
-/// and `EFI/Boot/BOOTX64.EFI` on the ESP, `memtest.efi` beside them
+/// and the architecture's firmware fallback on the ESP (`EFI/Boot/BOOTX64.EFI`
+/// by default, `BOOTAA64.EFI` or `BOOTIA32.EFI` when the applied tree says so),
+/// `memtest.efi` beside them
 /// when the image carries `Windows/Boot/EFI/memtest.efi`, plus the
 /// fonts and the store; BIOS writes `bootmgr`, `boot/boot.sdi` (the
 /// `PCAT` copy, falling back to the install-media
@@ -429,6 +409,10 @@ pub fn install(
         require_dir(esp, "esp")?;
     }
     let mut files: Vec<PathBuf> = Vec::new();
+    // Detect once from the applied tree before writing anything: the
+    // firmware fallback name must match the image, not a hard-coded
+    // amd64 guess. No loader means the documented amd64 fallback.
+    let arch = WindowsArch::from_tree(data);
     // Every required source is read before the first write, and the
     // optional payloads (`memtest`, fonts) are read too, so a failure
     // below is a refusal with nothing written, never a half target.
@@ -447,7 +431,12 @@ pub fn install(
             let fonts = read_fonts(&fonts_source(data, use_2023_bootloaders))?;
             let boot_dir = esp.join("EFI/Microsoft/Boot");
             write_dest(esp, &boot_dir.join("bootmgfw.efi"), &loader, &mut files)?;
-            write_dest(esp, &esp.join("EFI/Boot/BOOTX64.EFI"), &loader, &mut files)?;
+            write_dest(
+                esp,
+                &esp.join("EFI/Boot").join(arch.firmware_loader_name()),
+                &loader,
+                &mut files,
+            )?;
             if let Some(bytes) = &memtest {
                 write_dest(esp, &boot_dir.join("memtest.efi"), bytes, &mut files)?;
             }
@@ -580,6 +569,31 @@ mod tests {
         assert!(
             !esp.path().join("bootmgr").exists(),
             "uefi must not write the bios boot manager"
+        );
+    }
+
+    /// The firmware fallback name comes from the applied tree's
+    /// `EFI/Boot` loader, not from a hard-coded amd64 name.
+    #[test]
+    fn uefi_writes_the_detected_architecture_fallback_name() {
+        let (data, esp) = full_tree();
+        put(data.path(), "EFI/Boot/BOOTAA64.EFI", b"arm64-loader");
+        let store = fake_store();
+        let placement = install(data.path(), esp.path(), Firmware::Uefi, &store, false)
+            .expect("uefi install must succeed");
+        assert_eq!(
+            placement.files[1],
+            esp.path().join("EFI/Boot/BOOTAA64.EFI"),
+            "the applied image's loader name decides the fallback"
+        );
+        assert_eq!(
+            read(&esp.path().join("EFI/Boot/BOOTAA64.EFI")),
+            EFI_LOADER,
+            "the standard boot manager is copied under the arm64 name"
+        );
+        assert!(
+            !esp.path().join("EFI/Boot/BOOTX64.EFI").exists(),
+            "amd64 must not be hard-coded"
         );
     }
 

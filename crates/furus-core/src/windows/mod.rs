@@ -30,12 +30,16 @@
 
 /// Apply one WIM image onto the mounted data partition.
 pub mod apply;
+/// Architecture detection from the image's EFI loader file name.
+pub(crate) mod arch;
 /// BCD store builder: patches the applied image's `BCD-Template` host-side.
 pub mod bcd;
 /// Boot file placement: the boot manager, fonts and BCD store onto the target.
 pub mod boot_files;
 /// Generic `regf` hive editor backing the BCD and To Go writers.
 pub(crate) mod regf;
+/// Shared symlink-free path guard for writes into a mounted tree.
+pub(crate) mod safe_paths;
 pub mod split;
 /// Windows To Go tweaks: offline SAN policy and disabled recovery, host-side.
 pub mod to_go;
