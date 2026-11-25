@@ -215,6 +215,11 @@ fn check_mode(mode: &BootloaderMode) -> Result<()> {
 /// drift from the table on the disk. Refuses without a recorded
 /// table — no table means no honest bound — and propagates the
 /// planner's own refusals.
+///
+/// MBR only: both callers write BIOS boot code into the post-MBR gap
+/// and preserve the MBR partition table at bytes `446..510`. On a GPT
+/// disk that region holds the protective MBR, so the same write would
+/// corrupt the GPT layout — refused before any boot code lands.
 pub(super) fn gap_end(
     owner: &str,
     table: Option<TableKind>,
@@ -226,6 +231,11 @@ pub(super) fn gap_end(
             "{owner} install needs a recorded partition table to bound the post-MBR gap: refusing"
         ))
     })?;
+    if table == TableKind::Gpt {
+        return Err(CoreError::invalid(format!(
+            "{owner} writes BIOS boot code into the post-MBR gap and preserves the MBR partition table at bytes 446..510, which a GPT disk holds as its protective MBR: use --scheme mbr or the UEFI path instead, refusing"
+        )));
+    }
     let (offset, _) = crate::part::plan::single_data_window(table, sector_size, total)?;
     Ok(offset)
 }

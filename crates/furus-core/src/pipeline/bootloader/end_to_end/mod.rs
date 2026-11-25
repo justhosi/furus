@@ -1162,6 +1162,107 @@ fn msdos_plan_without_its_directory_refuses_leaving_the_volume_identical() {
     assert_eq!(after, before, "no volume byte moved");
 }
 
+#[test]
+fn grub2_on_gpt_refuses_before_any_boot_code_is_written() {
+    // A hand-built GPT plan (the kind the helper now refuses) reaches
+    // the bootloader step after wipe/mklabel/mkpart/mkfs. The shared
+    // gap bound must refuse there, before any boot code reaches LBA0
+    // or the post-MBR gap: the protective MBR and the GPT header stay
+    // exactly as mkpart stamped them.
+    let scratch = tempfile::tempdir().expect("scratch dir fits");
+    let (grub2_image, _boot, _core) = grub2_iso();
+    let iso_path = scratch.path().join("grub2.iso");
+    std::fs::write(&iso_path, &grub2_image).expect("the iso writes");
+    let (disk_path, opener, base, _len) = msdos_rig(&scratch);
+    let (gpt_base, _) =
+        single_data_window(TableKind::Gpt, 512, DISK_BYTES).expect("the gpt gap plans");
+    assert_eq!(
+        gpt_base, base,
+        "both schemes start the data partition alike"
+    );
+
+    let mut setup = acceptance_plan(
+        &iso_path,
+        32 * SECTOR_BYTES as u64,
+        Filesystem::Fat32,
+        furus_proto::Layout::Single,
+        furus_proto::BootloaderMode::Grub2,
+        None,
+    );
+    // The fixture stamps an MBR plan: turn it into a genuine GPT one.
+    setup.options.scheme = furus_proto::Scheme::Gpt;
+    for step in &mut setup.steps {
+        match step {
+            furus_proto::Step::Mklabel { scheme } | furus_proto::Step::Mkpart { scheme, .. } => {
+                *scheme = furus_proto::Scheme::Gpt;
+            }
+            _ => {}
+        }
+    }
+    setup.steps.truncate(4);
+    let mut reporter = Recorder::default();
+    crate::pipeline::run(
+        &setup,
+        &opener,
+        &msdos_run_options(),
+        &mut reporter,
+        &|| false,
+    )
+    .expect("wipe through mkfs stamps the gpt layout");
+
+    let disk = OpenOptions::new()
+        .read(true)
+        .open(&disk_path)
+        .expect("the disk reopens");
+    let mut before = [0u8; 3 * SECTOR_BYTES];
+    disk.read_exact_at(&mut before, 0)
+        .expect("the header sectors read");
+    assert_eq!(&before[512..520], b"EFI PART", "a gpt header was stamped");
+    assert_eq!(before[450], 0xEE, "the protective mbr entry is present");
+
+    // `mklabel` records the table without I/O, so phase two isolates
+    // the bootloader write: nothing may move in LBA0..2.
+    let mut phase = setup.clone();
+    phase.steps = vec![
+        furus_proto::Step::Mklabel {
+            scheme: furus_proto::Scheme::Gpt,
+        },
+        furus_proto::Step::Bootloader {
+            mode: furus_proto::BootloaderMode::Grub2,
+        },
+    ];
+    let mut reporter = Recorder::default();
+    let error = crate::pipeline::run(
+        &phase,
+        &opener,
+        &msdos_run_options(),
+        &mut reporter,
+        &|| false,
+    )
+    .expect_err("gpt plus grub2 refuses");
+    assert!(
+        matches!(
+            error,
+            CoreError::Step {
+                step: "bootloader",
+                ..
+            }
+        ),
+        "the refusal is step-wrapped: {error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("grub2"), "names the owner: {text}");
+    assert!(
+        text.contains("protective MBR"),
+        "names what would be corrupted: {text}"
+    );
+    assert!(text.is_ascii(), "stays ASCII: {text}");
+    let mut after = [0u8; 3 * SECTOR_BYTES];
+    disk.read_exact_at(&mut after, 0)
+        .expect("the header sectors read back");
+    assert_eq!(after, before, "no boot code reached lba0..2");
+}
+
 /// A real `pipeline::run` step plan for the acceptance table:
 /// wipe, table, partition, format, bootloader, finalize — never a
 /// transfer step, which no bootloader arm needs (every arm reads

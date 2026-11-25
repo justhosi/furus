@@ -18,6 +18,11 @@
 //! already matches sector 1. The PLAN requires the explicit patch, so
 //! [`install`] writes it every time.
 //!
+//! This is an MBR-only installer: leaving bytes `446..510` intact
+//! preserves the partition table only on an MBR disk. On GPT that
+//! region is the protective MBR, so the pipeline refuses the pairing
+//! before any boot code lands.
+//!
 //! No embedded fallback: the assets hold no GRUB2 `boot.img` or
 //! `core.img`. [`install`] takes explicit bytes only; [`payloads`] is
 //! the ISO-side lookup that produces them from the image, and any

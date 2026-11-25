@@ -744,6 +744,27 @@ fn check_steps(plan: &Plan) -> Result<(), Reject> {
                 };
                 return Err(reject("invalid_step", message));
             }
+            Step::Bootloader { mode }
+                if (*mode == BootloaderMode::Grub2 || *mode == BootloaderMode::Grub4dos)
+                    && plan.options.scheme == Scheme::Gpt =>
+            {
+                // Both installers write BIOS boot code into the
+                // post-MBR gap and preserve the MBR table bytes a GPT
+                // disk uses for its protective MBR: refuse with the
+                // planner's own wording, so a hand-built plan cannot
+                // slip past the CLI gate and corrupt the layout.
+                let name = if *mode == BootloaderMode::Grub2 {
+                    "grub2"
+                } else {
+                    "grub4dos"
+                };
+                return Err(reject(
+                    "invalid_step",
+                    format!(
+                        "{name} writes BIOS boot code into the post-MBR gap and preserves the MBR partition table at bytes 446..510, which a GPT disk holds as its protective MBR; choose --scheme mbr or the UEFI path instead"
+                    ),
+                ));
+            }
             Step::Bootloader { .. } | Step::Wipe | Step::Finalize => {}
         }
     }
@@ -1899,6 +1920,68 @@ mod tests {
             plan = signed(plan);
             validate(&plan, &env).expect("the pairing passes");
         }
+    }
+
+    /// The good fixture with the GPT scheme stamped in both the
+    /// options and the table steps, so the bootloader pairing is the
+    /// only rule under test (a mismatched step would refuse earlier).
+    fn gpt_plan(fixture: &Fixture, mode: BootloaderMode) -> (Plan, Env) {
+        let (mut plan, env, _device) = fixture.good(true);
+        plan.options.scheme = Scheme::Gpt;
+        for step in &mut plan.steps {
+            match step {
+                Step::Mklabel { scheme } | Step::Mkpart { scheme, .. } => {
+                    *scheme = Scheme::Gpt;
+                }
+                Step::Bootloader { mode: slot } => *slot = mode.clone(),
+                _ => {}
+            }
+        }
+        (signed(plan), env)
+    }
+
+    #[test]
+    fn grub2_and_grub4dos_bootloaders_need_mbr() {
+        // A hand-built plan JSON can bypass the planner, so the helper
+        // must refuse the same pairing with the planner's wording;
+        // MBR and an unrelated GPT bootloader stay accepted.
+        for (mode, name) in [
+            (BootloaderMode::Grub2, "grub2"),
+            (BootloaderMode::Grub4dos, "grub4dos"),
+        ] {
+            let fixture = Fixture::new();
+            let (plan, env) = gpt_plan(&fixture, mode);
+            let refused = validate(&plan, &env).expect_err("a gpt plan refuses");
+            assert_eq!(refused.code, "invalid_step", "refusal: {refused:?}");
+            assert!(
+                refused.message.contains(name),
+                "names the mode: {refused:?}"
+            );
+            assert!(
+                refused.message.contains("protective MBR"),
+                "names what would be lost: {refused:?}"
+            );
+            assert!(
+                refused.message.contains("--scheme mbr"),
+                "names the fix: {refused:?}"
+            );
+            assert!(
+                refused.message.is_ascii(),
+                "the refusal stays ASCII: {refused:?}"
+            );
+        }
+        for mode in [BootloaderMode::Grub2, BootloaderMode::Grub4dos] {
+            let fixture = Fixture::new();
+            let (mut plan, env, _device) = fixture.good(true);
+            if let Step::Bootloader { mode: slot } = &mut plan.steps[5] {
+                *slot = mode;
+            }
+            plan = signed(plan);
+            validate(&plan, &env).expect("the mbr pairing passes");
+        }
+        let fixture = Fixture::new();
+        let (plan, env) = gpt_plan(&fixture, BootloaderMode::Auto);
+        validate(&plan, &env).expect("an unrelated gpt bootloader passes");
     }
 
     #[test]

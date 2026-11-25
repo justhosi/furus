@@ -230,6 +230,44 @@ fn grub2_without_a_recorded_table_refuses() {
 }
 
 #[test]
+fn gap_end_refuses_gpt_for_both_bios_owners() {
+    // The shared bound is MBR-only: on GPT the bytes the record
+    // preserves are the protective MBR. Both owners must refuse with
+    // the fix named; MBR keeps the same offset as the planner's, and
+    // the no-table wording is left untouched.
+    const SIZE: u64 = 2 * 1024 * 1024;
+    for owner in ["grub2", "grub4dos"] {
+        let error =
+            gap_end(owner, Some(TableKind::Gpt), 512, SIZE).expect_err("a gpt table refuses");
+        let text = error.to_string();
+        assert!(text.contains(owner), "names the owner: {text}");
+        assert!(
+            text.contains("protective MBR"),
+            "names what would be corrupted: {text}"
+        );
+        assert!(text.contains("--scheme mbr"), "names the fix: {text}");
+        assert!(text.is_ascii(), "stays ASCII: {text}");
+    }
+    let expected = crate::part::plan::single_data_window(TableKind::Mbr, 512, SIZE)
+        .expect("the mbr gap plans")
+        .0;
+    for owner in ["grub2", "grub4dos"] {
+        assert_eq!(
+            gap_end(owner, Some(TableKind::Mbr), 512, SIZE).expect("an mbr table plans"),
+            expected,
+            "{owner} keeps the mbr gap bound"
+        );
+    }
+    let none = gap_end("grub2", None, 512, SIZE).expect_err("a missing table refuses");
+    assert!(
+        none.to_string().contains(
+            "grub2 install needs a recorded partition table to bound the post-MBR gap: refusing"
+        ),
+        "the original no-table wording stays: {none}"
+    );
+}
+
+#[test]
 fn grub2_without_payloads_refuses_before_any_device_write() {
     let source = syslinux_407_tree();
     let (_backing, mut fat) = formatted();

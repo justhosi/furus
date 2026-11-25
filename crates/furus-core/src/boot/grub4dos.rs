@@ -12,6 +12,11 @@
 //! first 512 bytes (`buf += 0x200; size -= 0x200`) and writes the
 //! remainder at offset `0x200`.
 //!
+//! This is an MBR-only installer: the untouched `423..510` window is
+//! the partition table only on an MBR disk. On GPT that region is the
+//! protective MBR, so the pipeline refuses the pairing before any
+//! boot code lands.
+//!
 //! The first sector of asset `RCDATA_450.bin` is byte-identical to
 //! `mbr_grub_0x0` for `0..423`, carries zeros in `423..510` and
 //! `55 AA` at 510; asset bytes `512..8192` are the SBR.

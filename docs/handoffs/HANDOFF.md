@@ -5,37 +5,42 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
 
-**Current: Slice 3/12** — libwim required in CI/release builds,
+**Current: Slice 4/12** — MBR-only gate for GRUB2 / GRUB4DOS: the
+shared `gap_end` bound refuses `TableKind::Gpt` before planning the
+post-MBR gap, `planner::build` turns the pairing into a
+`PlanError::Usage`, and the helper's `check_steps` refuses the same
+hand-built plan JSON. Implemented and gate-verified; awaiting reviewer
+audit and commit (coder does not commit). Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-4.md`.
+
+**Previous: Slice 3/12** — libwim required in CI/release builds,
 libwim promoted to a hard runtime package dependency, `extract_image`
 image-index validation, and `WRITE_STREAMS` intra-part progress/abort
 in `split_trampoline`. Implemented and gate-verified in both linked and
 forced-unlinked configurations, then reviewed and committed by the
-reviewer (`(slice 3/12)` commit). Authoritative record:
-`docs/handoffs/HANDOFF-S40-slice-3.md`.
-
-**Previous: Slice 2/12** — `furus write --plan` pre-flight gates (plan
-size cap, semantic checks, image digest, live device identity and
-safety verdict), implemented, gate-verified and committed as
-`fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`. **Slice 1/12** — whole-disk
+reviewer (`(slice 3/12)` commit). Record:
+`docs/handoffs/HANDOFF-S40-slice-3.md`. **Slice 2/12** — `furus write
+--plan` pre-flight gates (plan size cap, semantic checks, image
+digest, live device identity and safety verdict), implemented,
+gate-verified and committed as `fbde481`. Record:
+`docs/handoffs/HANDOFF-S40-slice-2.md`. **Slice 1/12** — whole-disk
 release before copy mount and FreeDOS short-circuit, committed as
-`34f73ea`; record `docs/handoffs/HANDOFF-S40-slice-1.md`. All three
+`34f73ea`; record `docs/handoffs/HANDOFF-S40-slice-1.md`. All four
 slices are summarised in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 4/12** — not yet diagnosed or scoped. Wait for the main
-session's diagnosis and hand it through coder → reviewer one command
-at a time. Do not push, tag or invoke `publisher`: the user has not
-authorized publication of any S40 slice.
+**Next: Slice 5/12** — Windows `regf.rs` multi-level `ri` index,
+Windows `lh` hash, and case-insensitive lookup/sorting. Wait for the
+main session's diagnosis and hand it through coder → reviewer one
+command at a time. Do not push, tag or invoke `publisher`: the user has
+not authorized publication of any S40 slice.
 
-Gates at slice 3 (after applying `cargo fmt --all`): `cargo fmt --all
--- --check` exit 0; `cargo clippy --workspace --all-targets -- -D
-warnings` exit 0; `cargo test --workspace` exit 0 (2046 passed / 0
-failed / 29 ignored; CLI integration suite 66 passed);
-`WIMLIB_SYS_FORCE_UNLINKED=1 cargo test -p wimlib-sys` exit 0;
-`cargo test -p xtask` exit 0 (34 passed); `git diff --check` exit 0;
-linked `cargo test -p wimlib-sys` exit 0 (19 unit + 12 integration).
-The rest of this file is the older Windows To Go image-rebuild context
-kept for continuity; it is not the current task.
+Gates at slice 4: see `docs/handoffs/HANDOFF-S40-slice-4.md` for the
+exact results of `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace` and `git diff --check`. The rest of this file
+is the older Windows To Go image-rebuild context kept for continuity;
+it is not the current task.
 
 ## 1. Objective (user's task, verbatim intent)
 

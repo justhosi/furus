@@ -3256,3 +3256,51 @@ No new crate, dependency or unsafe site was introduced: the FFI struct
 is data only, and the trampoline stays inside the crate's existing
 two `#[allow(unsafe_code)]` modules. Full details are in
 `docs/handoffs/HANDOFF-S40-slice-3.md`.
+
+### Slice 4/12 — MBR-only gate for GRUB2 / GRUB4DOS on GPT disks
+
+Root cause: both bootloaders install BIOS boot code into the post-MBR
+gap and deliberately preserve the legacy partition-table window at
+bytes `446..510`. That is correct on an MBR disk; on a GPT disk those
+bytes hold the **protective MBR**, so the same write silently corrupts
+the GPT layout. There was no scheme-vs-bootloader guard anywhere:
+`gap_end` only refused a missing table, the planner had gates for other
+bootloaders but not these two, and the helper mirrored only the
+filesystem gates. The CLI and GUI both route through the planner, so
+no front door rejected the pairing.
+
+Three layers, each with a distinct job:
+
+1. **Production invariant** (`pipeline::bootloader::gap_end`). It now
+   refuses `TableKind::Gpt` before calling `single_data_window` — the
+   shared bound both BIOS installers use — so no hand-built plan can
+   reach a record write with a GPT table. The original no-table
+   refusal and the MBR path are byte-for-byte unchanged; the doc
+   comment records the MBR-only precondition and why.
+2. **Front door** (`planner::build`). A `Grub2` or `Grub4dos` selector
+   with `Scheme::Gpt` now returns `PlanError::Usage` at plan-build
+   time, alongside the neighbouring filesystem gates. Both CLI and
+   GUI consume this builder, so the user gets a clear usage error
+   before any step can be sealed or authorised. `BootloaderOpt` doc
+   comments name the MBR-only precondition too.
+3. **Defence in depth** (`furus_helper::validate::check_steps`). The
+   helper re-checks a signed hand-built plan JSON, so a plan that
+   bypassed the planner cannot reach the executor. The guard mirrors
+   the planner's wording and uses the same `invalid_step` code as its
+   neighbouring bootloader rules; the existing Freedos/Kolibri/MsDos
+   filesystem arm is untouched.
+
+`boot/grub2.rs` and `boot/grub4dos.rs` module comments now state that
+their preserved-table claims hold only on MBR disks. Tests cover all
+three layers (including the unchanged `None` wording and `Auto` +
+GPT) plus an end-to-end pipeline regression: a GPT plan stamped
+through mkfs reaches the bootloader step, is refused there, and
+leaves LBA0..2 — protective MBR and GPT header — exactly as stamped.
+
+**Trade-off:** `--bootloader grub2 --scheme gpt` (and the `grub4dos`
+form) is now an upfront usage error instead of a deferred write-time
+failure. Users needing BIOS-on-GPT must choose an MBR scheme or a UEFI
+path; **no attempt is made to support BIOS-on-GPT via a dedicated BIOS
+boot partition** (the "BIOS boot partition" convention would require
+a different GRUB payload/embedding flow that this codebase does not
+ship). Full details are in `docs/handoffs/HANDOFF-S40-slice-4.md`.

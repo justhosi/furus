@@ -65,9 +65,11 @@ pub enum BootloaderOpt {
     Auto,
     /// Syslinux 4.x/6.x.
     Syslinux,
-    /// GNU GRUB 2.
+    /// GNU GRUB 2 (BIOS, MBR only: the install preserves the MBR
+    /// partition table at bytes 446..510).
     Grub2,
-    /// GRUB4DOS.
+    /// GRUB4DOS (BIOS, MBR only: the install preserves the MBR
+    /// partition table at bytes 446..510).
     Grub4dos,
     /// UEFI:NTFS helper partition (NTFS or exFAT data partition, copy mode).
     UefiNtfs,
@@ -491,7 +493,11 @@ pub fn steps(image: &Path, kind: &ImageKind, options: &Options) -> Vec<Step> {
 /// way, and without a non-empty `msdos_dir` (the user's `IO.SYS`,
 /// `MSDOS.SYS` and `COMMAND.COM`, which licensing keeps out of the
 /// bundle); an `msdos_dir` with any other bootloader mode is
-/// refused, since no other installer reads it.
+/// refused, since no other installer reads it. A `grub2` or `grub4dos`
+/// bootloader with `--scheme gpt` is refused here too: both write BIOS
+/// boot code into the post-MBR gap and preserve the MBR partition table
+/// bytes a GPT disk uses for its protective MBR, so the plan would
+/// otherwise corrupt the layout at write time.
 pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Plan, PlanError> {
     if options.bootloader == BootloaderOpt::UefiNtfs
         && options.filesystem != Filesystem::Ntfs
@@ -530,6 +536,20 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
         return Err(PlanError::Usage(
             "--msdos-dir only applies to --bootloader msdos".to_owned(),
         ));
+    }
+    if matches!(
+        options.bootloader,
+        BootloaderOpt::Grub2 | BootloaderOpt::Grub4dos
+    ) && options.scheme == furus_proto::Scheme::Gpt
+    {
+        let name = if options.bootloader == BootloaderOpt::Grub2 {
+            "grub2"
+        } else {
+            "grub4dos"
+        };
+        return Err(PlanError::Usage(format!(
+            "{name} writes BIOS boot code into the post-MBR gap and preserves the MBR partition table at bytes 446..510, which a GPT disk holds as its protective MBR; choose --scheme mbr or the UEFI path instead"
+        )));
     }
     let steps = steps(Path::new(&image.path), &image.kind, options);
     // Pre-flight label validation: the builders' output is the single
@@ -941,6 +961,48 @@ mod tests {
                 assert!(refused.to_string().is_ascii(), "the refusal stays ASCII");
             }
         }
+    }
+
+    #[test]
+    fn build_refuses_bios_grub_on_gpt() {
+        // Both BIOS installers preserve bytes 446..510 as an MBR
+        // table; on GPT those bytes are the protective MBR. The
+        // refusal is a usage error from `build`, before a plan can
+        // authorise any step, and names the MBR remedy.
+        for (bootloader, name) in [
+            (BootloaderOpt::Grub2, "grub2"),
+            (BootloaderOpt::Grub4dos, "grub4dos"),
+        ] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            options.scheme = Scheme::Gpt;
+            let refused = build(test_device(), test_image(ImageKind::Iso), &options)
+                .expect_err("a gpt plan refuses");
+            assert!(
+                matches!(refused, PlanError::Usage(_)),
+                "a bad pairing is a usage error: {refused:?}"
+            );
+            let text = refused.to_string();
+            assert!(text.contains(name), "names the mode: {text}");
+            assert!(
+                text.contains("protective MBR"),
+                "names what would be lost: {text}"
+            );
+            assert!(text.contains("--scheme mbr"), "names the fix: {text}");
+            assert!(text.is_ascii(), "the refusal stays ASCII: {text}");
+        }
+        // MBR still seals for both; Auto + GPT is unaffected (a dd
+        // plan carries no BIOS installer at all).
+        for bootloader in [BootloaderOpt::Grub2, BootloaderOpt::Grub4dos] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            build(test_device(), test_image(ImageKind::Iso), &options)
+                .unwrap_or_else(|error| panic!("{bootloader:?} over mbr seals: {error}"));
+        }
+        let mut options = test_options(false);
+        options.scheme = Scheme::Gpt;
+        build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("auto over gpt still seals");
     }
 
     #[test]
