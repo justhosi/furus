@@ -27,16 +27,19 @@ Source0:        furus-%{version}-%{dist_target}.tar.gz
 # is tagged aarch64.
 BuildArch:      %{furus_build_arch}
 
-Requires:       glibc >= 2.31
-# Fedora names: wimlib (not Debian's libwim15); polkit/fontconfig are needed by
-# the D-Bus helper and the Slint GUI at runtime. No Rust is rebuilt here.
-Recommends:     ntfs-3g, e2fsprogs, udftools, wimlib, polkit, fontconfig
+Requires:       glibc >= 2.31, wimlib
+# Fedora names: wimlib (not Debian's libwim15). wimlib is linked into the
+# binaries at build time and is a hard runtime requirement for WIM/ESD.
+# polkit/fontconfig are needed by the D-Bus helper and the Slint GUI at
+# runtime. No Rust is rebuilt here.
+Recommends:     ntfs-3g, e2fsprogs, udftools, polkit, fontconfig
 
 %description
 furus is a native utility for writing disk images to USB devices, with a
 root-owned D-Bus helper mediating device access. FAT32 and exFAT are written
-natively; NTFS, ext2/3/4, UDF and WIM/ESD images need the recommended external
-tools (ntfs-3g, e2fsprogs, udftools, wimlib) available at write time.
+natively; wimlib is a hard runtime dependency linked for WIM/ESD support.
+NTFS, ext2/3/4 and UDF images need the recommended external tools (ntfs-3g,
+e2fsprogs, udftools) available at write time.
 
 %prep
 # The archive has no leading directory; -c creates it and cds into it.

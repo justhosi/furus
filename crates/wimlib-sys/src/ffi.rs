@@ -26,11 +26,11 @@
 //!   declared as a single [`WimlibWimInfo::flags`] `u32` with the bit
 //!   positions documented there (reading bitfields from Rust would
 //!   need layout guesses; a plain word does not).
-//! * [`WimlibProgressInfo`] declares only the `extract` and `split`
-//!   members: S21 only registers progress for extraction and splitting,
-//!   so those are the only members ever read, and only ever through a
-//!   `*const` handed to the callback by C. Its size is never relied on
-//!   as anything but a pointee.
+//! * [`WimlibProgressInfo`] declares only the `extract`, `split`, and
+//!   `write_streams` members: S21 only registers progress for
+//!   extraction and splitting, so those are the only members ever read,
+//!   and only ever through a `*const` handed to the callback by C. The
+//!   union's size is pinned to the header's 112 bytes by a test.
 //! * The 1.14.x header no longer defines `WIMLIB_EXTRACT_FLAG_HARDLINK`,
 //!   `WIMLIB_EXTRACT_FLAG_SYMLINK`, `WIMLIB_EXTRACT_FLAG_VERBOSE`, or
 //!   `WIMLIB_EXTRACT_FLAG_SEQUENTIAL` (verified by reading the header:
@@ -99,11 +99,13 @@ pub const WIMLIB_PROGRESS_MSG_EXTRACT_IMAGE_END: c_int = 7;
 pub const WIMLIB_PROGRESS_MSG_EXTRACT_TREE_END: c_int = 8;
 /// File data is being written; since wimlib 1.13.4 this also arrives
 /// while `wimlib_split` writes each part (reporting the current part
-/// only). There is deliberately no `write_streams` member in
-/// [`WimlibProgressInfo`]: a split callback must switch on the message
-/// code and only read `split` for 19/20, never for 12, or it would
-/// misread one union member as the other.
+/// only). `info.write_streams` is valid for this code; `info.split` is
+/// only valid for 19/20, so the callback must switch on the message
+/// code rather than read one union member as the other.
 pub const WIMLIB_PROGRESS_MSG_WRITE_STREAMS: c_int = 12;
+/// Per-image metadata is about to be written; `info` is not valid.
+/// Included so a split trampoline can prove it ignores unrelated codes.
+pub const WIMLIB_PROGRESS_MSG_WRITE_METADATA_BEGIN: c_int = 13;
 /// A new split part is about to start; `info.split` is valid.
 pub const WIMLIB_PROGRESS_MSG_SPLIT_BEGIN_PART: c_int = 19;
 /// A split part has just finished; `info.split` is valid.
@@ -154,15 +156,47 @@ pub struct WimlibProgressInfoExtract {
     pub end_file_count: u64,
 }
 
+/// Per-write progress payload (`struct
+/// wimlib_progress_info_write_streams`), valid for
+/// [`WIMLIB_PROGRESS_MSG_WRITE_STREAMS`].
+///
+/// Field order and types mirror `/usr/include/wimlib.h` 1.14.5 exactly
+/// (verified with a C compiler: 56 bytes, `write_streams` at union
+/// offset 0). During `wimlib_split` the byte counts restart for each
+/// part: `completed_compressed_bytes` is the compressed counterpart of
+/// `completed_bytes` (equal for incompressible data) and fits inside
+/// the header's 112-byte progress union.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct WimlibProgressInfoWriteStreams {
+    /// Upper bound on uncompressed file bytes to write (may shrink).
+    pub total_bytes: u64,
+    /// Upper bound on distinct file data blobs to write.
+    pub total_streams: u64,
+    /// Uncompressed file bytes written so far (per part in a split).
+    pub completed_bytes: u64,
+    /// Distinct file data blobs written so far.
+    pub completed_streams: u64,
+    /// Number of compression threads (1 when not compressing).
+    pub num_threads: c_uint,
+    /// `wimlib_compression_type` in use (`i32` in the header).
+    pub compression_type: c_int,
+    /// Number of on-disk WIM files data is exported from.
+    pub total_parts: c_uint,
+    /// Broken in 1.14.5: always zero.
+    pub completed_parts: c_uint,
+    /// Compressed bytes written so far (since wimlib 1.13.4).
+    pub completed_compressed_bytes: u64,
+}
+
 /// Progress payload union (`union wimlib_progress_info`).
 ///
-/// Only the `extract` and `split` members are declared: they are the
-/// only ones S21 reads, and only through a `*const` supplied by C to
-/// the progress callback. The union is never constructed or written
-/// from Rust. `WRITE_STREAMS` (12) also arrives during a split since
-/// 1.13.4 but has no member here on purpose (see the message-constant
-/// comment): the callback switches on the code and reads `split` only
-/// for 19/20.
+/// Only the `extract`, `split`, and `write_streams` members are
+/// declared: they are the only ones S21 reads, and only through a
+/// `*const` supplied by C to the progress callback. The union is never
+/// constructed or written from Rust outside tests. `write_streams` is
+/// 56 bytes, so it fits inside the header's 112-byte union (pinned by
+/// a test); the remaining header members are deliberately absent.
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub union WimlibProgressInfo {
@@ -170,6 +204,8 @@ pub union WimlibProgressInfo {
     pub extract: WimlibProgressInfoExtract,
     /// Valid for `SPLIT_BEGIN_PART`/`SPLIT_END_PART` only.
     pub split: WimlibProgressInfoSplit,
+    /// Valid for `WIMLIB_PROGRESS_MSG_WRITE_STREAMS` only.
+    pub write_streams: WimlibProgressInfoWriteStreams,
 }
 
 /// Per-split progress payload (`struct wimlib_progress_info_split`).
@@ -461,7 +497,64 @@ pub fn error_string(code: c_int) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::offset_of;
     use core::mem::size_of;
+
+    #[test]
+    fn write_streams_info_layout_matches_header_1_14() {
+        // Four u64 (32) + four u32 (16) + one u64 (8) = 56,
+        // alignment 8. Matches `sizeof(struct
+        // wimlib_progress_info_write_streams)` from /usr/include/wimlib.h
+        // 1.14.5, checked with the C compiler. The field offsets below
+        // pin the order the split trampoline reads.
+        assert_eq!(
+            size_of::<WimlibProgressInfoWriteStreams>(),
+            56,
+            "write_streams info size drifted from the 1.14.5 header"
+        );
+        assert_eq!(offset_of!(WimlibProgressInfoWriteStreams, total_bytes), 0);
+        assert_eq!(offset_of!(WimlibProgressInfoWriteStreams, total_streams), 8);
+        assert_eq!(
+            offset_of!(WimlibProgressInfoWriteStreams, completed_bytes),
+            16
+        );
+        assert_eq!(
+            offset_of!(WimlibProgressInfoWriteStreams, completed_streams),
+            24
+        );
+        assert_eq!(offset_of!(WimlibProgressInfoWriteStreams, num_threads), 32);
+        assert_eq!(
+            offset_of!(WimlibProgressInfoWriteStreams, compression_type),
+            36
+        );
+        assert_eq!(offset_of!(WimlibProgressInfoWriteStreams, total_parts), 40);
+        assert_eq!(
+            offset_of!(WimlibProgressInfoWriteStreams, completed_parts),
+            44
+        );
+        assert_eq!(
+            offset_of!(WimlibProgressInfoWriteStreams, completed_compressed_bytes),
+            48
+        );
+    }
+
+    #[test]
+    fn write_streams_fits_progress_union() {
+        // The header's `union wimlib_progress_info` is 112 bytes on
+        // x86-64 (checked with the C compiler). `write_streams` is the
+        // smallest declared member and must not outgrow the union: a
+        // larger struct would make C write past what the callback sees.
+        assert_eq!(
+            size_of::<WimlibProgressInfo>(),
+            112,
+            "progress union size drifted from the 1.14.5 header"
+        );
+        assert!(
+            size_of::<WimlibProgressInfoWriteStreams>() <= size_of::<WimlibProgressInfo>(),
+            "write_streams must fit inside the progress union"
+        );
+        assert_eq!(offset_of!(WimlibProgressInfo, write_streams), 0);
+    }
 
     #[test]
     fn split_info_layout_matches_header_1_14() {

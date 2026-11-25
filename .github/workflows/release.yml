@@ -79,11 +79,15 @@ jobs:
           # dpkg is added here (ci.yml omits it): it provides dpkg-deb, so
           # `cargo xtask dist` really builds the .deb release artifact instead
           # of skipping it on this runner.
+          # libwim-dev is REQUIRED: both matrix legs build natively (the
+          # aarch64 lane runs on ubuntu-24.04-arm), so apt supplies the
+          # matching native libwim. Without it wimlib-sys would silently
+          # build unlinked and release binaries would lose WIM/ESD support.
           sudo apt-get install -y --no-install-recommends \
             dosfstools ntfs-3g e2fsprogs udftools exfatprogs mtools \
             pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            dpkg
+            libwim-dev dpkg
       - name: Install x86-only boot/QEMU tools
         if: matrix.arch == 'x86_64'
         run: |
@@ -99,10 +103,18 @@ jobs:
       # absolute release budgets on ARM as well.
       - name: Run xtask ci
         if: matrix.arch == 'x86_64'
+        env:
+          # Require a real link: a missing libwim-dev must fail the
+          # release rather than ship binaries without WIM/ESD support.
+          WIMLIB_SYS_REQUIRE_LINKED: "1"
         run: cargo xtask ci
       - name: Run xtask qa
+        env:
+          WIMLIB_SYS_REQUIRE_LINKED: "1"
         run: cargo xtask qa
       - name: Build release artifacts
+        env:
+          WIMLIB_SYS_REQUIRE_LINKED: "1"
         run: cargo xtask dist --target ${{ matrix.target }}
       # The published artifacts come only from `cargo xtask dist` under
       # target/dist/<triple>/: a deterministic tar.gz, a .deb and SHA256SUMS.

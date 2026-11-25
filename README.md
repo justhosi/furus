@@ -397,10 +397,11 @@ The Arch `PKGBUILD` and RPM `furus.spec` consume that same single tarball and
 its staged `usr/` tree, so the artifact name and layout are a contract - no
 second tarball, no flattened archive. The packaging files keep the
 `org.furuslinux.*` namespace because the GUI and helper hardcode those bus and
-polkit identifiers, and the external formatters (`ntfs-3g`, `e2fsprogs`,
-`udftools`, wimlib) are recommendations or optional dependencies rather than
-hard ones, since decision A4 makes them runtime-checked. `packaging/README.md`
-has the full install-path table and service-verification commands.
+polkit identifiers, the external formatters (`ntfs-3g`, `e2fsprogs`,
+`udftools`) are optional/recommended since decision A4 makes them
+runtime-checked, while wimlib is a hard runtime dependency because `libwim` is
+linked into the binaries. `packaging/README.md` has the full install-path table
+and service-verification commands.
 
 ### Release assets / install
 

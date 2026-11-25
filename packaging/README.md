@@ -83,14 +83,15 @@ Following the runtime-check semantics of decision A4 (see the repository
 **both** `ntfs-3g` and `ntfsprogs`), ext2/3/4 writing drives `mke2fs`/
 `e2fsck` (`e2fsprogs`), UDF writing drives `mkudffs` (`udftools`), and WIM/ESD
 uses wimlib (`libwim15` on Debian, `wimlib` on Arch). FAT32 and exFAT are
-written natively. These are declared as
-`Recommends: ntfs-3g, e2fsprogs, udftools, libwim15` in `deb/control`, as
-`optdepends` (`ntfs-3g`, `ntfsprogs`, `e2fsprogs`, `udftools`, `wimlib`) in
-`arch/PKGBUILD`, and as `Recommends: ntfs-3g, e2fsprogs, udftools, wimlib,
-polkit, fontconfig` in `rpm/furus.spec` (Fedora-correct names; the Debian-only
-wimlib package name does not exist on Fedora). They are recommendations, not
-hard dependencies, because A4 makes them runtime-checked: images that need no
-external formatter work without them.
+written natively. The external formatters are recommendations because A4 makes
+them runtime-checked: `Recommends: ntfs-3g, e2fsprogs, udftools` in
+`deb/control`, `optdepends` (`ntfs-3g`, `ntfsprogs`, `e2fsprogs`, `udftools`,
+`polkit`, `fontconfig`) in `arch/PKGBUILD`, and the matching `Recommends:` in
+`rpm/furus.spec` (Fedora-correct names; the Debian-only wimlib package name
+does not exist on Fedora). **wimlib is a hard dependency**: `libwim` is linked
+into the binaries, so it lives in `Depends:` (deb), `Requires:` (RPM) and
+`depends` (Arch), not in the optional lists. Images that need no external
+formatter still work without the recommended tools.
 
 ## Verifying the service
 

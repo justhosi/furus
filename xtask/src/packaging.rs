@@ -357,28 +357,49 @@ fn require_tokens(text: &str, label: &str, tokens: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Find a single `Key: ...` line, failing when absent. The shared
+/// helpers below use it so the hard/weak dependency split is checked on
+/// the exact line, not on a substring anywhere in the file.
+fn field_line<'a>(text: &'a str, key: &str, label: &str) -> Result<&'a str> {
+    text.lines()
+        .find(|l| l.starts_with(key))
+        .with_context(|| format!("{label}: missing `{key}` line"))
+}
+
 fn validate_deb_control(text: &str) -> Result<()> {
     if !text.lines().any(|l| l == "Architecture: any") {
         bail!("deb control: missing literal `Architecture: any` line");
     }
-    let recommends = text
-        .lines()
-        .find(|l| l.starts_with("Recommends:"))
-        .context("deb control: missing `Recommends:` line")?;
+    let depends = field_line(text, "Depends:", "deb control")?;
+    let recommends = field_line(text, "Recommends:", "deb control")?;
+    // libwim is dynamically linked into every shipped binary, so it is
+    // never optional: a missing library leaves the WIM/ESD paths dead.
+    require_tokens(
+        depends,
+        "deb control Depends",
+        &["libc6 (>= 2.31)", "libwim15"],
+    )?;
     require_tokens(
         recommends,
         "deb control Recommends",
-        &["ntfs-3g", "e2fsprogs", "udftools", "libwim15"],
-    )
+        &["ntfs-3g", "e2fsprogs", "udftools"],
+    )?;
+    if recommends.contains("libwim15") {
+        bail!("deb control: libwim15 must be in Depends:, not Recommends:");
+    }
+    Ok(())
 }
 
-fn validate_arch_pkgbuild(text: &str) -> Result<()> {
+/// Read one `key=(...)` array from an Arch PKGBUILD (single-line or
+/// multi-line), failing when absent or unclosed.
+fn arch_array(text: &str, key: &str) -> Result<String> {
+    let open = format!("{key}=(");
     let mut block = String::new();
     let mut inside = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if !inside {
-            if trimmed.starts_with("optdepends=(") {
+            if trimmed.starts_with(&open) {
                 inside = true;
                 block.push_str(trimmed);
                 if trimmed.contains(')') {
@@ -394,33 +415,47 @@ fn validate_arch_pkgbuild(text: &str) -> Result<()> {
         }
     }
     if !inside {
-        bail!("Arch PKGBUILD: missing `optdepends=(...)` block");
+        bail!("Arch PKGBUILD: missing `{open}...)` block");
     }
+    Ok(block)
+}
+
+fn validate_arch_pkgbuild(text: &str) -> Result<()> {
+    let depends = arch_array(text, "depends")?;
+    let optdepends = arch_array(text, "optdepends")?;
+    // wimlib is linked into the binaries at build time, so it belongs
+    // in `depends` alongside glibc, never in `optdepends`.
     require_tokens(
-        &block,
+        &depends,
+        "Arch PKGBUILD depends",
+        &["'glibc>=2.31'", "'wimlib'"],
+    )?;
+    require_tokens(
+        &optdepends,
         "Arch PKGBUILD optdepends",
-        &[
-            "'ntfs-3g'",
-            "'ntfsprogs'",
-            "'e2fsprogs'",
-            "'udftools'",
-            "'wimlib'",
-        ],
-    )
+        &["'ntfs-3g'", "'ntfsprogs'", "'e2fsprogs'", "'udftools'"],
+    )?;
+    if optdepends.contains("'wimlib'") {
+        bail!("Arch PKGBUILD: 'wimlib' must be in depends, not optdepends");
+    }
+    Ok(())
 }
 
 fn validate_rpm_spec(text: &str) -> Result<()> {
-    let recommends = text
-        .lines()
-        .find(|l| l.starts_with("Recommends:"))
-        .context("rpm spec: missing `Recommends:` line")?;
+    let requires = field_line(text, "Requires:", "rpm spec")?;
+    let recommends = field_line(text, "Recommends:", "rpm spec")?;
+    // Fedora uses `wimlib` (not Debian's `libwim15`). It is linked into
+    // the binaries, so it is a hard Requires, never a Recommends.
+    require_tokens(requires, "rpm spec Requires", &["glibc >= 2.31", "wimlib"])?;
     require_tokens(
         recommends,
         "rpm spec Recommends",
-        // Fedora uses `wimlib`; `libwim15` is the Debian name kept only in the
-        // deb control validator above.
-        &["ntfs-3g", "e2fsprogs", "udftools", "wimlib"],
-    )
+        &["ntfs-3g", "e2fsprogs", "udftools", "polkit", "fontconfig"],
+    )?;
+    if recommends.contains("wimlib") {
+        bail!("rpm spec: wimlib must be in Requires:, not Recommends:");
+    }
+    Ok(())
 }
 
 /// Read and validate every finalized packaging file before staging. Returns

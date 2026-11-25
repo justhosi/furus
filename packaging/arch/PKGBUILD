@@ -23,13 +23,15 @@ source=("furus-${pkgver}-${_target}.tar.gz")
 # workflow before it reaches this recipe; `SKIP` is deliberate, not a missing
 # entry (makepkg requires one hash per source). Verify it there, not here.
 sha256sums=('SKIP')
-depends=('glibc>=2.31')
+# wimlib is linked into the binaries at build time, so it is a hard runtime
+# dependency (not an optdepend); the rest are runtime-checked formatters
+# and GUI/helper support packages.
+depends=('glibc>=2.31' 'wimlib')
 optdepends=(
   'ntfs-3g'
   'ntfsprogs'
   'e2fsprogs'
   'udftools'
-  'wimlib'
   'polkit'
   'fontconfig'
 )

@@ -2,8 +2,9 @@
 //!
 //! S21: probe for `libwim` and gate the FFI on `cfg(wimlib_present)`.
 //! The rest of the workspace must build and test green when the library
-//! is absent: this script never panics and never fails the build, it
-//! only decides whether `wimlib_present` is set.
+//! is absent: in its default configuration this script never panics and
+//! never fails the build, it only decides whether `wimlib_present` is
+//! set (the opt-in strict switch below is the sole exception).
 //!
 //! Probe order (first hit wins):
 //!
@@ -19,6 +20,13 @@
 //!    `/usr/lib64/libwim.so`, plus static/MacOS variants) exists —
 //!    emit `rustc-link-lib=wim` with no search path (on Linux the
 //!    default search path already covers `/usr/lib`).
+//!
+//! `WIMLIB_SYS_REQUIRE_LINKED` is an opt-in strictness switch: when
+//! set truthy, the final "not found" branch panics with an actionable
+//! message instead of silently compiling the unlinked facade. It never
+//! overrides `WIMLIB_SYS_FORCE_UNLINKED` (an explicit request to skip
+//! linking stays graceful) and changes nothing when the library is
+//! found. Default builds remain unconditionally graceful.
 //!
 //! Only `std::process::Command` is used: no new Cargo dependencies.
 
@@ -37,6 +45,25 @@ fn declare_absent() {
 /// Emit the gate cfg. Callers print their own link lines first.
 fn declare_present() {
     println!("cargo:rustc-cfg=wimlib_present");
+}
+
+/// True when `WIMLIB_SYS_REQUIRE_LINKED` is set to a truthy value
+/// (empty and `"0"` count as unset, matching `FORCE_UNLINKED`).
+fn require_linked() -> bool {
+    std::env::var("WIMLIB_SYS_REQUIRE_LINKED").is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Final "not found" branch: fail loudly when the caller demanded a
+/// linked library, otherwise keep the historical graceful warning.
+fn declare_absent_or_fail() {
+    if require_linked() {
+        panic!(
+            "wimlib-sys: WIMLIB_SYS_REQUIRE_LINKED is set but libwim was not found; \
+             install libwim-dev (or set WIMLIB_LIB_DIR to a directory containing \
+             libwim) so WIM/ESD support is linked into this build"
+        );
+    }
+    declare_absent();
 }
 
 /// True when `pkg-config --exists wimlib` succeeds. A missing
@@ -67,6 +94,7 @@ fn pkg_config_lib_dirs() -> Vec<String> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WIMLIB_SYS_FORCE_UNLINKED");
+    println!("cargo:rerun-if-env-changed=WIMLIB_SYS_REQUIRE_LINKED");
     println!("cargo:rerun-if-env-changed=WIMLIB_LIB_DIR");
     // Keep `unexpected_cfgs` quiet for the gate this script controls.
     println!("cargo:rustc-check-cfg=cfg(wimlib_present)");
@@ -125,5 +153,5 @@ fn main() {
         return;
     }
 
-    declare_absent();
+    declare_absent_or_fail();
 }

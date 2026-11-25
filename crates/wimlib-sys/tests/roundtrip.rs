@@ -162,6 +162,46 @@ fn abort_on_first_sample_reports_aborted() {
     );
 }
 
+/// Invalid image indices must never reach wimlib: `0` is
+/// `WIMLIB_NO_IMAGE` and `u32::MAX` casts to `WIMLIB_ALL_IMAGES`, which
+/// would silently apply every image into the target directory. The
+/// code is checked as a literal (18 = `WIMLIB_ERR_INVALID_IMAGE` in
+/// the 1.14.5 header) so this file still compiles when unlinked.
+#[test]
+fn extract_image_rejects_non_single_image_indices() {
+    if skip_without_backend() {
+        return;
+    }
+    let root = tempfile::tempdir().expect("scratch dir must create");
+    write_source_tree(root.path());
+    let wim_path = capture_sample_wim(root.path(), &root.path().join("src"));
+    let wim = Wim::open(&wim_path, OpenFlags::EMPTY).expect("captured wim must open");
+    let out = root.path().join("out");
+    fs::create_dir_all(&out).expect("output dir must create");
+
+    for bad in [0u32, u32::MAX, i32::MAX as u32 + 1] {
+        let err = wim
+            .extract_image(bad, &out, ExtractFlags::empty(), &mut |_| false)
+            .expect_err("an invalid image index must be refused before any library call");
+        assert_eq!(
+            err.code(),
+            Some(18),
+            "image {bad} must report INVALID_IMAGE (18), got {err}"
+        );
+        match err {
+            wimlib_sys::WimlibError::Code { message, .. } => {
+                assert!(!message.is_empty(), "the refusal must name its reason");
+            }
+            other => panic!("an invalid image must be Code, got {other}"),
+        }
+    }
+    assert_eq!(
+        fs::read_dir(&out).expect("output dir must list").count(),
+        0,
+        "no invalid index may extract anything"
+    );
+}
+
 #[test]
 fn open_non_wim_reports_code_with_message() {
     if skip_without_backend() {
@@ -439,6 +479,89 @@ fn split_many_small_files_yields_ordered_parts() {
             overshoot.len()
         );
     }
+}
+
+/// A large split must report byte progress *inside* a part, not only
+/// at 19/20 boundaries, and a `false` returned from a mid-part sample
+/// must actually abort `wimlib_split` (code 76). wimlib 1.13.4+ sends
+/// `WRITE_STREAMS` (12) during a split with per-part byte counts.
+#[test]
+fn split_reports_intra_part_progress_and_aborts_mid_part() {
+    if skip_without_backend() {
+        return;
+    }
+    let root = tempfile::tempdir().expect("scratch dir must create");
+    write_random_tree(root.path(), 64);
+    let wim_path = capture_big_wim(root.path());
+    let wim = Wim::open(&wim_path, OpenFlags::EMPTY).expect("captured wim must open");
+    let dest_dir = root.path().join("parts");
+    fs::create_dir_all(&dest_dir).expect("parts dir must create");
+    const PART_SIZE: u64 = 64 * 1024;
+
+    let mut samples: Vec<SplitProgress> = Vec::new();
+    wim.split(&dest_dir.join("progress.swm"), PART_SIZE, &mut |sample| {
+        samples.push(sample.clone());
+        true
+    })
+    .expect("split must complete with an accepting callback");
+    let last = samples.last().expect("split must report samples");
+    let total = last.total_bytes;
+    assert_eq!(
+        last.completed_bytes, total,
+        "terminal sample must complete the WIM"
+    );
+
+    let intra_part_advances = samples
+        .windows(2)
+        .filter(|pair| {
+            pair[0].part == pair[1].part
+                && pair[0].part_name == pair[1].part_name
+                && pair[1].completed_bytes > pair[0].completed_bytes
+        })
+        .count();
+    assert!(
+        intra_part_advances >= 4,
+        "per-part WRITE_STREAMS samples must advance completed_bytes, got {intra_part_advances} \
+         advances across {} samples: {samples:?}",
+        samples.len()
+    );
+    assert!(
+        samples
+            .windows(2)
+            .all(|pair| pair[0].completed_bytes <= pair[1].completed_bytes),
+        "completed_bytes must be monotonic across all samples"
+    );
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.completed_bytes <= sample.total_bytes),
+        "no sample may over-report the WIM total"
+    );
+
+    // A fresh split with the same WIM: refuse the first mid-part byte
+    // advance. The library must stop (76) before writing every part.
+    let mut seen = Vec::new();
+    let err = wim
+        .split(&dest_dir.join("cancel.swm"), PART_SIZE, &mut |sample| {
+            seen.push(sample.completed_bytes);
+            !(sample.part == 1 && sample.completed_bytes > 0)
+        })
+        .expect_err("refusing a mid-part sample must abort the split");
+    assert_eq!(
+        err.code(),
+        Some(76),
+        "a mid-part abort must surface as ERR_ABORTED_BY_PROGRESS (76), got {err}"
+    );
+    let cancel_parts = fs::read_dir(&dest_dir)
+        .expect("parts dir must list")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("cancel"))
+        .count();
+    assert!(
+        cancel_parts < last.total_parts as usize,
+        "an aborted split must not write every part ({cancel_parts} of {})",
+        last.total_parts
+    );
 }
 
 #[test]

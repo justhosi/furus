@@ -37,12 +37,22 @@ jobs:
           # Native build headers for Slint/winit (fontconfig.pc,
           # wayland-client.pc and x11/x11-xcb pkg-config modules), needed by
           # `cargo clippy --workspace --all-targets`.
+          # libwim-dev is REQUIRED: without it wimlib-sys silently builds
+          # unlinked and CI would never exercise WIM/ESD apply or split.
           sudo apt-get install -y --no-install-recommends \
             dosfstools ntfs-3g e2fsprogs udftools exfatprogs mtools \
             qemu-system-x86 ovmf grub-common grub-pc-bin \
             pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwim-dev
       - name: Run xtask ci
+        env:
+          # Fail the build if libwim is missing instead of shipping a
+          # crippled binary; the forced-unlinked test path sets its own
+          # variable per command and is unaffected.
+          WIMLIB_SYS_REQUIRE_LINKED: "1"
         run: cargo xtask ci
       - name: Run xtask qa
+        env:
+          WIMLIB_SYS_REQUIRE_LINKED: "1"
         run: cargo xtask qa

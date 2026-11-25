@@ -139,16 +139,20 @@ pub struct ExtractProgress {
 /// One split progress sample: the running totals after folding the
 /// latest split progress message into the accumulator (see `bound`).
 ///
-/// Only `SPLIT_BEGIN_PART`/`SPLIT_END_PART` (19/20) are folded in:
-/// `WRITE_STREAMS` (12) also arrives during a split since wimlib
-/// 1.13.4 but reports the current part only, so the facade ignores it
-/// and the callback only runs for 19/20.
+/// `SPLIT_BEGIN_PART`/`SPLIT_END_PART` (19/20) supply the whole-WIM
+/// totals and part identity; `WRITE_STREAMS` (12) supplies bytes
+/// written within the current part since wimlib 1.13.4. The facade
+/// adds the per-part count to the bytes copied at the last boundary,
+/// so `completed_bytes` advances monotonically to `total_bytes`
+/// between boundaries and the callback can abort mid-part.
 ///
 /// `total_bytes`/`completed_bytes` are compressed resource bytes (the
 /// WIM's own size, not the parts' summed file sizes): `completed`
 /// starts at 0 and ends at `total`. Part numbers are 1-based: `part`
-/// is the part that just started (19) or finished (20), and
-/// `total_parts` is the part count the library committed to.
+/// is the part that started (19), finished (20), or is being written
+/// (12), and `total_parts` is the part count the library committed to.
+/// `part_name` is the name from the most recent 19/20 message and
+/// stays set across that part's `WRITE_STREAMS` samples.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SplitProgress {
     /// Total size of the original WIM's file and metadata resources

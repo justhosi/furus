@@ -433,12 +433,17 @@ formatter still work. FAT32 and exFAT are written natively. The rest:
 | UDF | `mkudffs` | `udftools` | `udftools` |
 | WIM/ESD | wimlib | `libwim15` | `wimlib` |
 
-These are declared as `Recommends: ntfs-3g, e2fsprogs, udftools, libwim15` in
-`deb/control`, as `optdepends=('ntfs-3g' 'ntfsprogs' 'e2fsprogs' 'udftools'
-'wimlib')` in the Arch `PKGBUILD`, and as `Recommends: ...` in the RPM spec.
-**There is no `furus doctor` subcommand** — none was added. Validation of these
-dependencies lives entirely in the packaging metadata and the runtime checks in
-the writer code; do not claim a CLI command was introduced.
+The external formatters stay runtime-checked recommendations:
+`Recommends: ntfs-3g, e2fsprogs, udftools` in `deb/control`,
+`optdepends=('ntfs-3g' 'ntfsprogs' 'e2fsprogs' 'udftools' ...)` in the Arch
+`PKGBUILD`, and the matching `Recommends:` in the RPM spec. **wimlib is the
+exception**: `wimlib-sys` links `libwim` into the shipped binaries (`furus` and
+`furus-helper` carry `libwim.so.15` in `DT_NEEDED`), so `libwim15` is in
+`Depends:` (deb), `wimlib` in `Requires:` (RPM) and `'wimlib'` in `depends`
+(Arch). **There is no `furus doctor` subcommand** —
+none was added. Validation of these dependencies lives entirely in the
+packaging metadata and the runtime checks in the writer code; do not claim a
+CLI command was introduced.
 
 ### Target / architecture mapping and the `--target` fix
 
@@ -555,8 +560,11 @@ xkbcommon, wayland and xcb) because `yeslogic-fontconfig-sys` needs
 `fontconfig.pc` and Slint 1.19 (`backend-winit` + `renderer-software`) probes
 `wayland-client.pc` and x11/x11-xcb via pkg-config, and it shims Ubuntu's
 `OVMF_*_4M.fd` firmware into the Arch-expected `/usr/share/edk2/x64/*.4m.fd`
-names so Tier 2 UEFI boots instead of skipping — no architecture changed, and
-`libwim-dev` was deliberately left out because `wimlib-sys` builds without it.
+names so Tier 2 UEFI boots instead of skipping — no architecture changed.
+`libwim-dev` was originally left out because `wimlib-sys` builds without it;
+S40 slice 3 now installs it in both workflows and sets
+`WIMLIB_SYS_REQUIRE_LINKED=1` so a missing library fails CI/release instead of
+silently dropping WIM/ESD support.
 
 ### Architecture and data flow
 
@@ -3148,3 +3156,103 @@ production `.unwrap()`/`.expect()`, and the untracked user-owned
 `build/` directory was never touched. Full details are in
 `docs/handoffs/HANDOFF-S40-slice-1.md` and
 `docs/handoffs/HANDOFF-S40-slice-2.md`.
+
+### Slice 3/12 — libwim CI/packaging contract, image-index validation and split progress
+
+Two audit findings share this slice: (2) official CI and release builds
+could silently lose all Windows WIM/ESD support, and (24) `wimlib-sys`
+had an image-index cast that could apply every image and a split
+progress callback that never saw intra-part bytes or abort requests.
+
+**Why CI/release were crippled.** `crates/wimlib-sys/build.rs` probes
+for `libwim`, and when the probe fails it compiles the unbound facade
+so the rest of the workspace still builds. Neither workflow installed
+`libwim-dev`, so `linked() == false` on every runner: no official test
+exercised apply/split and release tarballs carried binaries with those
+paths dead. Both workflows now install `libwim-dev` on every Ubuntu
+runner that builds the workspace. In `release.yml` the aarch64 leg
+builds *natively* on `ubuntu-24.04-arm` (there is no cross-compile),
+so apt supplies the matching ARM library; no `libwim-dev:arm64`
+multiarch install is needed. `WIMLIB_SYS_REQUIRE_LINKED: "1"` is set
+on the `xtask ci`/`xtask qa` steps and on `xtask dist`, so a missing
+library fails the build loudly instead of producing a crippled
+artifact.
+
+**`WIMLIB_SYS_REQUIRE_LINKED` (build-time opt-in).** The build script
+now emits `cargo:rerun-if-env-changed` for it. A truthy value
+(non-empty and not `"0"`) on the final "not found" branch panics with
+an actionable message ("install libwim-dev or set WIMLIB_LIB_DIR").
+`WIMLIB_SYS_FORCE_UNLINKED` still wins and stays graceful (an explicit
+request to skip linking), and leaving the new variable unset keeps the
+original optional-link behaviour — including local unlinked test
+runs. This complements, but does not replace, the existing
+`strict-link` Cargo feature: the env var gates CI/release without
+changing any crate's feature set or dependency graph.
+
+**libwim is a hard runtime dependency.** Because `wimlib-sys`
+links `libwim` into the shipped binaries — `readelf -d` shows
+`libwim.so.15` in `DT_NEEDED` for `furus` and `furus-helper`;
+`furus-gui` links the crate but references no wimlib symbol, so the
+linker drops the entry — it cannot be treated as optional at package
+install time. `libwim15` moved from `Recommends:` to `Depends:` in
+`packaging/deb/control`, `wimlib` from `Recommends:` to `Requires:`
+in `packaging/rpm/furus.spec`, and `'wimlib'` from `optdepends` to
+`depends` in `packaging/arch/PKGBUILD`; the descriptions now say it is
+linked at build time. `xtask/src/packaging.rs` validators assert the
+hard location *and* reject the weak location for each format (with
+unit tests for both cases). **Trade-off:** distro packages will now
+refuse to install on systems without the wimlib shared library, even
+when the user only wants FAT32/exFAT. That is deliberate: a binary
+with a missing `libwim` cannot start at all, so a "successful"
+install with optional wimlib was a false promise. The other external
+formatters (`ntfs-3g`, `e2fsprogs`, `udftools`) remain runtime-checked
+recommendations. `README.md` and `packaging/README.md` were reworded
+to match; stale statements in `TECHNICAL.md` §"Target / architecture
+mapping" and the S28 CI-dependencies note were corrected too.
+
+**Image-index validation.** `Wim::extract_image` used `image as c_int`,
+so `0` became `WIMLIB_NO_IMAGE` and `u32::MAX` became `-1`
+(`WIMLIB_ALL_IMAGES`): a caller asking for one image could apply them
+all. The facade now validates with
+`i32::try_from(image).ok().filter(|&n| n >= 1)` *before* converting
+the path, registering the callback or calling `wimlib_extract_image`
+(the error string comes from `wimlib_get_error_string`, a pure lookup),
+and returns
+`Code(WIMLIB_ERR_INVALID_IMAGE)` (18) on invalid indices. This
+matches `image_name`/`image_property` (which refuse non-`i32` indices
+without a library call) while keeping the numeric error contract the
+apply layer expects. Unit tests cover `0`, `u32::MAX` and
+`i32::MAX + 1`; a live integration test confirms nothing is extracted
+into the target directory.
+
+**Intra-part split progress and cancellation.** Since wimlib 1.13.4,
+`wimlib_split` sends `WIMLIB_PROGRESS_MSG_WRITE_STREAMS` (12) with
+byte counts that restart for each part; the old `split_trampoline`
+only handled 19/20 and ignored 12, so a multi-GiB split showed no
+progress between boundaries and could not be cancelled mid-part.
+`ffi.rs` now declares `WimlibProgressInfoWriteStreams` field-for-field
+from `/usr/include/wimlib.h` 1.14.5 (56 bytes, offsets pinned by a
+C-compiler check and a Rust layout test) and adds it as a union
+member (union size pinned at 112 bytes). `SplitCtx` gained
+`part_base_bytes`, updated from `split.completed_bytes` at each 19/20
+boundary. On message 12 the trampoline uses
+`completed_compressed_bytes` when non-zero (falling back to
+`completed_bytes`), saturating-adds it to the boundary base, clamps to
+the WIM total and takes `.max` of the previous sample for monotonicity,
+then invokes the callback and translates `false` into
+`WIMLIB_PROGRESS_STATUS_ABORT`. Header note: the ticket described the
+split messages as 15/16, but `/usr/include/wimlib.h` defines
+`SPLIT_BEGIN_PART = 19` and `SPLIT_END_PART = 20` (15 is `RENAME`,
+16 is `VERIFY_INTEGRITY`); the existing correct codes were kept. A C
+probe against the installed 1.14.5 library confirmed the per-part
+restart and that `completed_compressed_bytes == completed_bytes` for
+incompressible data. Direct trampoline unit tests cover monotonic
+advance, clamping, compressed fallback, mid-part abort, unknown
+messages, null pointers and panic stashing; a live `Wim::split` test
+verifies many intra-part advances and that a mid-part refusal yields
+`ERR_ABORTED_BY_PROGRESS` (76) before all parts are written.
+
+No new crate, dependency or unsafe site was introduced: the FFI struct
+is data only, and the trampoline stays inside the crate's existing
+two `#[allow(unsafe_code)]` modules. Full details are in
+`docs/handoffs/HANDOFF-S40-slice-3.md`.

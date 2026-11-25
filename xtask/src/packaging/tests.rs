@@ -28,7 +28,7 @@ fn finalized_packaging_validates() {
         packaging
             .get("deb/control")
             .unwrap()
-            .contains("Recommends: ntfs-3g")
+            .contains("Depends: libc6 (>= 2.31), libwim15")
     );
 }
 
@@ -52,6 +52,76 @@ fn real_packaging_xml_and_ini_files_validate() {
     for rel in PACKAGING_FILES {
         assert!(root.join(rel).is_file(), "missing packaging file {rel}");
     }
+}
+
+/// libwim is linked into every shipped binary, so each packaging
+/// format must declare it as a hard dependency. These fixtures pin
+/// both the positive location and the negative (weak-slot) case.
+#[test]
+fn deb_control_requires_libwim_in_depends() {
+    let valid = "Package: furus\nArchitecture: any\n\
+                 Depends: libc6 (>= 2.31), libwim15\n\
+                 Recommends: ntfs-3g, e2fsprogs, udftools\n\
+                 Description: test\n";
+    validate_deb_control(valid).unwrap();
+
+    let weak = valid.replace(
+        "Depends: libc6 (>= 2.31), libwim15\nRecommends: ntfs-3g, e2fsprogs, udftools",
+        "Depends: libc6 (>= 2.31)\nRecommends: ntfs-3g, e2fsprogs, udftools, libwim15",
+    );
+    assert!(
+        validate_deb_control(&weak).is_err(),
+        "libwim15 in Recommends must be rejected"
+    );
+    let missing = valid.replace(", libwim15", "");
+    assert!(
+        validate_deb_control(&missing).is_err(),
+        "missing libwim15 must be rejected"
+    );
+}
+
+#[test]
+fn rpm_spec_requires_wimlib_in_requires() {
+    let valid = "Requires: glibc >= 2.31, wimlib\n\
+                 Recommends: ntfs-3g, e2fsprogs, udftools, polkit, fontconfig\n";
+    validate_rpm_spec(valid).unwrap();
+
+    let weak = valid.replace(
+        "Requires: glibc >= 2.31, wimlib\nRecommends: ntfs-3g, e2fsprogs, udftools, polkit, fontconfig",
+        "Requires: glibc >= 2.31\nRecommends: ntfs-3g, e2fsprogs, udftools, polkit, fontconfig, wimlib",
+    );
+    assert!(
+        validate_rpm_spec(&weak).is_err(),
+        "wimlib in Recommends must be rejected"
+    );
+    let missing = valid.replace(", wimlib", "");
+    assert!(
+        validate_rpm_spec(&missing).is_err(),
+        "missing wimlib must be rejected"
+    );
+}
+
+#[test]
+fn arch_pkgbuild_requires_wimlib_in_depends() {
+    let valid = "depends=('glibc>=2.31' 'wimlib')\n\
+                 optdepends=(\n  'ntfs-3g'\n  'ntfsprogs'\n  'e2fsprogs'\n  'udftools'\n)\n";
+    validate_arch_pkgbuild(valid).unwrap();
+
+    let weak = valid
+        .replace(
+            "depends=('glibc>=2.31' 'wimlib')",
+            "depends=('glibc>=2.31')",
+        )
+        .replace("  'udftools'\n)", "  'udftools'\n  'wimlib'\n)");
+    assert!(
+        validate_arch_pkgbuild(&weak).is_err(),
+        "'wimlib' in optdepends must be rejected"
+    );
+    let missing = valid.replace(" 'wimlib'", "");
+    assert!(
+        validate_arch_pkgbuild(&missing).is_err(),
+        "missing 'wimlib' must be rejected"
+    );
 }
 
 #[test]
