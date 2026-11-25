@@ -63,6 +63,7 @@ mod commands;
 mod image;
 mod output;
 mod plan;
+mod preflight;
 
 // ---------------------------------------------------------------------------
 // Exit codes and failure reporting

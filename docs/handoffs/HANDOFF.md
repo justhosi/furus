@@ -3,6 +3,31 @@
 > Written 2026-11-16. This document is the single source of truth for a fresh session.
 > Read this fully before doing anything. The original conversation adds nothing beyond it.
 
+## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
+
+**Current: Slice 2/12** — `furus write --plan` pre-flight gates (plan
+size cap, semantic checks, image digest, live device identity and
+safety verdict). Implemented and gate-verified, **uncommitted and
+unreviewed**. Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-2.md`.
+
+**Previous: Slice 1/12** — whole-disk release before copy mount and
+FreeDOS short-circuit, committed as `34f73ea`. Record:
+`docs/handoffs/HANDOFF-S40-slice-1.md`. Both slices are summarised in
+`TECHNICAL.md` under `## S40 — Security & Correctness Audit Remediation`.
+
+**Next: Slice 3/12** — not yet diagnosed or scoped. Wait for the main
+session's diagnosis and hand it through coder → reviewer one command
+at a time. Do not push, tag or invoke `publisher`: the user has not
+authorized publication of any S40 slice.
+
+Gates at slice 2: `cargo fmt --all -- --check` exit 0; `cargo clippy
+--workspace --all-targets -- -D warnings` exit 0; `cargo test
+--workspace` exit 0 (2033 passed / 0 failed / 29 ignored; CLI
+integration suite 66 passed). The rest of this file is the older
+Windows To Go image-rebuild context kept for continuity; it is not
+the current task.
+
 ## 1. Objective (user's task, verbatim intent)
 
 Rebuild `~/.cache/rscratch/wintogo.img` from `win11e-eval.iso` (the existing one predates the fix).

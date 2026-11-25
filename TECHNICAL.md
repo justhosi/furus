@@ -3051,3 +3051,100 @@ then failed only at `cargo deny check` because the sandbox cannot resolve
 1,846,888 / 2,181,728 / 12,856,456 B are within the 4,096-byte allowance, so
 `size-baseline.json` was not refreshed. See
 `docs/handoffs/HANDOFF-S39.md` for the full handoff.
+
+## S40 — Security & Correctness Audit Remediation
+
+Twelve slices. The audit findings are fixed one at a time through the
+coder → reviewer loop; no publication without explicit permission.
+
+### Slice 1/12 — commit `34f73ea`
+
+Two real-device defects in the copy/bootloader path:
+
+- `pipeline::write::run_copy` used to call `opener.mount_partition`
+  while the pipeline still held the cached `O_EXCL` whole-disk target
+  from the preceding format step. On real media the mount then failed
+  with `EBUSY`. The tree source is still opened first (a bad image
+  never touches the device), but `ctx.release_device()?` now runs
+  between source construction and the mount. `release_device` flushes
+  and drops the pipeline's target and tells the opener to forget its
+  cached handle; the order is pinned by a recording-opener test that
+  asserts `["release", "mount"]` and a second test that asserts a
+  missing image triggers neither. This mirrors the Windows arm's
+  existing pre-mount release.
+- `bootloader::run` routed `BootloaderMode::Freedos` through the
+  shared image-tree setup even though the FreeDOS installer reads
+  only embedded payloads and rendered locale files. It now
+  short-circuits to `run_freedos` right after the kind/FAT32 gates,
+  exactly like `MsDos`. A standalone plan whose image has no readable
+  tree still installs; the kind and FAT32 gates stay fail-closed.
+
+### Slice 2/12 — `furus write --plan` pre-flight gates
+
+Root cause: `cmd_write` read an unbounded plan, checked version and
+confirm hash only, and opened `DeviceOpener` immediately. A sealed
+plan could therefore wipe a system/mounted/swap/held/read-only disk,
+an unconfirmed fixed disk or a renumbered `/dev/sdX`, and could carry
+a wrong image, an invalid WUE field or contradictory steps straight
+into the pipeline.
+
+All gates now live in `crates/furus-cli/src/preflight.rs`, in the
+same order as the helper's `furus_helper::validate` rules:
+
+1. **Bounded load.** `Read::take(MAX_PLAN_BYTES + 1)` caps the read
+   at 1 MiB + 1 byte, so `--plan /dev/zero` fails as `invalid_plan`
+   instead of growing a buffer. Version and confirm checks keep their
+   original kinds/messages (a recompute error stays a hard failure).
+2. **Plan semantics (every plan, seam or real).** Exactly one
+   trailing `Step::Finalize`; every `Step::Mkfs.filesystem` equals
+   `options.filesystem`; `options.label` and each step label are
+   checked with `fs::label::validate_label`; WUE username/locale use
+   the shared `windows::wue` validators. `opener_table_kind` remains
+   the single source of truth for `Mklabel`/`Mkpart`/`Mkpart.layout`
+   consistency — an `options.scheme` that disagrees with the steps is
+   deliberately *not* refused (the steps are what get stamped).
+3. **Image (every plan).** Existence, regular-file metadata and
+   `len() == image.size_bytes`, then a cancellable streaming
+   SHA-256 (`hash_file_cancellable`) compared with the sealed digest.
+   Cancellation maps to exit 6; mismatch/size/type failures to exit 1
+   `invalid_plan`. The digest is bare lowercase hex, exactly what
+   `image::inspect` and the planner seal. The one narrow exception is
+   a `--device-file` plan with `options.verify` on: the pipeline's
+   own read-back check re-verifies the digest and maps its failure to
+   exit 4, which keeps the existing verify-failure seam test intact.
+   Production never passes `--device-file`.
+4. **Live device (any plan with `block_device: true`).** A dry-run
+   plan without a seam is refused up front. The path must be a plain
+   `/dev/<name>` spelling with no `..`; on a live host `lstat` must
+   show a real block device (no symlink, no regular file). Discovery
+   uses `SysfsRoot` plus `Filter { show_all: true }`, the existing
+   `find_device` resolver, and compares capacity within one sector
+   and serial exactly (catching `/dev/sdX` renumbering). Mount and
+   swap tables feed a fresh `furus_linux::inspect`, and strict
+   `judge` refuses on any reason with exit 3 before `DeviceOpener`
+   exists.
+
+**Test-seam contract.** `--device-file` now redirects only the bytes
+the inspection half samples (as `cmd_analyze` and the helper's
+`Env.device_file` already do); fixture tests also pass
+`--sysfs-root`/`--mountinfo`/`--swaps` so the gate is exercised
+without root or real media. A `--dry-run` plan paired with a seam
+keeps the legacy "write only the seam file" behaviour — there is no
+device to gate. A real-device plan with a seam still runs the full
+gate, then writes the seam file, so a safety/identity refusal can be
+tested unprivileged. This is the one deliberate difference from the
+literal "gate only when `device_file.is_none()`" phrasing: without a
+sampling redirect an unreadable `/dev/sdb` would always fail first
+with `unreadable`, masking the verdict under test.
+
+Seven new unprivileged CLI tests cover system/mounted refusals,
+unconfirmed fixed disks, changed serial and size, dry-run plans,
+tampered images, oversized plans, and invalid WUE/Mkfs/Finalize
+fields. All 66 `tests/cli.rs` tests pass, including every pre-existing
+seam test unchanged.
+
+Guardrails held: no new crate or dependency, no unsafe code, no new
+production `.unwrap()`/`.expect()`, and the untracked user-owned
+`build/` directory was never touched. Full details are in
+`docs/handoffs/HANDOFF-S40-slice-1.md` and
+`docs/handoffs/HANDOFF-S40-slice-2.md`.

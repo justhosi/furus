@@ -105,7 +105,7 @@ pub(crate) fn cmd_checksum(json: bool, path: &Path, algo: Algo) -> Result<Exit, 
 /// Refusals are device class (exit 2): a partition path names its whole
 /// disk (tables are read from the whole disk), unknown paths keep the
 /// plain message.
-fn find_device(
+pub(crate) fn find_device(
     devices: &[furus_linux::Device],
     requested: &Path,
 ) -> Result<furus_linux::Device, Fail> {
@@ -502,44 +502,9 @@ pub(crate) fn cmd_write(
     paths: &HostPaths,
     reset_usb: bool,
 ) -> Result<Exit, Fail> {
-    let text = std::fs::read_to_string(plan_path)
-        .map_err(|source| Fail::from_core(CoreError::io(plan_path, source)))?;
-    let parsed: Plan = serde_json::from_str(&text).map_err(|err| Fail {
-        exit: Exit::Usage,
-        kind: "invalid_plan",
-        message: format!("failed to parse plan '{}': {err}", plan_path.display()),
-    })?;
-    if parsed.version != PLAN_VERSION {
-        return Err(Fail {
-            exit: Exit::Usage,
-            kind: "unsupported_version",
-            message: format!(
-                "plan '{}' carries version {}, but this build supports {}",
-                plan_path.display(),
-                parsed.version,
-                PLAN_VERSION
-            ),
-        });
-    }
-    // Fail closed: a confirm hash that cannot be recomputed means the plan
-    // must not be accepted (PLAN §2, even though it is practically
-    // impossible for this JSON-native schema).
-    let recomputed = parsed
-        .confirm()
-        .map_err(|err| Fail::json(format!("failed to recompute confirm hash: {err}")))?;
-    if recomputed != parsed.confirm {
-        return Err(Fail {
-            exit: Exit::Usage,
-            kind: "confirm_mismatch",
-            message: format!(
-                "plan '{}' confirm hash mismatch (file says {}, recomputed {}); modified after signing?",
-                plan_path.display(),
-                parsed.confirm,
-                recomputed
-            ),
-        });
-    }
-    // The plan verifies; run it through the S17 pipeline.
+    // Bounded read, schema version and confirm hash first: a hostile
+    // plan file is refused before anything is inspected or opened.
+    let parsed = crate::preflight::load_plan(plan_path)?;
     // The opener's partition window and node spelling are derived from
     // the plan steps, not from `options.scheme`: `Mklabel`/`Mkpart` are
     // what `Mkpart` stamps, so a plan whose options disagree with its
@@ -547,20 +512,33 @@ pub(crate) fn cmd_write(
     let (table, layout) = opener_table_kind(&parsed)?;
     let cancel = furus_linux::Cancel::new();
     cancel.install().map_err(Fail::from_core)?;
+
+    // Every plan gets the semantic and image gates: the seam is a
+    // device-file stand-in, not a licence to skip a lying image. The
+    // one narrow exception is a `--device-file` plan with read-back
+    // verification on, where the pipeline checks the digest itself.
+    crate::preflight::check_plan(&parsed)?;
+    let allow_pipeline_mismatch = paths.device_file.is_some() && parsed.options.verify;
+    crate::preflight::check_image(&parsed, &cancel, allow_pipeline_mismatch)?;
+
+    if paths.device_file.is_some() && !parsed.device.block_device {
+        // Legacy seam: a --dry-run plan names no real device at all,
+        // so its only write target is the seam file.
+        let file = paths.device_file.as_deref().expect("device file present");
+        let opener = furus_linux::FileOpener::open(file, table, layout).map_err(Fail::from_core)?;
+        return run_plan(&parsed, &opener, &cancel, json, reset_usb);
+    }
+
+    // Any plan claiming a real block device gets the live gate, even
+    // when a fixture `--device-file` redirects the inspected bytes:
+    // fixture tests must be able to exercise the same safety verdict
+    // without a root-owned /dev node.
+    let device = crate::preflight::gate_device(&parsed, paths, paths.device_file.as_deref())?;
     if let Some(file) = paths.device_file.as_deref() {
-        // Test seam: the plan's device path is never opened in this
-        // mode, so a graded device cannot be written by accident — only
-        // the seam file is touched.
         let opener = furus_linux::FileOpener::open(file, table, layout).map_err(Fail::from_core)?;
         run_plan(&parsed, &opener, &cancel, json, reset_usb)
     } else {
         let sysfs = paths.sysfs();
-        let devices = furus_linux::enumerate(&sysfs).map_err(|core| Fail {
-            exit: Exit::Device,
-            kind: "device",
-            message: core.to_string(),
-        })?;
-        let device = find_device(&devices, Path::new(&parsed.device.path))?;
         let opener = furus_linux::DeviceOpener::new(&device, table, layout, sysfs)
             .map_err(Fail::from_core)?;
         run_plan(&parsed, &opener, &cancel, json, reset_usb)

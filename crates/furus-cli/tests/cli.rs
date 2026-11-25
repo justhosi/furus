@@ -3027,6 +3027,414 @@ fn analyze_device_trims_the_confirm_serial() {
 }
 
 // ---------------------------------------------------------------------------
+// write pre-flight (S40 slice 2): plan, image and live device gates
+// ---------------------------------------------------------------------------
+
+/// An empty `/proc/swaps` fixture for the live gate.
+fn empty_swaps(scratch: &std::path::Path) -> PathBuf {
+    let path = scratch.join("swaps");
+    std::fs::write(&path, "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n").expect("seed swaps");
+    path
+}
+
+/// A `plan --dry-run --json` over a fixture sysfs still grades the
+/// discovered device, so the sealed `block_device`/size/serial facts
+/// are the ones a real write would check. The bootloader step is
+/// stripped and the plan resealed like every other runnable fixture.
+fn gated_plan(
+    scratch: &std::path::Path,
+    sysfs: &std::path::Path,
+    image: &std::path::Path,
+    device: &str,
+    name: &str,
+) -> PathBuf {
+    let mut args = plan_args(image, device, true, true);
+    args.push("--sysfs-root".to_string());
+    args.push(sysfs.display().to_string());
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let plan: Plan = serde_json::from_str(&out.stdout).expect("plan parses");
+    assert!(
+        plan.device.block_device,
+        "fixture discovery graded the device"
+    );
+    runnable_plan(scratch, &out.stdout, name)
+}
+
+/// A `write --json` through the fixture sysfs/mount/swap paths with a
+/// device file standing in for the sampled node. The gate still runs:
+/// the seam only chooses which bytes inspection reads and which file
+/// the (never reached, on refusal) opener would write.
+fn write_gate_args(
+    plan: &std::path::Path,
+    sysfs: &std::path::Path,
+    mountinfo: &std::path::Path,
+    swaps: &std::path::Path,
+    device_file: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "write".to_string(),
+        "--json".to_string(),
+        "--plan".to_string(),
+        plan.display().to_string(),
+        "--sysfs-root".to_string(),
+        sysfs.display().to_string(),
+        "--mountinfo".to_string(),
+        mountinfo.display().to_string(),
+        "--swaps".to_string(),
+        swaps.display().to_string(),
+        "--device-file".to_string(),
+        device_file.display().to_string(),
+    ]
+}
+
+/// The stderr error object of a `write --json` refusal (stdout is
+/// pure JSONL, so the error object lives on stderr).
+fn write_error(out: &Run) -> serde_json::Value {
+    assert!(
+        out.stdout.is_empty(),
+        "no pipeline events: {:?}",
+        out.stdout
+    );
+    serde_json::from_str(out.stderr.trim()).expect("stderr error parses")
+}
+
+#[test]
+fn write_refuses_system_and_mounted_disks_before_opening_a_device() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let (sysfs, dev_file, mountinfo) = stick_fixture(dir.path());
+    let swaps = empty_swaps(dir.path());
+    raw_image(&dir.path().join("image.iso"), 32 * 1024 + 17);
+    let plan = gated_plan(
+        dir.path(),
+        &sysfs,
+        &dir.path().join("image.iso"),
+        "/dev/sdb",
+        "system.json",
+    );
+    let before = std::fs::read(&dev_file).expect("read fixture seam");
+
+    // The fixture stick's partition backs `/`: verdict `system_disk`,
+    // exit 3 (safety), before the opener or any step runs.
+    std::fs::write(&mountinfo, "1 0 8:17 / / rw,relatime - ext4 /dev/root rw\n")
+        .expect("rewrite mountinfo");
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &dev_file)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 3, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "safety");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("backs the running system"),
+        "{error}"
+    );
+
+    // An ordinary mount (not a protected system path) is still a
+    // refusal: `write` uses the strict verdict, unlike the helper's
+    // auto-unmount policy.
+    std::fs::write(
+        &mountinfo,
+        "1 0 8:17 / /media/user/my\\040stick rw,relatime - vfat /dev/sdb1 rw\n",
+    )
+    .expect("rewrite mountinfo");
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &dev_file)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 3, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "safety");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("is mounted at /media/user/my stick"),
+        "{error}"
+    );
+    // The image bytes never reached the seam: the fixture file is
+    // byte-identical after both refusals, so no step ran first.
+    assert_eq!(std::fs::read(&dev_file).expect("seam"), before);
+}
+
+#[test]
+fn write_refuses_an_unconfirmed_fixed_disk() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let (sysfs, _dev_file, mountinfo) = stick_fixture(dir.path());
+    let swaps = empty_swaps(dir.path());
+    let sda = blank_device_file(&dir.path().join("sda"), 1024 * 1024 * 1024);
+    let image_path = dir.path().join("image.iso");
+    raw_image(&image_path, 32 * 1024 + 17);
+    let plan = gated_plan(dir.path(), &sysfs, &image_path, "/dev/sda", "fixed.json");
+
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &sda)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 3, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "safety");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("is not removable"),
+        "{error}"
+    );
+}
+
+#[test]
+fn write_refuses_a_device_whose_serial_or_size_changed_since_planning() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let (sysfs, dev_file, mountinfo) = stick_fixture(dir.path());
+    let swaps = empty_swaps(dir.path());
+    let image_path = dir.path().join("image.iso");
+    raw_image(&image_path, 32 * 1024 + 17);
+    let plan = gated_plan(dir.path(), &sysfs, &image_path, "/dev/sdb", "identity.json");
+    let original: Plan = serde_json::from_str(&std::fs::read_to_string(&plan).expect("plan file"))
+        .expect("plan parses");
+    assert_eq!(original.device.serial.as_deref(), Some("ABCD1234"));
+    assert_eq!(original.device.size_bytes, Some(536_870_912));
+
+    // A renumbered /dev/sdX with the same name now carries a different
+    // serial: refuse with exit 2 before any safety check or opener.
+    let mut changed = original.clone();
+    changed.device.serial = Some("WRONG".to_owned());
+    let plan = resealed_plan(dir.path(), &changed, "serial.json");
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &dev_file)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 2, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "device");
+    assert!(
+        error["message"].as_str().expect("msg").contains("serial"),
+        "{error}"
+    );
+
+    // A different-capacity stick at the same path: one sector of
+    // slack is allowed, a whole 4 KiB is not.
+    let mut changed = original;
+    changed.device.size_bytes = Some(536_870_912 + 4096);
+    let plan = resealed_plan(dir.path(), &changed, "size.json");
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &dev_file)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 2, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "device");
+    assert!(
+        error["message"].as_str().expect("msg").contains("expects"),
+        "{error}"
+    );
+}
+
+#[test]
+fn write_refuses_a_dry_run_plan_without_a_device_file() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+    let plan_out = plan_run(&iso, "/dev/null", true);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    let plan = runnable_plan(dir.path(), &plan_out.stdout, "dry.json");
+    let parsed: Plan = serde_json::from_str(&std::fs::read_to_string(&plan).expect("plan file"))
+        .expect("plan parses");
+    assert!(
+        !parsed.device.block_device,
+        "a dry-run plan is not a device"
+    );
+
+    let out = run(&["write", "--json", "--plan", plan.to_str().expect("path")]);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("--dry-run"),
+        "{error}"
+    );
+}
+
+#[test]
+fn write_refuses_an_image_tampered_after_planning() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let (sysfs, dev_file, mountinfo) = stick_fixture(dir.path());
+    let swaps = empty_swaps(dir.path());
+    let image_path = dir.path().join("image.iso");
+    let mut image = raw_image(&image_path, 32 * 1024 + 17);
+    let plan = gated_plan(dir.path(), &sysfs, &image_path, "/dev/sdb", "image.json");
+
+    // Same size, different bytes: the plan's digest is still the one
+    // it sealed, so the pre-flight digest refuses before the gate or
+    // any pipeline event.
+    image[0x8000] ^= 0xFF;
+    std::fs::write(&image_path, &image).expect("tamper image in place");
+    let out = run_args(
+        &write_gate_args(&plan, &sysfs, &mountinfo, &swaps, &dev_file)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"].as_str().expect("msg").contains("SHA-256"),
+        "{error}"
+    );
+}
+
+#[test]
+fn write_refuses_an_oversized_plan_file() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let plan = dir.path().join("huge.json");
+    // One byte past the 1 MiB cap; unparsable on purpose — the cap
+    // must fire before serde ever sees the content.
+    std::fs::write(&plan, vec![b' '; 1024 * 1024 + 1]).expect("write oversized plan");
+    let out = run(&["write", "--json", "--plan", plan.to_str().expect("path")]);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("larger than 1 MiB"),
+        "{error}"
+    );
+}
+
+#[test]
+fn write_refuses_invalid_wue_a_mismatched_mkfs_and_bad_finalize_steps() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+    let plan_out = plan_run(&iso, "/dev/null", true);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    let base: Plan = serde_json::from_str(&plan_out.stdout).expect("plan parses");
+    let seam_path = seam(&dir.path().join("stick.img"), 64 * 1024 * 1024, 0xAA);
+
+    let run_seam = |file: &PathBuf| {
+        run(&[
+            "write",
+            "--json",
+            "--plan",
+            file.to_str().expect("path"),
+            "--device-file",
+            seam_path.to_str().expect("path"),
+        ])
+    };
+
+    // An unsafe account name in a hand-built plan is refused even
+    // though the CLI's own `plan` gate would never have emitted it.
+    let mut wue_user = base.clone();
+    wue_user.options.windows_customization = Some(furus_proto::WindowsCustomization {
+        local_account_username: Some("Administrator".to_owned()),
+        ..furus_proto::WindowsCustomization::default()
+    });
+    let file = resealed_plan(dir.path(), &wue_user, "wue-user.json");
+    let out = run_seam(&file);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("reserved by Windows"),
+        "{error}"
+    );
+
+    let mut wue_locale = base.clone();
+    wue_locale.options.windows_customization = Some(furus_proto::WindowsCustomization {
+        regional_locale: Some("en_US".to_owned()),
+        ..furus_proto::WindowsCustomization::default()
+    });
+    let file = resealed_plan(dir.path(), &wue_locale, "wue-locale.json");
+    let out = run_seam(&file);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("ASCII letters, digits and hyphens"),
+        "{error}"
+    );
+
+    // The format engine the step stamps must be the one the plan
+    // selected; the plan's table may still disagree with the steps.
+    let mut mkfs = base.clone();
+    let mut saw_mkfs = false;
+    for step in &mut mkfs.steps {
+        if let Step::Mkfs { filesystem, .. } = step {
+            *filesystem = furus_proto::Filesystem::Ntfs;
+            saw_mkfs = true;
+        }
+    }
+    assert!(saw_mkfs, "the plan carries an mkfs step");
+    let file = resealed_plan(dir.path(), &mkfs, "mkfs.json");
+    let out = run_seam(&file);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("formats as"),
+        "{error}"
+    );
+
+    // Finalize is the flushing milestone: exactly one, at the end.
+    let mut extra_finalize = base.clone();
+    extra_finalize.steps.insert(0, Step::Finalize);
+    let file = resealed_plan(dir.path(), &extra_finalize, "finalize.json");
+    let out = run_seam(&file);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("exactly one finalize"),
+        "{error}"
+    );
+
+    let mut no_finalize = base;
+    no_finalize.steps.pop();
+    let file = resealed_plan(dir.path(), &no_finalize, "no-finalize.json");
+    let out = run_seam(&file);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("exactly one finalize"),
+        "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // log
 // ---------------------------------------------------------------------------
 
