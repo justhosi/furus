@@ -17,6 +17,32 @@ use super::Entry;
 use crate::error::CoreError;
 use crate::error::Result;
 
+/// Linux `EPERM` (1): FAT32/exFAT have no representation for a symlink,
+/// so `symlink(2)` fails with "operation not permitted" there.
+pub(crate) const EPERM: i32 = 1;
+/// Linux `EOPNOTSUPP`/`ENOTSUP` (95): the operation is not supported by
+/// this filesystem. Named local constants rather than `libc` (which
+/// `furus-core` does not depend on, and must not); Linux-only by
+/// design, like the rest of this copy path.
+pub(crate) const EOPNOTSUPP: i32 = 95;
+/// Linux `ENOSYS` (38): the syscall is not implemented by this kernel
+/// or filesystem driver.
+pub(crate) const ENOSYS: i32 = 38;
+
+/// True when `error` is one of the three errnos a filesystem without
+/// symlink support reports from `symlink(2)`: `EPERM`, `EOPNOTSUPP`
+/// (the same value as `ENOTSUP`) or `ENOSYS`. An error without a raw
+/// code is never classified — without one there is nothing to compare.
+/// The copy walk uses this to decide whether an inside link must be
+/// dereferenced instead of recreated; every other failure keeps its
+/// original error.
+pub(crate) fn symlink_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(EPERM) | Some(EOPNOTSUPP) | Some(ENOSYS)
+    )
+}
+
 /// One existing directory everything is copied under.
 #[derive(Debug, Clone)]
 pub struct DestDir {
@@ -161,7 +187,14 @@ impl DestDir {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(CoreError::io(path, error)),
         }
-        std::os::unix::fs::symlink(target, path).map_err(|error| CoreError::io(path, error))
+        #[cfg(test)]
+        let created = match test_seam::forced_symlink_error() {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => std::os::unix::fs::symlink(target, path),
+        };
+        #[cfg(not(test))]
+        let created = std::os::unix::fs::symlink(target, path);
+        created.map_err(|error| CoreError::io(path, error))
     }
 
     /// Apply an entry's metadata to the already-written `path`:
@@ -193,6 +226,41 @@ impl DestDir {
                 .map_err(|error| CoreError::io(path, error))?;
         }
         Ok(())
+    }
+}
+
+/// Test-only seam for the syscall a filesystem without symlink support
+/// refuses. A thread-local, because `walk` opens its own `DestDir` and
+/// tests must inject through it without changing the production struct
+/// or the walk's signature; each Rust test thread gets its own value.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Raw errno `symlink(2)` should report here, or `None` for the
+        /// real syscall. Set only through `with_symlink_error`.
+        static SYMLINK_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// The errno forced for this test thread, if any.
+    pub(crate) fn forced_symlink_error() -> Option<i32> {
+        SYMLINK_ERROR.get()
+    }
+
+    /// Run `f` with `symlink(2)` reporting `errno`, then restore the
+    /// real syscall — the guard also clears it on a panic, so an
+    /// injected failure cannot leak into another test on this thread.
+    pub(crate) fn with_symlink_error<T>(errno: i32, f: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SYMLINK_ERROR.set(None);
+            }
+        }
+        let _reset = Reset;
+        SYMLINK_ERROR.set(Some(errno));
+        f()
     }
 }
 
@@ -230,5 +298,78 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
             .expect("subdir chmods");
         assert_eq!(dest.enter_writable_dir(&dir).expect("no-op"), None);
+    }
+
+    #[test]
+    fn symlink_unsupported_classifies_only_the_three_errnos() {
+        // The three errnos a filesystem without symlink support can
+        // report, and nothing else — a plain error without a raw code
+        // has nothing to classify by.
+        for errno in [EPERM, EOPNOTSUPP, ENOSYS] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert!(symlink_unsupported(&error), "errno {errno} is classified");
+        }
+        const EACCES: i32 = 13;
+        const ENOENT: i32 = 2;
+        for errno in [EACCES, ENOENT] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !symlink_unsupported(&error),
+                "errno {errno} keeps its original failure"
+            );
+        }
+        assert!(!symlink_unsupported(&std::io::Error::other("plain error")));
+    }
+
+    #[test]
+    fn replace_symlink_reports_an_injected_error_and_removes_the_old_file() {
+        // The seam makes `symlink` fail exactly as FAT32 does. The
+        // returned error stays a classifiable `CoreError::Io`, and the
+        // pre-existing file was already removed — so a fallback can
+        // create one regular file under the link's own name.
+        let scratch = tempfile::tempdir().expect("scratch dir fits");
+        let path = scratch.path().join("LINK");
+        std::fs::write(&path, b"old file").expect("the old file writes");
+        let dest = DestDir::open(scratch.path()).expect("root opens");
+        let error = test_seam::with_symlink_error(EPERM, || {
+            dest.replace_symlink(&path, Path::new("TARGET"))
+                .expect_err("an unsupported filesystem refuses the link")
+        });
+        assert!(
+            matches!(&error, CoreError::Io { source, .. } if symlink_unsupported(source)),
+            "{error:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "the old file is gone before the failed symlink"
+        );
+    }
+
+    #[test]
+    fn replace_symlink_recreates_a_link_when_the_filesystem_supports_them() {
+        // Without an injected errno the original behaviour is intact:
+        // a link lands as a link, and a second call replaces it.
+        let scratch = tempfile::tempdir().expect("scratch dir fits");
+        let path = scratch.path().join("LINK");
+        let dest = DestDir::open(scratch.path()).expect("root opens");
+        dest.replace_symlink(&path, Path::new("TARGET"))
+            .expect("a supported filesystem recreates the link");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("the link stats")
+                .file_type()
+                .is_symlink(),
+            "LINK lands as a link"
+        );
+        assert_eq!(
+            std::fs::read_link(&path).expect("the target reads"),
+            Path::new("TARGET")
+        );
+        dest.replace_symlink(&path, Path::new("OTHER"))
+            .expect("the link is replaced");
+        assert_eq!(
+            std::fs::read_link(&path).expect("the new target reads"),
+            Path::new("OTHER")
+        );
     }
 }

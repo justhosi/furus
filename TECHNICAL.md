@@ -3480,3 +3480,62 @@ used for this slice: every path, architecture and split test uses a
 synthetic tree or an injected splitter, with wimlib's existing
 real-WIM tests covering the split primitive itself. Full details are
 in `docs/handoffs/HANDOFF-S40-slice-6.md`.
+
+### Slice 7/12 — graceful symlink fallback on filesystems without symlink support
+
+`DestDir::replace_symlink` removed any file already in the slot and
+called `std::os::unix::fs::symlink(target, path)`, mapping every
+failure to `CoreError::io`. The copy walk treated a link whose target
+resolves strictly inside the tree as recreated unconditionally, so a
+single in-tree link aborted the whole copy when the destination was
+FAT32 or exFAT — filesystems with no representation for a symlink.
+Those systems reject `symlink(2)` with `EPERM` (the usual case),
+`EOPNOTSUPP`/`ENOTSUP`, or `ENOSYS`, depending on driver and kernel.
+
+`dest.rs` now classifies by raw errno with
+`symlink_unsupported(&io::Error)` (`pub(crate)` — no new public
+surface). Those three values are the set kernel/filesystem drivers
+use for "this filesystem cannot store a link"; anything else — an
+unrelated `EACCES`, a full disk, an error with no raw code — keeps its
+original `CoreError::Io` and still fails the walk. (A directory in the
+way is rejected before the syscall.) `EPERM`, `EOPNOTSUPP` (equal to
+`ENOTSUP` on Linux) and `ENOSYS` are named local `i32` constants,
+following the crate's no-`libc` discipline already used by
+`pipeline/write.rs`'s `EIO`/`ENOSPC`. `replace_symlink`'s `Result<()>`
+contract is unchanged.
+
+The walk's `strict_link_inside` arm now inspects a failed
+`replace_symlink`: when the error is classified as unsupported it
+warns once naming the link ("the target filesystem cannot store
+symlinks; copying it as a regular file instead") and takes the same
+dereference-and-copy path already used for outside/dangling links.
+That body moved into one private `Copier::copy_link_as_file` helper —
+replacement, streaming, file/byte counts and best-effort link
+metadata — so the two arms cannot drift. Because `replace_symlink`
+removes the old file *before* the failed syscall, the fallback's
+`replace_file` finds an empty slot and leaves exactly one regular
+file under the link's own name; a test puts a stale file in that slot
+and checks both the resulting bytes and the absence of a second
+entry. Genuine failures still return the original error with no
+substituted file and no warning.
+
+Test seam: a `#[cfg(test)]` thread-local in `dest.rs`
+(`test_seam::with_symlink_error`) makes `symlink(2)` report a chosen
+raw errno for one test thread and clears it on scope exit, including
+a panic. It injects at the syscall rather than through `DestDir`, so
+`walk` still opens its own destination and production code gains no
+field or parameter. Coverage: all three errnos end-to-end, the
+classifier's true and false cases, metadata on the dereferenced file,
+pre-existing-file replacement, fail-closed `EACCES`, and the
+unchanged symlink-supporting path (a direct `dest.rs` test and the
+existing `inside_link_recreated_as_link` walk test).
+
+Honest limit: the sizing pass measures an inside link as costing zero
+bytes because it expects to recreate it. When the destination cannot
+store links, the fallback writes the target's bytes anyway, so the
+meter's `done` can finish above its pre-computed `total` (the summary
+counts both files correctly). Sizing cannot know the target
+filesystem at measure time; correcting the meter would need a second
+pass or a filesystem-capability input the copier does not have. No
+real FAT32/exFAT mount was used — the errnos are injected through the
+seam. Full details in `docs/handoffs/HANDOFF-S40-slice-7.md`.

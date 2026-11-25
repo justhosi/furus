@@ -88,6 +88,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use dest::symlink_unsupported;
+
 use crate::error::CoreError;
 use crate::error::Result;
 use crate::text::device_text;
@@ -1123,6 +1125,48 @@ impl Copier<'_> {
         Ok(())
     }
 
+    /// Land a link as a regular file: copy the resolved target's bytes
+    /// under the link's own name, with the link's own metadata. One
+    /// shared body for an outside/dangling link and an inside link whose
+    /// target filesystem cannot store symlinks, so the two cannot drift.
+    /// Counts one file and the resolved file's bytes; a metadata refusal
+    /// warns and continues, as it does for any copied file. A target
+    /// that resolves to no file warns once naming the link and leaves
+    /// nothing behind.
+    fn copy_link_as_file(
+        &mut self,
+        abs: &Path,
+        child: &Entry,
+        base: &[Vec<u8>],
+        target: &[u8],
+    ) -> Result<()> {
+        if let Some((resolved, size)) = dereference_file(self.source, base, target) {
+            let mut file = self.dest.replace_file(abs)?;
+            self.stream_from(abs, &resolved, size, &mut file)?;
+            self.summary.files = self.summary.files.checked_add(1).ok_or_else(|| {
+                CoreError::invalid("copy file count overflows the counter".to_string())
+            })?;
+            self.summary.bytes = self.summary.bytes.checked_add(size).ok_or_else(|| {
+                CoreError::invalid("copy byte count overflows the counter".to_string())
+            })?;
+            if let Err(error) = self.dest.apply_metadata(abs, child) {
+                self.progress.warn(&format!(
+                    "copy cannot apply metadata to '{}': {error}; continuing",
+                    abs.display(),
+                ));
+            }
+        } else {
+            // No file to copy: warn once naming the link and leave
+            // nothing behind.
+            self.progress.warn(&format!(
+                "copy skips link '{}': its target does not resolve to a file inside \
+                 the image; continuing",
+                display_name(&child.name),
+            ));
+        }
+        Ok(())
+    }
+
     /// Copy the directory at `rel` (name bytes from the source root)
     /// into `abs`: create each child directory and recurse, stream
     /// each file through the fixed buffer. `depth` counts descents
@@ -1177,36 +1221,43 @@ impl Copier<'_> {
                     // touch the target).
                     let rewritten = rewrite_link_target(&self.maps, base, target);
                     let link_to = Path::new(OsStr::from_bytes(&rewritten));
-                    self.dest.replace_symlink(abs, link_to)?;
-                    self.summary.files = self.summary.files.checked_add(1).ok_or_else(|| {
-                        CoreError::invalid("copy file count overflows the counter".to_string())
-                    })?;
-                } else if let Some((resolved, size)) = dereference_file(self.source, base, target) {
+                    match self.dest.replace_symlink(abs, link_to) {
+                        Ok(()) => {
+                            self.summary.files =
+                                self.summary.files.checked_add(1).ok_or_else(|| {
+                                    CoreError::invalid(
+                                        "copy file count overflows the counter".to_string(),
+                                    )
+                                })?;
+                        }
+                        Err(error)
+                            if matches!(
+                                &error,
+                                CoreError::Io { source, .. } if symlink_unsupported(source)
+                            ) =>
+                        {
+                            // The target filesystem cannot store
+                            // symlinks (FAT32/exFAT). Take the same
+                            // dereference-and-copy path as an outside
+                            // link instead of aborting the whole image;
+                            // the warning says what landed in its place.
+                            self.progress.warn(&format!(
+                                "copy cannot recreate link '{}': the target filesystem cannot \
+                                 store symlinks; copying it as a regular file instead",
+                                display_name(&child.name),
+                            ));
+                            self.copy_link_as_file(abs, &child, base, target)?;
+                        }
+                        // A genuine failure — a directory in the way,
+                        // an unrelated EACCES, a full disk — is never a
+                        // reason to change shape: keep the original error.
+                        Err(error) => return Err(error),
+                    }
+                } else {
                     // Outside or dangling-but-resolvable: copy the
                     // target's bytes as a regular file under the
                     // link's own name, with the link's own metadata.
-                    let mut file = self.dest.replace_file(abs)?;
-                    self.stream_from(abs, &resolved, size, &mut file)?;
-                    self.summary.files = self.summary.files.checked_add(1).ok_or_else(|| {
-                        CoreError::invalid("copy file count overflows the counter".to_string())
-                    })?;
-                    self.summary.bytes = self.summary.bytes.checked_add(size).ok_or_else(|| {
-                        CoreError::invalid("copy byte count overflows the counter".to_string())
-                    })?;
-                    if let Err(error) = self.dest.apply_metadata(abs, &child) {
-                        self.progress.warn(&format!(
-                            "copy cannot apply metadata to '{}': {error}; continuing",
-                            abs.display(),
-                        ));
-                    }
-                } else {
-                    // No file to copy: warn once naming the link and
-                    // leave nothing behind.
-                    self.progress.warn(&format!(
-                        "copy skips link '{}': its target does not resolve to a file inside \
-                         the image; continuing",
-                        display_name(&child.name),
-                    ));
+                    self.copy_link_as_file(abs, &child, base, target)?;
                 }
             } else if child.is_dir {
                 self.dest.create_dir(abs)?;
@@ -1704,14 +1755,17 @@ mod tests {
                 });
             }
             for link in &found.links {
+                let full = Self::full_path(dir, &link.name);
                 // Links list with their target and no size: a recreated
                 // link costs no bytes, and a dereferenced link's size
-                // resolves during the walk, not here.
+                // resolves during the walk, not here. A mode override
+                // lets a dereferenced link test pin the metadata the
+                // regular file must carry.
                 out.push(Entry {
                     name: link.name.clone(),
                     is_dir: link.is_dir,
                     size: 0,
-                    mode: None,
+                    mode: Self::mode_for(&self.modes, &full),
                     modified: None,
                     accessed: None,
                     link: Some(link.target.clone()),
@@ -2660,6 +2714,160 @@ mod tests {
         assert_eq!(
             std::fs::read(scratch.path().join("FILE.TXT")).expect("the file reads back"),
             b"file-bytes"
+        );
+    }
+
+    /// `FILE.TXT` plus an inside `LINK -> FILE.TXT`, with an optional
+    /// mode pinned on the link's own entry (a dereferenced landing must
+    /// carry the link's metadata, not the target's).
+    fn inside_link_source(mode: Option<u32>) -> MemSource {
+        let mut source = MemSource::default();
+        source.dir(&[]).files.push(MemFile {
+            name: b"FILE.TXT".to_vec(),
+            bytes: b"file-bytes".to_vec(),
+        });
+        source.dir(&[]).links.push(MemLink {
+            name: b"LINK".to_vec(),
+            target: b"FILE.TXT".to_vec(),
+            is_dir: false,
+        });
+        if let Some(mode) = mode {
+            source.modes.insert(vec![b"LINK".to_vec()], mode);
+        }
+        source
+    }
+
+    #[test]
+    fn inside_link_on_a_symlinkless_filesystem_is_copied_as_a_regular_file() {
+        // LINK resolves inside the tree, but the target filesystem
+        // refuses `symlink(2)` with EPERM as FAT32/exFAT do. The walk
+        // copies FILE.TXT's bytes under LINK's own name, applies LINK's
+        // own mode, counts one file and its bytes, and warns once
+        // naming the link and saying what landed instead.
+        let source = inside_link_source(Some(0o600));
+        let scratch = tempfile::tempdir().expect("scratch dir fits");
+        let mut progress = Recorder::default();
+        let summary = dest::test_seam::with_symlink_error(dest::EPERM, || {
+            walk(&source, scratch.path(), &no_limit(), &mut progress, &|| {
+                false
+            })
+        })
+        .expect("an unsupported filesystem still copies the image");
+        assert_eq!(
+            summary,
+            Summary {
+                directories: 0,
+                files: 2,
+                bytes: 20,
+                renamed: 0,
+            }
+        );
+        assert_eq!(
+            progress.warns.len(),
+            1,
+            "one honest warning: {:?}",
+            progress.warns
+        );
+        let warning = &progress.warns[0];
+        assert!(warning.contains("LINK"), "{warning}");
+        assert!(warning.contains("cannot store symlinks"), "{warning}");
+        assert!(warning.contains("regular file"), "{warning}");
+        let link = scratch.path().join("LINK");
+        let meta = std::fs::symlink_metadata(&link).expect("the fallback stats");
+        assert!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "LINK lands as a regular file"
+        );
+        assert_eq!(
+            std::fs::read(&link).expect("the fallback reads back"),
+            b"file-bytes"
+        );
+        assert_eq!(
+            mode_of(&link),
+            0o600,
+            "the link's own mode lands on the regular file"
+        );
+    }
+
+    #[test]
+    fn all_unsupported_symlink_errnos_fall_back() {
+        // End-to-end pin for every errno the classifier accepts, so a
+        // future change cannot leave one of the three failing closed.
+        for errno in [dest::EPERM, dest::EOPNOTSUPP, dest::ENOSYS] {
+            let source = inside_link_source(None);
+            let scratch = tempfile::tempdir().expect("scratch dir fits");
+            let mut progress = Recorder::default();
+            dest::test_seam::with_symlink_error(errno, || {
+                walk(&source, scratch.path(), &no_limit(), &mut progress, &|| {
+                    false
+                })
+            })
+            .expect("an unsupported errno falls back");
+            assert_eq!(
+                std::fs::read(scratch.path().join("LINK")).expect("the fallback reads back"),
+                b"file-bytes",
+                "errno {errno} copied the target's bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_symlink_replaces_a_preexisting_file_with_one_regular_file() {
+        // `replace_symlink` removes a file already in the slot before
+        // `symlink` fails. The fallback must then leave exactly one
+        // regular file under the link's name, carrying the target's
+        // bytes — never the stale ones and never two entries.
+        let source = inside_link_source(None);
+        let scratch = tempfile::tempdir().expect("scratch dir fits");
+        let link = scratch.path().join("LINK");
+        std::fs::write(&link, b"stale").expect("a stale file sits in the link's slot");
+        let mut progress = Recorder::default();
+        dest::test_seam::with_symlink_error(dest::EPERM, || {
+            walk(&source, scratch.path(), &no_limit(), &mut progress, &|| {
+                false
+            })
+        })
+        .expect("the fallback replaces the stale file");
+        let meta = std::fs::symlink_metadata(&link).expect("exactly one entry at LINK");
+        assert!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "LINK lands as one regular file"
+        );
+        assert_eq!(
+            std::fs::read(&link).expect("the replacement reads back"),
+            b"file-bytes",
+            "the target's bytes, not the stale ones"
+        );
+        assert_eq!(dest_names(scratch.path()), ["FILE.TXT", "LINK"]);
+    }
+
+    #[test]
+    fn genuine_symlink_failure_still_fails_closed() {
+        // EACCES from `symlink` is not a missing-symlink-support errno:
+        // the original I/O failure must surface, with no regular file
+        // silently substituted and no fallback warning.
+        const EACCES: i32 = 13;
+        let source = inside_link_source(None);
+        let scratch = tempfile::tempdir().expect("scratch dir fits");
+        let mut progress = Recorder::default();
+        let error = dest::test_seam::with_symlink_error(EACCES, || {
+            walk(&source, scratch.path(), &no_limit(), &mut progress, &|| {
+                false
+            })
+        })
+        .expect_err("an unrelated EACCES fails the copy");
+        assert!(
+            matches!(&error, CoreError::Io { source, .. } if source.raw_os_error() == Some(EACCES)),
+            "{error:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(scratch.path().join("LINK")).is_err(),
+            "no regular file was substituted"
+        );
+        assert!(
+            progress.warns.is_empty(),
+            "no fallback warning: {:?}",
+            progress.warns
         );
     }
 
