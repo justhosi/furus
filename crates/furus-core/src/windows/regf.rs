@@ -11,6 +11,8 @@
 //! Layout notes live with the constants below; the editor never allocates outside
 //! its own free cells except by appending whole 4 KiB `hbin` pages.
 
+use std::cmp::Ordering;
+
 use crate::error::CoreError;
 use crate::error::Result;
 
@@ -58,6 +60,16 @@ pub(crate) const INLINE_FLAG: u32 = 0x8000_0000;
 pub(crate) const LIST_COUNT: usize = 0x02;
 /// Subkey-list entries offset (tag-relative).
 pub(crate) const LIST_ENTRIES: usize = 0x04;
+/// Deepest `ri` index nesting accepted when flattening a subkey list.
+///
+/// Windows builds at most two-level `ri` trees; 16 gives generous headroom
+/// while still refusing a hostile chain long before the recursion could
+/// exhaust the stack.
+pub(crate) const LIST_MAX_DEPTH: usize = 16;
+/// Most leaf subkeys accepted from one subkey list. A whole 4 KiB hive
+/// bin holds at most 1016 four-byte entries, so this only ever trips on a
+/// corrupt or deliberately inflated `ri` tree.
+pub(crate) const LIST_MAX_LEAVES: usize = 1 << 20;
 /// Value types the builder reads and writes.
 pub(crate) const REG_SZ: u32 = 1;
 pub(crate) const REG_BINARY: u32 = 3;
@@ -165,27 +177,115 @@ pub(crate) fn lf_hash(name: &[u8]) -> u32 {
     u32::from_le_bytes(first)
 }
 
-/// Compare a stored key or value name against an ASCII want: latin-1
-/// compares byte-for-byte, UTF-16LE compares against the widened want.
-pub(crate) fn name_matches(stored: &[u8], latin1: bool, want: &[u8]) -> bool {
+/// The Windows `lh` ("hash leaf") subkey-list hash: start at 0 and run
+/// `hash = hash * 37 + upper(ch)` over *every* character of the name,
+/// wrapping in `u32` (37 is the documented `lh` multiplier).
+///
+/// `lf` and `lh` coexist because Windows stores both and picks one per
+/// list: `lf` records the first four name bytes, `lh` the whole name.
+/// [`lf_hash`] must therefore stay exactly as it is — the bundled BCD
+/// template's 101 `lf` entries are first-four-bytes words.
+///
+/// Upper-casing is ASCII-only (see [`upper_unit`]): a non-ASCII code unit
+/// is hashed unchanged, where Windows would fold it through its OS
+/// upcase table. That can make our hash disagree with Windows' for a
+/// non-ASCII sibling name, which is acceptable because every name furus
+/// creates is ASCII and hashes are never used to *find* a key here —
+/// [`Hive::find_child`] compares names, never hashes.
+pub(crate) fn lh_hash(name: &[u8], latin1: bool) -> u32 {
+    let mut hash = 0u32;
+    let mut index = 0usize;
+    while let Some(unit) = name_unit(name, latin1, index) {
+        hash = hash
+            .wrapping_mul(37)
+            .wrapping_add(u32::from(upper_unit(unit)));
+        index = index.saturating_add(1);
+    }
+    hash
+}
+
+/// Fold one stored name code unit to upper case for the registry's
+/// case-insensitive rules.
+///
+/// Only `a`..=`z` fold. The registry uses its own OS-wide upcase table,
+/// so `É`/`é` stay *distinct* names here, and a non-ASCII name's `lh`
+/// hash can differ from Windows'. Both limits are accepted deliberately:
+/// every name furus writes is ASCII, the lists it rewrites hold ASCII
+/// names (element hex ids, object GUIDs, service names), and folding one
+/// code unit to at most one unit keeps the comparison allocation-free and
+/// the ordering a total order. A Unicode fold that expands to several
+/// characters (`ß` -> `SS`) has no single-unit answer anyway.
+fn upper_unit(unit: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
+        unit - u16::from(b'a' - b'A')
+    } else {
+        unit
+    }
+}
+
+/// The `index`-th code unit of a stored name: latin-1 names carry one
+/// unit per byte, UTF-16LE names one per pair. A trailing odd byte yields
+/// `None`, so a truncated UTF-16 name simply compares short.
+fn name_unit(name: &[u8], latin1: bool, index: usize) -> Option<u16> {
     if latin1 {
-        return stored == want;
+        return name.get(index).map(|&byte| u16::from(byte));
     }
-    if stored.len() != want.len().saturating_mul(2) {
-        return false;
-    }
-    stored
-        .as_chunks::<2>()
+    name.as_chunks::<2>()
         .0
-        .iter()
-        .zip(want.iter())
-        .all(|(pair, byte)| matches!(pair, [lo, 0] if lo == byte))
+        .get(index)
+        .map(|pair| u16::from_le_bytes(*pair))
+}
+
+/// Compare two stored names the way the registry does: case-insensitively
+/// (ASCII fold), code unit by code unit, across both encodings and
+/// without allocating. The raw bytes are only a storage form here, so a
+/// latin-1 name compares equal to the UTF-16LE spelling of the same text.
+pub(crate) fn name_cmp(a: &[u8], a_latin1: bool, b: &[u8], b_latin1: bool) -> Ordering {
+    let mut index = 0usize;
+    loop {
+        match (name_unit(a, a_latin1, index), name_unit(b, b_latin1, index)) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left), Some(right)) => {
+                let (left, right) = (upper_unit(left), upper_unit(right));
+                if left != right {
+                    return left.cmp(&right);
+                }
+            }
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+/// Compare a stored key or value name against an ASCII `want`:
+/// case-insensitively, latin-1 byte for byte and UTF-16LE against the
+/// widened want. The length check falls out of [`name_cmp`]: a name and
+/// a want of different lengths can never compare equal.
+pub(crate) fn name_matches(stored: &[u8], latin1: bool, want: &[u8]) -> bool {
+    name_cmp(stored, latin1, want, true).is_eq()
 }
 
 /// A parsed hive: the owned bytes plus the validated root cell offset.
 pub(crate) struct Hive {
     pub(crate) buf: Vec<u8>,
     pub(crate) root: usize,
+}
+
+/// A subkey list flattened through its `ri` index cells: the leaf `nk`
+/// offsets in list order, and every list cell the walk passed through
+/// (root first) so a rewrite can release the cells it replaces.
+struct SubkeyList {
+    leaves: Vec<usize>,
+    cells: Vec<usize>,
+}
+
+/// One entry of a subkey list being written: the child `nk` offset plus
+/// the raw stored name (with its encoding) the tag's hash is derived from.
+pub(crate) struct SubkeyEntry {
+    name: Vec<u8>,
+    latin1: bool,
+    offset: u32,
 }
 
 impl Hive {
@@ -543,12 +643,100 @@ impl Hive {
                 "bcd key at offset {parent:#x} counts {nsub} subkeys but has no subkey list"
             )));
         }
-        let (count, entry_size, _, _) = self.list_head(list as usize)?;
-        if count == 0 {
-            return Ok(None);
+        let leaves = self.list_leaves(list as usize)?;
+        if leaves.len() != nsub as usize {
+            return Err(CoreError::invalid(format!(
+                "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {}",
+                leaves.len()
+            )));
         }
-        let _ = entry_size;
-        self.list_child(list as usize, 0)
+        Ok(leaves.first().copied())
+    }
+
+    /// Flatten the subkey list at `list` into its leaf `nk` offsets, in
+    /// list order, following nested `ri` index lists.
+    ///
+    /// `ri` entries point at other subkey-list cells (`lf`/`lh`/`li`/`ri`)
+    /// rather than at keys, so reading every entry as an `nk` rejects the
+    /// multi-level lists Windows builds for keys with many subkeys. The
+    /// walk is bounded on purpose: a corrupt hive must fail closed instead
+    /// of spinning (cycles) or recursing without limit (nesting).
+    pub(crate) fn list_leaves(&self, list: usize) -> Result<Vec<usize>> {
+        Ok(self.subkey_list(list)?.leaves)
+    }
+
+    /// The flattened shape of a subkey list: every leaf `nk` offset plus
+    /// every list cell the walk passed through (root first), so a rewrite
+    /// can release the index cells it replaces.
+    fn subkey_list(&self, list: usize) -> Result<SubkeyList> {
+        let mut flat = SubkeyList {
+            leaves: Vec::new(),
+            cells: Vec::new(),
+        };
+        self.walk_subkey_list(list, 0, &mut flat)?;
+        Ok(flat)
+    }
+
+    /// Recursive half of [`Self::subkey_list`].
+    fn walk_subkey_list(&self, list: usize, depth: usize, flat: &mut SubkeyList) -> Result<()> {
+        if depth > LIST_MAX_DEPTH {
+            return Err(CoreError::invalid(format!(
+                "bcd subkey list at offset {list:#x} nests ri index lists more than {LIST_MAX_DEPTH} deep"
+            )));
+        }
+        // A list cell belongs to exactly one parent, so reaching one twice
+        // is either a cycle or a shared sub-tree that would double-count
+        // the parent's subkeys: refuse both rather than follow them.
+        if flat.cells.contains(&list) {
+            return Err(CoreError::invalid(format!(
+                "bcd subkey list at offset {list:#x} is reached twice (cycle in its ri index lists)"
+            )));
+        }
+        flat.cells.push(list);
+        let (count, entry_size, entries, _) = self.list_head(list)?;
+        let is_index = self.cell_tag(list)? == *b"ri";
+        for index in 0..count {
+            let at = (index as usize)
+                .checked_mul(entry_size)
+                .and_then(|n| entries.checked_add(n))
+                .ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "bcd subkey list at offset {list:#x} entry {index} overflows"
+                    ))
+                })?;
+            let entry = self.read_u32(at, "subkey list entry")? as usize;
+            let tag = self.cell_tag(entry).map_err(|_| {
+                CoreError::invalid(format!(
+                    "bcd subkey list at offset {list:#x} points past the hive at {entry:#x}"
+                ))
+            })?;
+            if is_index {
+                if !matches!(&tag, b"lf" | b"lh" | b"li" | b"ri") {
+                    return Err(CoreError::invalid(format!(
+                        "bcd subkey list at offset {list:#x} points at a non-list cell {entry:#x} from its ri index"
+                    )));
+                }
+                let nested = depth.checked_add(1).ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "bcd subkey list at offset {list:#x} nests deeper than the offset range"
+                    ))
+                })?;
+                self.walk_subkey_list(entry, nested, flat)?;
+            } else {
+                if &tag != b"nk" {
+                    return Err(CoreError::invalid(format!(
+                        "bcd subkey list at offset {list:#x} points at a non-key cell {entry:#x}"
+                    )));
+                }
+                if flat.leaves.len() >= LIST_MAX_LEAVES {
+                    return Err(CoreError::invalid(format!(
+                        "bcd subkey list at offset {list:#x} holds more than {LIST_MAX_LEAVES} subkeys"
+                    )));
+                }
+                flat.leaves.push(entry);
+            }
+        }
+        Ok(())
     }
 
     /// Read a subkey-list head: (count, entry size, entries offset,
@@ -603,8 +791,19 @@ impl Hive {
         Ok((count, entry_size, entries, hashed))
     }
 
-    /// The child offset of list entry `index`.
+    /// The child offset of list entry `index`, following `ri` index lists
+    /// so a caller that walks entries by number still sees the leaves.
+    ///
+    /// Production reads go through [`Self::list_leaves`], which validates
+    /// the whole list once; this entry accessor exists for tests that want
+    /// one entry by position.
+    #[cfg(test)]
     pub(crate) fn list_child(&self, list: usize, index: u32) -> Result<Option<usize>> {
+        if self.cell_tag(list)? == *b"ri" {
+            // An `ri` cell counts sub-lists, not subkeys: index into the
+            // flattened leaves instead.
+            return Ok(self.list_leaves(list)?.get(index as usize).copied());
+        }
         let (count, entry_size, entries, _) = self.list_head(list)?;
         if index >= count {
             return Ok(None);
@@ -631,7 +830,7 @@ impl Hive {
         Ok(Some(child))
     }
 
-    /// Find the subkey `want` under `parent` by name.
+    /// Find the subkey `want` under `parent` by name, case-insensitively.
     pub(crate) fn find_child(&self, parent: usize, want: &[u8]) -> Result<Option<usize>> {
         let nsub = self.nk_u32(parent, 0x14, "subkey count")?;
         if nsub == 0 {
@@ -643,19 +842,14 @@ impl Hive {
                 "bcd key at offset {parent:#x} counts {nsub} subkeys but has no subkey list"
             )));
         }
-        let list = list as usize;
-        let (count, _, _, _) = self.list_head(list)?;
-        if count != nsub {
+        let leaves = self.list_leaves(list as usize)?;
+        if leaves.len() != nsub as usize {
             return Err(CoreError::invalid(format!(
-                "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {count}"
+                "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {}",
+                leaves.len()
             )));
         }
-        for index in 0..count {
-            let Some(child) = self.list_child(list, index)? else {
-                return Err(CoreError::invalid(format!(
-                    "bcd subkey list at offset {list:#x} lost entry {index}"
-                )));
-            };
+        for child in leaves {
             let (name, latin1) = self.nk_name(child)?;
             if name_matches(&name, latin1, want) {
                 return Ok(Some(child));
@@ -1672,12 +1866,56 @@ impl Hive {
         Ok(cell)
     }
 
+    /// Every entry of subkey list `list` (flattened through `ri` index
+    /// cells) plus the list cells the flattening passed through, so a
+    /// rewrite can release the index cells it replaces.
+    fn subkey_entries(&self, list: usize) -> Result<(Vec<SubkeyEntry>, Vec<usize>)> {
+        let flat = self.subkey_list(list)?;
+        let mut entries = Vec::with_capacity(flat.leaves.len());
+        for leaf in flat.leaves {
+            let offset = u32::try_from(leaf).map_err(|_| {
+                CoreError::invalid(format!(
+                    "bcd subkey at offset {leaf:#x} does not fit the template"
+                ))
+            })?;
+            let (name, latin1) = self.nk_name(leaf)?;
+            entries.push(SubkeyEntry {
+                name,
+                latin1,
+                offset,
+            });
+        }
+        Ok((entries, flat.cells))
+    }
+
+    /// Order subkey-list entries the way the registry does: by the
+    /// case-insensitive name comparison [`name_cmp`] that
+    /// [`Self::find_child`] searches with. Names that fold together keep a
+    /// total order via the raw bytes, the encoding flag and the child
+    /// offset, so a rewrite is byte-deterministic.
+    fn sort_entries(entries: &mut [SubkeyEntry]) {
+        entries.sort_by(|a, b| {
+            name_cmp(&a.name, a.latin1, &b.name, b.latin1)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.latin1.cmp(&b.latin1))
+                .then_with(|| a.offset.cmp(&b.offset))
+        });
+    }
+
     /// Insert `child` into the subkey list of `parent`, sorted by name,
     /// growing the list in place when the neighbour cell allows it.
+    ///
+    /// The list keeps its own tag (`lf`/`lh`/`li`), so its hash convention
+    /// is preserved and every entry is hashed the way that tag requires;
+    /// an `ri` index root is rewritten as one flat `lf` list because regf
+    /// accepts any of the four tags and a flat list needs no index cells.
+    /// The `ri` index cells are then released, so no orphaned cells stay
+    /// allocated behind the parent.
     pub(crate) fn list_insert(&mut self, parent: usize, child: usize, name: &[u8]) -> Result<()> {
         let nsub = self.nk_u32(parent, 0x14, "subkey count")?;
         let old_list = self.nk_u32(parent, 0x1C, "subkey list")?;
-        let mut entries: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+        let mut entries = Vec::new();
+        let mut old_cells = Vec::new();
         let mut tag = *b"lf";
         if nsub > 0 {
             if old_list == NONE {
@@ -1686,46 +1924,30 @@ impl Hive {
                 )));
             }
             let list = old_list as usize;
-            tag = self.cell_tag(list)?;
-            let (count, entry_size, entries_off, hashed) = self.list_head(list)?;
-            if count != nsub {
+            let existing = self.cell_tag(list)?;
+            tag = if existing == *b"ri" { *b"lf" } else { existing };
+            let (flattened, cells) = self.subkey_entries(list)?;
+            if flattened.len() != nsub as usize {
                 return Err(CoreError::invalid(format!(
-                    "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {count}"
+                    "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {}",
+                    flattened.len()
                 )));
             }
-            for index in 0..count {
-                let at = (index as usize)
-                    .checked_mul(entry_size)
-                    .and_then(|n| entries_off.checked_add(n))
-                    .ok_or_else(|| {
-                        CoreError::invalid(format!(
-                            "bcd subkey list at offset {list:#x} entry {index} overflows"
-                        ))
-                    })?;
-                let off = self.read_u32(at, "subkey list entry")? as usize;
-                let hash = if hashed {
-                    self.read_u32(
-                        at.checked_add(4).ok_or_else(|| {
-                            CoreError::invalid(format!(
-                                "bcd subkey list at offset {list:#x} entry {index} overflows"
-                            ))
-                        })?,
-                        "subkey list hash",
-                    )?
-                } else {
-                    0
-                };
-                let (stored, _) = self.nk_name(off)?;
-                entries.push((stored, off as u32, hash));
-            }
+            entries = flattened;
+            old_cells = cells;
         }
-        let child_u32 = u32::try_from(child).map_err(|_| {
-            CoreError::invalid(format!(
-                "bcd subkey at offset {child:#x} does not fit the template"
-            ))
-        })?;
-        entries.push((name.to_vec(), child_u32, lf_hash(name)));
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.push(SubkeyEntry {
+            name: name.to_vec(),
+            // Every name this writer creates is ASCII (see
+            // `add_child_key`) and is stored with the latin-1 flag.
+            latin1: true,
+            offset: u32::try_from(child).map_err(|_| {
+                CoreError::invalid(format!(
+                    "bcd subkey at offset {child:#x} does not fit the template"
+                ))
+            })?,
+        });
+        Self::sort_entries(&mut entries);
         let entry_size = if tag == *b"lf" || tag == *b"lh" { 8 } else { 4 };
         let new_nsub = nsub.checked_add(1).ok_or_else(|| {
             CoreError::invalid(format!(
@@ -1741,7 +1963,10 @@ impl Hive {
                 ))
             })?;
         let new_total = Self::cell_total(body_len)?;
-        if nsub > 0 {
+        // A flat list (one list cell) grows in place when its neighbour is
+        // free; an `ri` tree cannot, because the flat rewrite is wider
+        // than the index cell it replaces.
+        if old_cells.len() == 1 {
             let list = old_list as usize;
             let file = Self::cell_file(list, "subkey list")?;
             let old_raw = self.read_i32(file, "subkey list size")?;
@@ -1766,8 +1991,8 @@ impl Hive {
             })?,
             "subkey list",
         )?;
-        if nsub > 0 {
-            self.free_cell(old_list as usize)?;
+        for cell in old_cells {
+            self.free_cell(cell)?;
         }
         Ok(())
     }
@@ -1775,15 +2000,17 @@ impl Hive {
     /// Unlink the subkey `name` from `parent` and release its `nk` cell.
     ///
     /// Returns `false` when `parent` has no such subkey, which is a
-    /// no-op. The subkey list is rewritten in place with the matching
-    /// entry removed: remaining entries are compacted toward the front
-    /// and the list `count` (and the parent's subkey count) is
-    /// decremented. Removing an entry always leaves the used bytes
-    /// smaller than the cell, so the list keeps its allocated size and
-    /// no grow/allocate path is needed. Entries are walked with the same
-    /// `list_head`/`list_child` convention as [`Self::list_insert`]
-    /// (lf/lh 8-byte `[offset, hash]` pairs, li/ri 4-byte offsets), and
-    /// rewritten with [`Self::write_subkey_list`].
+    /// no-op. The subkey list keeps its own tag (`lf`/`lh`/`li`) and is
+    /// rewritten in place with the matching entry removed: remaining
+    /// entries are compacted toward the front and the list `count` (and
+    /// the parent's subkey count) is decremented. Removing an entry always
+    /// leaves the used bytes smaller than the cell, so a flat list keeps
+    /// its allocated size and needs no grow path. An `ri` index root is
+    /// rewritten as one flat `lf` list in a fresh cell (the flat list is
+    /// wider than the index cell), and the index cells are then released.
+    /// Entries are read with [`Self::subkey_entries`], so nested `ri`
+    /// lists are followed, and rewritten with [`Self::write_subkey_list`],
+    /// which hashes each entry the way the tag requires.
     pub(crate) fn remove_child(&mut self, parent: usize, name: &[u8]) -> Result<bool> {
         let Some(child) = self.find_child(parent, name)? else {
             return Ok(false);
@@ -1796,61 +2023,77 @@ impl Hive {
             )));
         }
         let list = list as usize;
-        let tag = self.cell_tag(list)?;
-        let (count, entry_size, entries_off, hashed) = self.list_head(list)?;
-        if count != nsub {
+        let existing = self.cell_tag(list)?;
+        let tag = if existing == *b"ri" { *b"lf" } else { existing };
+        let (mut entries, old_cells) = self.subkey_entries(list)?;
+        if entries.len() != nsub as usize {
             return Err(CoreError::invalid(format!(
-                "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {count}"
+                "bcd key at offset {parent:#x} counts {nsub} subkeys but its list holds {}",
+                entries.len()
             )));
         }
-        let mut entries: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let at = (index as usize)
-                .checked_mul(entry_size)
-                .and_then(|n| entries_off.checked_add(n))
-                .ok_or_else(|| {
-                    CoreError::invalid(format!(
-                        "bcd subkey list at offset {list:#x} entry {index} overflows"
-                    ))
-                })?;
-            let off = self.read_u32(at, "subkey list entry")? as usize;
-            let hash = if hashed {
-                self.read_u32(
-                    at.checked_add(4).ok_or_else(|| {
-                        CoreError::invalid(format!(
-                            "bcd subkey list at offset {list:#x} entry {index} overflows"
-                        ))
-                    })?,
-                    "subkey list hash",
-                )?
-            } else {
-                0
-            };
-            let (stored, _) = self.nk_name(off)?;
-            entries.push((stored, off as u32, hash));
-        }
-        entries.retain(|(_, off, _)| *off as usize != child);
+        entries.retain(|entry| entry.offset as usize != child);
         let new_nsub = nsub.checked_sub(1).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bcd key at offset {parent:#x} has no subkey to remove"
             ))
         })?;
+        // A list that repeats this leaf would drop more entries than the
+        // one count we decrement, leaving a hive whose count and list
+        // disagree. Refuse rather than write that inconsistency.
+        if entries.len() != new_nsub as usize {
+            return Err(CoreError::invalid(format!(
+                "bcd key at offset {parent:#x} lists its subkey at {child:#x} more than once"
+            )));
+        }
+        Self::sort_entries(&mut entries);
+        let entry_size = if tag == *b"lf" || tag == *b"lh" { 8 } else { 4 };
+        let written = entries
+            .len()
+            .checked_mul(entry_size)
+            .and_then(|n| n.checked_add(LIST_ENTRIES))
+            .ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "bcd subkey list at offset {list:#x} overflows written size"
+                ))
+            })?;
         if new_nsub == 0 {
             self.store_u32_cell(parent, 0x1C, NONE, "subkey list")?;
-            self.free_cell(list)?;
+            for cell in old_cells {
+                self.free_cell(cell)?;
+            }
+        } else if old_cells.len() > 1 {
+            // `ri` root: allocate the flat replacement, repoint the parent,
+            // then release every index cell the old tree used.
+            let body_len = (new_nsub as usize)
+                .checked_mul(entry_size)
+                .and_then(|n| n.checked_add(LIST_ENTRIES))
+                .ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "bcd key at offset {parent:#x} subkey list overflows"
+                    ))
+                })?;
+            let replacement = self.alloc(body_len)?;
+            let file = Self::cell_file(replacement, "subkey list")?;
+            self.write_subkey_list(file, &tag, &entries)?;
+            self.store_u32_cell(
+                parent,
+                0x1C,
+                u32::try_from(replacement).map_err(|_| {
+                    CoreError::invalid(format!(
+                        "bcd subkey list at offset {replacement:#x} does not fit the template"
+                    ))
+                })?,
+                "subkey list",
+            )?;
+            for cell in old_cells {
+                self.free_cell(cell)?;
+            }
         } else {
             let file = Self::cell_file(list, "subkey list")?;
             self.write_subkey_list(file, &tag, &entries)?;
             let old_raw = self.read_i32(file, "subkey list size")?;
             let old_total = old_raw.unsigned_abs() as usize;
-            let written = (entries.len())
-                .checked_mul(entry_size)
-                .and_then(|n| n.checked_add(LIST_ENTRIES))
-                .ok_or_else(|| {
-                    CoreError::invalid(format!(
-                        "bcd subkey list at offset {list:#x} overflows written size"
-                    ))
-                })?;
             let body_len = old_total.saturating_sub(4);
             if written < body_len {
                 let slack_start = file
@@ -1936,11 +2179,16 @@ impl Hive {
     }
 
     /// Write a full subkey list body (tag, count, sorted entries).
+    ///
+    /// Each hash is recomputed from the entry's stored name with the
+    /// convention the tag names — `lf_hash` for `lf`, [`lh_hash`] for
+    /// `lh` — so a list can never mix the two, and an `lh` list that
+    /// previously carried `lf` hashes is repaired by the next rewrite.
     pub(crate) fn write_subkey_list(
         &mut self,
         file: usize,
         tag: &[u8; 2],
-        entries: &[(Vec<u8>, u32, u32)],
+        entries: &[SubkeyEntry],
     ) -> Result<()> {
         let count = u16::try_from(entries.len()).map_err(|_| {
             CoreError::invalid(format!(
@@ -1968,15 +2216,20 @@ impl Hive {
                 "bcd subkey list at file offset {file:#x} overflows"
             ))
         })?;
-        for (_, off, hash) in entries {
-            self.store_u32(at, *off, "subkey list entry")?;
+        for entry in entries {
+            self.store_u32(at, entry.offset, "subkey list entry")?;
             at = at.checked_add(4).ok_or_else(|| {
                 CoreError::invalid(format!(
                     "bcd subkey list at file offset {file:#x} overflows"
                 ))
             })?;
             if hashed {
-                self.store_u32(at, *hash, "subkey list hash")?;
+                let hash = if tag == b"lf" {
+                    lf_hash(&entry.name)
+                } else {
+                    lh_hash(&entry.name, entry.latin1)
+                };
+                self.store_u32(at, hash, "subkey list hash")?;
                 at = at.checked_add(4).ok_or_else(|| {
                     CoreError::invalid(format!(
                         "bcd subkey list at file offset {file:#x} overflows"
@@ -2293,6 +2546,559 @@ mod tests {
         let bytes = hive.to_bytes();
         let reparsed = Hive::parse(&bytes).expect("reparse");
         reparsed.check_bins().expect("bins tile");
+    }
+
+    /// Allocate a subkey-list cell tagged `tag` holding `entries`, written
+    /// by the same writer production uses.
+    fn alloc_list(hive: &mut Hive, tag: &[u8; 2], entries: &[SubkeyEntry]) -> usize {
+        let entry_size = if tag == b"lf" || tag == b"lh" { 8 } else { 4 };
+        let body = entries
+            .len()
+            .checked_mul(entry_size)
+            .and_then(|n| n.checked_add(LIST_ENTRIES))
+            .expect("subkey list body does not overflow");
+        let cell = hive.alloc(body).expect("subkey list cell");
+        let file = Hive::cell_file(cell, "subkey list").expect("cell file");
+        hive.write_subkey_list(file, tag, entries)
+            .expect("subkey list body");
+        cell
+    }
+
+    /// Allocate an `ri` index cell whose entries are `offsets`.
+    fn alloc_index(hive: &mut Hive, offsets: &[u32]) -> usize {
+        let body = offsets
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(LIST_ENTRIES))
+            .expect("index body does not overflow");
+        let cell = hive.alloc(body).expect("index cell");
+        let file = Hive::cell_file(cell, "index cell").expect("cell file");
+        hive.store_at(file + 4, b"ri", "index tag").expect("tag");
+        hive.store_u16(
+            file + 4 + LIST_COUNT,
+            u16::try_from(offsets.len()).expect("index count fits"),
+            "index count",
+        )
+        .expect("count");
+        for (index, offset) in offsets.iter().enumerate() {
+            hive.store_u32(file + 4 + LIST_ENTRIES + index * 4, *offset, "index entry")
+                .expect("index entry");
+        }
+        cell
+    }
+
+    /// Point entry `index` of the `ri` cell at `cell` at `offset`.
+    fn set_index_entry(hive: &mut Hive, cell: usize, index: usize, offset: usize) {
+        let file = Hive::cell_file(cell, "index cell").expect("cell file");
+        hive.store_u32(
+            file + 4 + LIST_ENTRIES + index * 4,
+            u32::try_from(offset).expect("index offset fits"),
+            "index entry",
+        )
+        .expect("index entry");
+    }
+
+    /// Re-tag `parent`'s subkey list as a two-level `ri` tree: a root `ri`
+    /// pointing at a nested `ri` (which holds the first `first_group`
+    /// leaves in one `lf` list) and at a second `lf` list for the rest.
+    /// Returns the root index cell; leaves and the parent's subkey count
+    /// are unchanged.
+    fn make_two_level_ri(hive: &mut Hive, parent: usize, first_group: usize) -> usize {
+        let nsub = hive
+            .nk_u32(parent, 0x14, "subkey count")
+            .expect("subkey count");
+        let list = hive
+            .nk_u32(parent, 0x1C, "subkey list")
+            .expect("subkey list") as usize;
+        let (mut entries, cells) = hive.subkey_entries(list).expect("subkey entries");
+        assert_eq!(cells.len(), 1, "fixture list starts flat");
+        assert_eq!(entries.len(), nsub as usize, "fixture count agrees");
+        let tail = entries.split_off(first_group);
+        let head_list = alloc_list(hive, b"lf", &entries);
+        let tail_list = alloc_list(hive, b"lf", &tail);
+        let nested = alloc_index(hive, &[u32::try_from(head_list).expect("offset fits")]);
+        let root = alloc_index(
+            hive,
+            &[
+                u32::try_from(nested).expect("offset fits"),
+                u32::try_from(tail_list).expect("offset fits"),
+            ],
+        );
+        hive.store_u32_cell(
+            parent,
+            0x1C,
+            u32::try_from(root).expect("offset fits"),
+            "subkey list",
+        )
+        .expect("repoint the parent");
+        hive.free_cell(list).expect("release the old flat list");
+        root
+    }
+
+    /// The documented `lh` hash, computed independently of the
+    /// implementation: start at 0 and run `hash = hash * 37 + upper(unit)`
+    /// with ASCII-only upper-casing.
+    fn reference_lh(units: impl Iterator<Item = u16>) -> u32 {
+        let mut hash = 0u32;
+        for unit in units {
+            let upper = if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
+                unit - u16::from(b'a' - b'A')
+            } else {
+                unit
+            };
+            hash = hash.wrapping_mul(37).wrapping_add(u32::from(upper));
+        }
+        hash
+    }
+
+    /// Tags of every allocated cell, walked the way `check_bins` does.
+    fn allocated_tags(hive: &Hive) -> Vec<[u8; 2]> {
+        let mut tags = Vec::new();
+        let mut bin = BIN_BASE;
+        while bin < hive.buf.len() {
+            let size = hive.read_i32(bin + 8, "hive bin size").expect("bin size") as usize;
+            let bin_end = bin + size;
+            let mut cur = bin + HBIN_HEAD;
+            while cur < bin_end {
+                let raw = hive.read_i32(cur, "cell size").expect("cell size");
+                if raw < 0 {
+                    tags.push(hive.cell_tag(cur - CELL_BASE).expect("cell tag"));
+                }
+                cur += raw.unsigned_abs() as usize;
+            }
+            bin = bin_end;
+        }
+        tags
+    }
+
+    /// The child names of `parent` in stored list order.
+    fn ordered_names(hive: &Hive, parent: usize) -> Vec<Vec<u8>> {
+        let nsub = hive
+            .nk_u32(parent, 0x14, "subkey count")
+            .expect("subkey count");
+        if nsub == 0 {
+            return Vec::new();
+        }
+        let list = hive
+            .nk_u32(parent, 0x1C, "subkey list")
+            .expect("subkey list") as usize;
+        hive.list_leaves(list)
+            .expect("subkey leaves")
+            .into_iter()
+            .map(|child| hive.nk_name(child).expect("child name").0)
+            .collect()
+    }
+
+    /// Re-store the `nk` at `key` with its name widened to UTF-16LE and the
+    /// `NK_COMPRESSED` flag cleared, repoint `parent`'s list at the copy
+    /// and release the original: the shape a key whose name is not latin-1
+    /// carries. Returns the new key cell.
+    fn widen_name(hive: &mut Hive, parent: usize, key: usize) -> usize {
+        let (name, latin1) = hive.nk_name(key).expect("key name");
+        assert!(latin1, "fixture key starts latin-1");
+        let mut widened = Vec::with_capacity(name.len().saturating_mul(2));
+        for byte in &name {
+            widened.extend_from_slice(&u16::from(*byte).to_le_bytes());
+        }
+        let key_file = Hive::cell_file(key, "key").expect("cell file");
+        let image: [u8; NK_FIXED] = hive.read_at(key_file + 4, "key image").expect("key image");
+        let cell = hive.alloc(NK_FIXED + widened.len()).expect("key copy");
+        let file = Hive::cell_file(cell, "key copy").expect("cell file");
+        hive.store_at(file + 4, &image, "key image")
+            .expect("key image");
+        hive.store_u16(file + 4 + 0x02, 0, "key flags")
+            .expect("key flags");
+        hive.store_u16(
+            file + 4 + NK_NAMELEN,
+            u16::try_from(widened.len()).expect("name fits"),
+            "key name length",
+        )
+        .expect("key name length");
+        hive.store_at(file + 4 + NK_NAME, &widened, "key name")
+            .expect("key name");
+
+        let list = hive
+            .nk_u32(parent, 0x1C, "subkey list")
+            .expect("subkey list") as usize;
+        let (mut entries, cells) = hive.subkey_entries(list).expect("subkey entries");
+        assert_eq!(cells.len(), 1, "fixture list stays flat");
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.offset as usize == key)
+            .expect("entry for the key");
+        entry.name = widened;
+        entry.latin1 = false;
+        entry.offset = u32::try_from(cell).expect("offset fits");
+        let file = Hive::cell_file(list, "subkey list").expect("cell file");
+        hive.write_subkey_list(file, b"lf", &entries)
+            .expect("rewrite the list");
+        hive.free_cell(key).expect("release the original key");
+        cell
+    }
+
+    /// Windows indexes a key with many subkeys as `ri` index cells whose
+    /// entries point at other subkey lists, not at keys. Reading every
+    /// entry as an `nk` rejected those hives outright.
+    #[test]
+    fn ri_index_lists_are_followed_when_looking_up_keys() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        for name in [b"Aaa", b"Bbb", b"Ccc", b"Ddd", b"Eee", b"Fff"] {
+            hive.add_child_key(root, name, None).expect("add child");
+        }
+        let root_index = make_two_level_ri(&mut hive, root, 3);
+        assert_eq!(
+            hive.nk_u32(root, 0x1C, "subkey list").expect("list"),
+            u32::try_from(root_index).expect("offset fits"),
+            "the parent points at the ri root"
+        );
+        assert_eq!(hive.cell_tag(root_index).expect("tag"), *b"ri");
+        // Only the list shape changed: the parent still counts its subkeys.
+        assert_eq!(hive.nk_u32(root, 0x14, "subkey count").expect("nsub"), 6);
+
+        let names: [&[u8]; 6] = [b"Aaa", b"Bbb", b"Ccc", b"Ddd", b"Eee", b"Fff"];
+        let leaves = hive.list_leaves(root_index).expect("flattened leaves");
+        assert_eq!(leaves.len(), 6);
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(
+                hive.nk_name(leaves[index]).expect("child name").0,
+                name.to_vec(),
+                "leaf {index} keeps its order"
+            );
+            assert!(
+                hive.find_child(root, name).expect("find child").is_some(),
+                "find_child must reach {name:?} behind the nested ri"
+            );
+        }
+        assert!(
+            hive.find_child(root, b"Ggg").expect("find child").is_none(),
+            "a missing key stays missing"
+        );
+        assert_eq!(
+            hive.first_child(root).expect("first child"),
+            Some(leaves[0]),
+            "first_child returns the first flattened leaf"
+        );
+        assert_eq!(
+            hive.list_child(root_index, 5).expect("entry"),
+            Some(leaves[5]),
+            "index-addressed enumeration flattens too"
+        );
+        assert_eq!(hive.list_child(root_index, 6).expect("entry"), None);
+
+        hive.update_checksum().expect("checksum");
+        let bytes = hive.to_bytes();
+        Hive::parse(&bytes).expect("ri-rooted hive must re-parse");
+    }
+
+    /// Favourites of a hostile hive: a list that reaches itself would loop
+    /// forever, and an unbounded `ri` chain would recurse until the stack
+    /// died. Both must surface as `InvalidInput`, not as a hang or panic.
+    #[test]
+    fn ri_cycles_and_excess_depth_are_refused() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        hive.add_child_key(root, b"Only", None).expect("add child");
+        let list = hive.nk_u32(root, 0x1C, "subkey list").expect("subkey list") as usize;
+        let (entries, _) = hive.subkey_entries(list).expect("subkey entries");
+        let leaf_list = alloc_list(&mut hive, b"lf", &entries);
+
+        // A root `ri` whose only entry is itself.
+        let cyclic = alloc_index(&mut hive, &[0]);
+        set_index_entry(&mut hive, cyclic, 0, cyclic);
+        hive.store_u32_cell(
+            root,
+            0x1C,
+            u32::try_from(cyclic).expect("offset fits"),
+            "subkey list",
+        )
+        .expect("repoint the parent");
+        let err = hive
+            .find_child(root, b"Only")
+            .expect_err("a cycle must be refused");
+        assert!(matches!(err, CoreError::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("cycle"), "{err}");
+        assert!(
+            hive.first_child(root).is_err(),
+            "first_child must refuse the cycle"
+        );
+        assert!(
+            hive.add_child_key(root, b"Other", None).is_err(),
+            "an insert must refuse to rewrite a cyclic list"
+        );
+        // The refusal is a read-side guard: the cells still tile and parse.
+        hive.update_checksum().expect("checksum");
+        Hive::parse(&hive.to_bytes()).expect("cyclic hive still parses");
+
+        // A chain deeper than the bound.
+        let mut chain = Vec::new();
+        for _ in 0..LIST_MAX_DEPTH + 2 {
+            chain.push(alloc_index(&mut hive, &[0]));
+        }
+        for pair in chain.windows(2) {
+            set_index_entry(&mut hive, pair[0], 0, pair[1]);
+        }
+        set_index_entry(&mut hive, chain[chain.len() - 1], 0, leaf_list);
+        hive.store_u32_cell(
+            root,
+            0x1C,
+            u32::try_from(chain[0]).expect("offset fits"),
+            "subkey list",
+        )
+        .expect("repoint the parent");
+        let err = hive
+            .find_child(root, b"Only")
+            .expect_err("an over-deep chain must be refused");
+        assert!(matches!(err, CoreError::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("deep"), "{err}");
+    }
+
+    /// The `lh` hash is the documented multiply-by-37 fold over the whole
+    /// name, not the `lf` first-four-bytes word.
+    #[test]
+    fn lh_hash_follows_the_documented_multiply_by_37_convention() {
+        let latin1_names: [&[u8]; 6] = [
+            b"System",
+            b"Description",
+            b"Elements",
+            b"a",
+            b"PnpManager",
+            b"~!@#",
+        ];
+        for name in latin1_names {
+            let expected = reference_lh(name.iter().copied().map(u16::from));
+            assert_eq!(lh_hash(name, true), expected, "latin-1 {name:?}");
+        }
+        for text in ["System", "Description", "\u{c9}l\u{e9}ments"] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
+            for unit in &units {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            let expected = reference_lh(units.iter().copied());
+            assert_eq!(lh_hash(&bytes, false), expected, "utf-16 {text:?}");
+        }
+        // The two conventions are genuinely different, so a list that mixes
+        // them is a bug these values can catch.
+        assert_eq!(lf_hash(b"System"), u32::from_le_bytes(*b"Syst"));
+        assert_ne!(lh_hash(b"System", true), lf_hash(b"System"));
+    }
+
+    /// A list tagged `lh` must carry the whole-name hash: `list_insert`
+    /// rewrites every entry with the tag's own convention instead of
+    /// stamping `lf` hashes into an `lh` list.
+    #[test]
+    fn lh_tagged_lists_store_the_multiply_by_37_hash() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        hive.add_child_key(root, b"Alpha", None).expect("add child");
+        hive.add_child_key(root, b"Beta", None).expect("add child");
+
+        // Re-tag the existing list as `lh`, as a real hive may ship it.
+        let list = hive.nk_u32(root, 0x1C, "subkey list").expect("subkey list") as usize;
+        let (entries, cells) = hive.subkey_entries(list).expect("subkey entries");
+        assert_eq!(cells.len(), 1, "fixture list stays flat");
+        let lh = alloc_list(&mut hive, b"lh", &entries);
+        hive.store_u32_cell(root, 0x1C, u32::try_from(lh).expect("fits"), "subkey list")
+            .expect("repoint the parent");
+        hive.free_cell(list).expect("release the old lf list");
+
+        // An insert keeps the `lh` tag and must not mix conventions.
+        hive.add_child_key(root, b"System", None)
+            .expect("insert into an lh list");
+        let list = hive.nk_u32(root, 0x1C, "subkey list").expect("subkey list") as usize;
+        assert_eq!(hive.cell_tag(list).expect("tag"), *b"lh");
+        let (count, entry_size, entries_off, hashed) = hive.list_head(list).expect("list head");
+        assert!(hashed, "an lh list carries hashes");
+        assert_eq!(entry_size, 8);
+        assert_eq!(count, 3);
+        for index in 0..count {
+            let at = entries_off + (index as usize) * 8;
+            let child = hive.read_u32(at, "entry").expect("entry") as usize;
+            let stored = hive.read_u32(at + 4, "hash").expect("hash");
+            let (name, latin1) = hive.nk_name(child).expect("child name");
+            assert!(latin1, "child names stay latin-1");
+            let expected = reference_lh(name.iter().copied().map(u16::from));
+            assert_eq!(stored, expected, "lh hash for {name:?}");
+            assert_ne!(
+                stored,
+                lf_hash(&name),
+                "an lh list must never store the lf hash"
+            );
+        }
+    }
+
+    /// Registry key names are case-insensitive: a stored `Description`
+    /// answers to `description`, and a UTF-16LE name answers to an ASCII
+    /// want in any case.
+    #[test]
+    fn key_lookup_ignores_ascii_case_in_both_encodings() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        let description = hive
+            .add_child_key(root, b"Description", None)
+            .expect("add child");
+        let elements = hive
+            .add_child_key(root, b"Elements", None)
+            .expect("add child");
+
+        assert_eq!(
+            hive.find_child(root, b"description").expect("find"),
+            Some(description)
+        );
+        assert_eq!(
+            hive.find_child(root, b"DESCRIPTION").expect("find"),
+            Some(description)
+        );
+
+        let widened = widen_name(&mut hive, root, elements);
+        assert_eq!(
+            hive.find_child(root, b"ELEMENTS").expect("find"),
+            Some(widened),
+            "a UTF-16LE name matches an uppercased ASCII want"
+        );
+        assert_eq!(
+            hive.find_child(root, b"elements").expect("find"),
+            Some(widened)
+        );
+
+        assert!(hive.find_child(root, b"Element").expect("find").is_none());
+        assert!(
+            hive.find_child(root, b"Descriptio")
+                .expect("find")
+                .is_none()
+        );
+    }
+
+    /// New subkeys land in the order the registry itself keeps: the
+    /// case-insensitive comparison, not raw byte order (which would put
+    /// every uppercase name before every lowercase one).
+    #[test]
+    fn list_insert_orders_names_case_insensitively() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        for name in [b"beta".as_slice(), b"Alpha", b"gamma", b"Delta"] {
+            hive.add_child_key(root, name, None).expect("add child");
+        }
+        let expected = vec![
+            b"Alpha".to_vec(),
+            b"beta".to_vec(),
+            b"Delta".to_vec(),
+            b"gamma".to_vec(),
+        ];
+        assert_eq!(ordered_names(&hive, root), expected);
+
+        // A case-insensitive removal keeps the same order on re-insert.
+        assert!(hive.remove_child(root, b"delta").expect("remove"));
+        assert_eq!(
+            ordered_names(&hive, root),
+            vec![b"Alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()]
+        );
+        // `add_child_key` stores the name it is handed verbatim, so the
+        // re-added key keeps its lowercase spelling while still sorting
+        // where `Delta` did: the order follows `name_cmp`, not the bytes.
+        let readded = hive.add_child_key(root, b"delta", None).expect("re-add");
+        assert_eq!(
+            ordered_names(&hive, root),
+            vec![
+                b"Alpha".to_vec(),
+                b"beta".to_vec(),
+                b"delta".to_vec(),
+                b"gamma".to_vec()
+            ]
+        );
+        // And a differently cased query still reaches the stored name.
+        assert_eq!(
+            hive.find_child(root, b"DELTA").expect("find"),
+            Some(readded)
+        );
+    }
+
+    /// Removing from an `ri`-rooted parent flattens the list, drops only
+    /// the named leaf and releases every index cell it replaced.
+    #[test]
+    fn remove_child_flattens_an_ri_root_and_spares_other_leaves() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        for name in [b"Aaa", b"Bbb", b"Ccc", b"Ddd", b"Eee"] {
+            hive.add_child_key(root, name, None).expect("add child");
+        }
+        make_two_level_ri(&mut hive, root, 2);
+
+        assert!(
+            hive.remove_child(root, b"Ddd").expect("remove child"),
+            "the leaf behind the tail list is removed"
+        );
+        assert_eq!(hive.nk_u32(root, 0x14, "subkey count").expect("nsub"), 4);
+        let list = hive.nk_u32(root, 0x1C, "subkey list").expect("subkey list") as usize;
+        assert_eq!(
+            hive.cell_tag(list).expect("tag"),
+            *b"lf",
+            "an ri root is rewritten as one flat lf list"
+        );
+        assert_eq!(hive.list_head(list).expect("list head").0, 4);
+        let expected: BTreeSet<Vec<u8>> = [b"Aaa", b"Bbb", b"Ccc", b"Eee"]
+            .iter()
+            .map(|name| name.to_vec())
+            .collect();
+        assert_eq!(child_names(&hive, root), expected);
+        assert!(hive.find_child(root, b"Ddd").expect("find").is_none());
+        assert!(
+            !allocated_tags(&hive).iter().any(|tag| tag == b"ri"),
+            "the replaced index cells must be released, not orphaned"
+        );
+
+        // A missing name is a no-op that leaves the hive untouched.
+        let before = hive.to_bytes();
+        assert!(!hive.remove_child(root, b"Ddd").expect("remove missing"));
+        assert_eq!(hive.to_bytes(), before, "a miss must not write");
+
+        hive.update_checksum().expect("checksum");
+        let bytes = hive.to_bytes();
+        let reparsed = Hive::parse(&bytes).expect("flattened hive must re-parse");
+        reparsed.check_bins().expect("bins tile");
+    }
+
+    /// A corrupt list that names the same leaf twice would lose two entries
+    /// while only one count is decremented, leaving a count/list mismatch.
+    /// The removal refuses before writing anything.
+    #[test]
+    fn remove_child_refuses_a_list_that_repeats_a_leaf() {
+        let mut hive = two_bin_hive();
+        let root = hive.root();
+        let alpha = hive.add_child_key(root, b"Alpha", None).expect("add child");
+        hive.add_child_key(root, b"Beta", None).expect("add child");
+        let list = hive.nk_u32(root, 0x1C, "subkey list").expect("subkey list") as usize;
+        let (entries, _) = hive.subkey_entries(list).expect("subkey entries");
+        let alpha = entries
+            .iter()
+            .find(|entry| entry.offset as usize == alpha)
+            .expect("entry for Alpha");
+        // Count (2) still matches the list; the corruption is the repeat.
+        let duplicated = [
+            SubkeyEntry {
+                name: alpha.name.clone(),
+                latin1: alpha.latin1,
+                offset: alpha.offset,
+            },
+            SubkeyEntry {
+                name: alpha.name.clone(),
+                latin1: alpha.latin1,
+                offset: alpha.offset,
+            },
+        ];
+        let file = Hive::cell_file(list, "subkey list").expect("cell file");
+        hive.write_subkey_list(file, b"lf", &duplicated)
+            .expect("rewrite the corrupt list");
+        assert_eq!(hive.nk_u32(root, 0x14, "subkey count").expect("nsub"), 2);
+
+        let before = hive.to_bytes();
+        let err = hive
+            .remove_child(root, b"Alpha")
+            .expect_err("a repeated leaf must be refused");
+        assert!(matches!(err, CoreError::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("more than once"), "{err}");
+        assert_eq!(hive.to_bytes(), before, "a refusal must not write");
     }
 
     /// Deterministic xorshift64* stream. No OS, thread, clock or address

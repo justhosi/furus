@@ -736,15 +736,11 @@ fn element_ids(hive: &Hive, elements: usize) -> Result<Vec<u32>> {
             "bcd Elements key at offset {elements:#x} counts {nsub} elements but has no list"
         )));
     }
-    let list = list as usize;
-    let (count, _, _, _) = hive.list_head(list)?;
-    let mut ids = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let Some(child) = hive.list_child(list, index)? else {
-            return Err(CoreError::invalid(format!(
-                "bcd Elements list at offset {list:#x} lost entry {index}"
-            )));
-        };
+    // `list_leaves` follows `ri` index lists, so a key whose subkeys
+    // Windows indexed in a multi-level tree still enumerates in full.
+    let leaves = hive.list_leaves(list as usize)?;
+    let mut ids = Vec::with_capacity(leaves.len());
+    for child in leaves {
         let (name, _) = hive.nk_name(child)?;
         if let Some(id) = parse_element_name(&name) {
             ids.push(id);
@@ -853,7 +849,7 @@ fn description_type(hive: &Hive, object: usize) -> Option<u32> {
 /// The scan is best-effort: a malformed list or sibling key must not
 /// abort the build, and the byte-wise ordering keeps it deterministic.
 /// In particular the untrusted `Objects` subkey count is cross-checked
-/// against the list's own count (as [`Hive::find_child`] does) before
+/// against the flattened leaf count (as [`Hive::find_child`] does) before
 /// any iteration, so a crafted count cannot make us loop billions of
 /// times. Callers keep today's "missing object" messages when this
 /// returns `Ok(None)`.
@@ -886,20 +882,18 @@ fn find_template_object(
     if list == NONE {
         return Ok(None);
     }
-    let Ok((count, _, _, _)) = hive.list_head(list as usize) else {
+    // `list_leaves` follows `ri` index lists, so `leaves` is the subkey
+    // count itself and a multi-level tree still scans every object. A
+    // malformed list (bad tag, forged entry, cycle) ends the best-effort
+    // scan here instead of iterating a count the hive never backs.
+    let Ok(leaves) = hive.list_leaves(list as usize) else {
         return Ok(None);
     };
-    if count != nsub {
+    if leaves.len() != nsub as usize {
         return Ok(None);
     }
     let mut best: Option<(Vec<u8>, usize)> = None;
-    for index in 0..count {
-        // A forged list entry (or a list that ends early) stops the
-        // best-effort scan; it must never turn into a blind `continue`.
-        let child = match hive.list_child(list as usize, index) {
-            Ok(Some(child)) => child,
-            Ok(None) | Err(_) => break,
-        };
+    for child in leaves {
         if description_type(hive, child) != Some(object_type) {
             continue;
         }
@@ -1865,7 +1859,8 @@ mod tests {
 
     /// Walk every bin and cell, asserting sizes tile exactly, free
     /// cells stay valid, allocated cells never overlap, and every
-    /// `lf`/`lh` entry hash matches the first-4-bytes convention.
+    /// `lf` entry carries the first-4-bytes hash while every `lh` entry
+    /// carries the multiply-by-37 hash its tag names.
     fn assert_tiling(bytes: &[u8]) {
         assert!(bytes.len() >= BIN_BASE + HBIN_HEAD);
         assert_eq!(bytes.len() % BIN_SIZE, 0);
@@ -1885,7 +1880,8 @@ mod tests {
                 assert_ne!(raw, 0, "zero-size cell at {cur:#x}");
                 let cap = raw.unsigned_abs() as usize;
                 assert!(cap >= MIN_CELL && cap.is_multiple_of(CELL_ROUND));
-                if bytes[cur + 4..cur + 6] == *b"lf" || bytes[cur + 4..cur + 6] == *b"lh" {
+                let tag = &bytes[cur + 4..cur + 6];
+                if tag == b"lf" || tag == b"lh" {
                     let count =
                         u16::from_le_bytes(bytes[cur + 6..cur + 8].try_into().expect("count"))
                             as usize;
@@ -1907,7 +1903,15 @@ mod tests {
                                 .expect("namelen"),
                         ) as usize;
                         let name = &bytes[file + 4 + NK_NAME..file + 4 + NK_NAME + len];
-                        assert_eq!(stored, lf_hash(name), "hash at {at:#x} must be first-4");
+                        // Both conventions are legal; the tag decides which
+                        // one the list must carry, and mixing them would
+                        // break Windows' hash-filtered lookup.
+                        let expected = if tag == b"lf" {
+                            lf_hash(name)
+                        } else {
+                            lh_hash(name, latin1)
+                        };
+                        assert_eq!(stored, expected, "{at:#x} hash must match its list tag");
                         assert!(latin1, "fixture keys stay latin-1");
                     }
                 }

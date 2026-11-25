@@ -3304,3 +3304,88 @@ path; **no attempt is made to support BIOS-on-GPT via a dedicated BIOS
 boot partition** (the "BIOS boot partition" convention would require
 a different GRUB payload/embedding flow that this codebase does not
 ship). Full details are in `docs/handoffs/HANDOFF-S40-slice-4.md`.
+
+### Slice 5/12 — `ri` index lists, the `lh` hash, and case-insensitive key names
+
+Three independent defects in `crates/furus-core/src/windows/regf.rs`,
+all in the registry-hive writer the BCD (boot configuration data)
+editor mutates:
+
+1. **`ri` subkey lists were read as if every entry were a key.** regf
+   stores the subkeys of a key with many children in an `ri` ("index
+   root") cell whose entries point at *other subkey-list cells*
+   (`lf`/`lh`/`li`/`ri`), not at `nk` cells. `list_child` checked every
+   entry's tag for `nk`, so a multi-level `ri` tree was rejected
+   outright with `points at a non-key cell`. The bundled BCD template
+   never contains one, which is why no test caught it; a real hive
+   written by Windows with more than a few hundred subkeys does.
+2. **`lh` lists were written with the `lf` hash.** `lf_hash` records the
+   first four stored name bytes as a little-endian `u32`; that is what
+   an `lf` cell stores and what all 101 entries of the bundled template
+   verify. `write_subkey_list` stamped those same words into `lh`
+   cells, whose documented convention is instead
+   `hash = hash * 37 + upper(unit)` over the *whole* name. Windows
+   filters `lh` lookups by that hash, so a rewritten `lh` list would
+   stop being found by its own keys.
+3. **Name lookup and ordering were case-sensitive.** The registry
+   compares key names case-insensitively; `name_matches` compared raw
+   bytes and `list_insert` sorted with `Vec<u8>` byte order, so
+   `find_child(parent, b"description")` missed a stored `Description`
+   and a rewrite reordered every sibling list in a way Windows would
+   not.
+
+The read path now flattens. `subkey_list`/`walk_subkey_list` walk a
+list through its `ri` index cells into the leaf `nk` offsets, in list
+order, and every production reader (`first_child`, `find_child`,
+`list_leaves`) uses the flattened result. `list_head`'s count for an
+`ri` root is the number of *sub-lists*, so the count cross-check every
+caller performs is re-based on the flattened leaf count; a parent that
+claims `n` subkeys whose list yields anything but `n` leaves is still
+refused. `list_child` stays index-addressed (and `ri`-aware) for tests
+only, because BCD's `element_ids` and `find_template_object` now
+enumerate leaves directly.
+
+The write path flattens too. `list_insert` and `remove_child` read the
+existing leaves into `SubkeyEntry` values (name, encoding, child
+offset), then rewrite the parent's list as one flat list. The tag is
+preserved — `lf` stays `lf` and `lh` stays `lh` — and every hash is
+recomputed from the entry's stored name with that tag's own convention,
+so a list can never mix the two and a pre-existing `lh` list carrying
+`lf` words is repaired by the next rewrite. An `ri` root is converted
+to a flat `lf` list: regf accepts any of the four tags, and a flat list
+needs no index cells, so the replacement is allocated, the parent is
+repointed, and then every index cell the flattening passed through is
+freed. Freed rather than orphaned matters because the hive writer
+tracks cell sizes; an unreachable allocated `ri` cell is a leak that
+`check_bins` cannot detect and that no future rewrite would reclaim.
+
+Lookup and sorting share one comparator. `name_cmp` compares stored
+names case-insensitively, code unit by code unit, without allocating,
+across both storage forms (latin-1 bytes and UTF-16LE pairs), and
+`name_matches` is now a thin `name_cmp(...).is_eq()` with an unchanged
+signature. `sort_entries` uses the same comparison so the order a
+rewrite produces is exactly the order a lookup expects, with raw bytes,
+encoding flag and child offset as deterministic tiebreaks between names
+that fold together.
+
+Hostile hives fail closed. The walk refuses a list cell reached twice
+(a cycle, or a shared sub-tree that would double-count the parent's
+subkeys), refuses nesting deeper than `LIST_MAX_DEPTH` (16) and more
+than `LIST_MAX_LEAVES` (1 048 576) leaves, and refuses an `ri` entry
+whose target tag is not one of `lf`/`lh`/`li`/`ri`. `lk` cells are
+deliberately not accepted: they are a legal regf tag but they point at
+`nk` cells through a different layout, and this reader has no reason to
+trust one. All refusals are `CoreError::invalid`, so a corrupt hive
+produces an error instead of a hang, a stack overflow or a partial
+write.
+
+Honest limits: the case fold is ASCII-only (`a`..=`z`), so `É` and `é`
+remain distinct names and a non-ASCII `lh` hash can disagree with
+Windows' OS upcase table; every name furus writes is ASCII, and hashes
+are never used to *find* a key here (`find_child` compares names).
+Also, no Windows-produced `ri`/`lh` hive was available as a reference:
+all coverage is synthetic, built in tests from `two_bin_hive` by
+`alloc_list`, `alloc_index`, `make_two_level_ri` and `widen_name`. The
+`lh` hash is checked against an independent reference loop in the test,
+not against a captured Windows value. Full details are in
+`docs/handoffs/HANDOFF-S40-slice-5.md`.
