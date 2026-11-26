@@ -35,7 +35,14 @@
 //!   of [`AlignedBuf::ALIGN`], the slice drawn from an
 //!   [`AlignedBuf`]. Misaligned calls are rejected with an
 //!   `unaligned O_DIRECT ...` error instead of being silently copied
-//!   around; there is no hidden bounce buffer.
+//!   around; the adapter supplies the one bounce buffer (see
+//!   [`AlignedBuf::io_buffer`]) and this layer never hides one.
+//! * The final partial block is the sole exception to the 4096 length
+//!   rule. A 512e device's extent need not be a 4096 multiple, so
+//!   [`Sink::read_tail_at`] and [`Sink::write_tail_at`] cross that
+//!   conservative gate with a sector-multiple window drawn from an
+//!   [`AlignedBuf`]; they keep the bounds check and add a logical
+//!   sector alignment check. No other request may use them.
 //! * `discard` is best effort, matching the kernel's own definition: a
 //!   device that cannot deallocate simply keeps the data while the
 //!   call reports [`Ok`]. `zero_range` is not best effort — a missing
@@ -110,6 +117,24 @@ impl AlignedBuf {
     /// Default capacity handed out by [`AlignedBuf::new`]; also the
     /// piece size of the manual zero fallback (`FALLBACK_CHUNK`).
     pub const DEFAULT_LEN: usize = 4 * 1024 * 1024;
+
+    /// The writer's canonical O_DIRECT I/O buffer: 256 KiB = 64 ×
+    /// [`AlignedBuf::ALIGN`]. Image writes are chunked at 256 KiB in
+    /// `furus-core`, so one aligned buffer of exactly that size can be
+    /// handed to a direct sink without the kernel ever seeing a short
+    /// (non-block-multiple) request. The alignment is mandatory: a
+    /// direct fd rejects an unaligned address at the syscall, long
+    /// after this crate has claimed the device.
+    pub const IO_BUFFER_LEN: usize = 256 * 1024;
+
+    /// A [`AlignedBuf::IO_BUFFER_LEN`]-byte aligned buffer for bulk
+    /// direct I/O. Built from the same over-allocated `Vec` as every
+    /// other [`AlignedBuf`], so it needs no unsafe allocator and the
+    /// owning vector frees the real allocation.
+    #[must_use]
+    pub fn io_buffer() -> Self {
+        Self::with_len(Self::IO_BUFFER_LEN)
+    }
 
     /// A [`AlignedBuf::DEFAULT_LEN`]-byte aligned buffer.
     #[must_use]
@@ -534,6 +559,27 @@ pub trait Sink {
     /// Write all of `buf` at `offset`, or report why not.
     fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<()>;
 
+    /// Positional read of the device's **final partial block**: the
+    /// one window whose length cannot be a multiple of
+    /// [`AlignedBuf::ALIGN`] because the device ends inside a block.
+    /// The kernel's real O_DIRECT rule is the *logical sector size*
+    /// (512 on a 512e disk), not this crate's conservative 4096
+    /// window, so a sector-multiple tail from an
+    /// [`AlignedBuf`](AlignedBuf) window is a legal direct request.
+    /// The default is the ordinary read for every sink that has no
+    /// alignment gate; a direct sink overrides it to drop only that
+    /// gate, keeping bounds checks intact.
+    fn read_tail_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_at(offset, buf)
+    }
+
+    /// The write twin of [`Sink::read_tail_at`]: same bounds checks,
+    /// no conservative 4096 length gate, for the final partial block
+    /// only. Buffers still come from an [`AlignedBuf`] window.
+    fn write_tail_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.write_all_at(offset, buf)
+    }
+
     /// Write `buf` at `offset` in `chunk`-sized pieces, giving the
     /// caller the chance to abort between pieces: cancellation returns
     /// `Ok` with the bytes written so far — a whole number of pieces,
@@ -627,6 +673,24 @@ impl FileStore {
         read_full(&self.file, offset, buf).map_err(|error| {
             map_short_read(offset, error, |error| CoreError::io(&self.path, error))
         })
+    }
+
+    /// Tail read: bounds-checked like [`FileStore::read_at`], but
+    /// deliberately without the conservative 4096-byte gate — the
+    /// adapter only calls it for the device's final partial block,
+    /// whose length is a multiple of the logical sector size and
+    /// whose buffer still comes from an [`AlignedBuf`] window.
+    fn read_tail_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_window(offset, buf.len() as u64, self.size(), "read")?;
+        read_full(&self.file, offset, buf).map_err(|error| {
+            map_short_read(offset, error, |error| CoreError::io(&self.path, error))
+        })
+    }
+
+    /// Tail write, the twin of [`FileStore::read_tail_at`].
+    fn write_tail_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        check_window(offset, buf.len() as u64, self.size(), "write")?;
+        write_full(&self.file, offset, buf).map_err(|error| CoreError::io(&self.path, error))
     }
 
     /// Exact positional write over the whole buffer.
@@ -831,6 +895,21 @@ impl BlockDevice {
     pub fn physical_sector_size(&self) -> u32 {
         self.physical
     }
+
+    /// The final partial block is the only window allowed past the
+    /// conservative 4096 gate: its offset and length must still be
+    /// multiples of the logical sector size the kernel actually
+    /// enforces. A tail that is not sector-aligned is refused here
+    /// rather than handed to a direct fd for an `EINVAL` surprise.
+    fn check_tail(&self, offset: u64, len: usize, verb: &str) -> Result<()> {
+        let sector = u64::from(self.logical);
+        if !offset.is_multiple_of(sector) || !(len as u64).is_multiple_of(sector) {
+            return Err(CoreError::invalid(format!(
+                "unaligned O_DIRECT tail {verb}: offset {offset}, length {len}, logical sector {sector}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Sink for BlockDevice {
@@ -848,6 +927,16 @@ impl Sink for BlockDevice {
 
     fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         self.store.write_all_at(offset, buf)
+    }
+
+    fn read_tail_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.check_tail(offset, buf.len(), "read")?;
+        self.store.read_tail_at(offset, buf)
+    }
+
+    fn write_tail_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.check_tail(offset, buf.len(), "write")?;
+        self.store.write_tail_at(offset, buf)
     }
 
     fn write_all_at_cancellable(
@@ -1136,12 +1225,19 @@ mod tests {
     /// the alignment rule rather than the window checks (the store
     /// re-stats regular files live).
     fn direct_block_device(scratch: &tempfile::NamedTempFile) -> BlockDevice {
-        scratch.as_file().set_len(8192).expect("size scratch file");
+        direct_block_device_of_size(scratch, 8192)
+    }
+
+    /// The same hand-built direct sink with a declared extent that is
+    /// *not* a 4096 multiple: its final 512 bytes are the partial tail
+    /// the bounce must preserve without writing past the device end.
+    fn direct_block_device_of_size(scratch: &tempfile::NamedTempFile, size: u64) -> BlockDevice {
+        scratch.as_file().set_len(size).expect("size scratch file");
         BlockDevice {
             store: FileStore {
                 file: scratch.reopen().expect("reopen scratch file"),
                 path: scratch.path().to_path_buf(),
-                size: 8192,
+                size,
                 direct: true,
                 // A scratch regular file: live re-stat, like `open`
                 // would record for it.
@@ -1208,6 +1304,66 @@ mod tests {
             "even the empty buffer is aligned-safe"
         );
         assert_eq!(empty.as_mut_slice().len(), 0);
+    }
+
+    #[test]
+    fn io_buffer_is_4096_aligned_and_exactly_256_kib() {
+        assert_eq!(AlignedBuf::IO_BUFFER_LEN, 256 * 1024);
+        assert_eq!(
+            AlignedBuf::IO_BUFFER_LEN % AlignedBuf::ALIGN,
+            0,
+            "256 KiB is a whole number of 4096-byte blocks"
+        );
+        let buf = AlignedBuf::io_buffer();
+        assert_eq!(buf.len(), AlignedBuf::IO_BUFFER_LEN, "exact capacity");
+        assert_eq!(
+            buf.as_ptr() as usize % AlignedBuf::ALIGN,
+            0,
+            "the allocation starts on a 4096-byte boundary"
+        );
+        // The final 512-byte sector of the window is still sector
+        // aligned — that is the address a tail write hands the kernel.
+        let tail = &buf.as_slice()[AlignedBuf::IO_BUFFER_LEN - 512..];
+        assert_eq!(
+            tail.as_ptr() as usize % 512,
+            0,
+            "the tail sector is aligned to the device's logical sector"
+        );
+    }
+
+    #[test]
+    fn direct_tail_path_writes_only_the_valid_sector_multiple_window() {
+        let scratch = tempfile::NamedTempFile::new().expect("scratch file");
+        let size = 8192 + 512; // a 512e disk whose last block is partial
+        let dev = direct_block_device_of_size(&scratch, size);
+
+        let mut buf = AlignedBuf::io_buffer();
+        buf.as_mut_slice().fill(0x5A);
+        let tail = &buf.as_slice()[AlignedBuf::IO_BUFFER_LEN - 512..];
+
+        // The ordinary direct path still refuses the short request;
+        // only the explicit tail capability crosses that gate.
+        dev.write_all_at(8192, tail)
+            .expect_err("the 4096 length gate still refuses a 512-byte write");
+
+        dev.write_tail_at(8192, tail).expect("tail write lands");
+        let mut back = AlignedBuf::io_buffer();
+        let read_tail = &mut back.as_mut_slice()[AlignedBuf::IO_BUFFER_LEN - 512..];
+        dev.read_tail_at(8192, read_tail).expect("tail read lands");
+        assert_eq!(read_tail, &[0x5Au8; 512], "the tail bytes survive");
+        assert_eq!(dev.size(), size, "the device did not grow");
+
+        // A tail that is not a whole sector is refused before the fd,
+        // and neither is one that runs past the declared extent.
+        let short = &buf.as_slice()[AlignedBuf::IO_BUFFER_LEN - 511..];
+        assert!(
+            dev.write_tail_at(8192, short).is_err(),
+            "an unaligned tail length refuses"
+        );
+        assert!(
+            dev.write_tail_at(8192 + 512, tail).is_err(),
+            "a tail past the device end refuses"
+        );
     }
 
     // ------------------------------------------------------------------

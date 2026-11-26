@@ -170,186 +170,307 @@ fn request_is_aligned(offset: u64, ptr: usize, len: usize) -> bool {
         && (len as u64).is_multiple_of(BOUNCE_ALIGN_U64)
 }
 
-/// Write `buf` at `offset` through whole aligned blocks, using `bounce`
-/// (exactly one [`AlignedBuf::ALIGN`] byte) as the kernel-facing
-/// window. Fully covered blocks copy straight in; edge blocks
-/// read-modify-write so neighbouring bytes survive. The caller window
-/// must already be validated (non-empty, `offset + len` inside the
-/// sink); invalid windows never reach here — the wrappers delegate
-/// those to the sink for its canonical message.
+/// Reject a bounce buffer that cannot back an aligned kernel request:
+/// its data window must be non-empty and a whole number of
+/// [`AlignedBuf::ALIGN`] blocks. Both the 4096-byte metadata window
+/// and the 256 KiB bulk window satisfy this.
+fn check_bounce(bounce: &AlignedBuf) -> Result<()> {
+    if bounce.is_empty() || !bounce.len().is_multiple_of(AlignedBuf::ALIGN) {
+        return Err(CoreError::invalid(format!(
+            "bounce buffer has {} bytes, needs a non-empty multiple of {}",
+            bounce.len(),
+            AlignedBuf::ALIGN
+        )));
+    }
+    Ok(())
+}
+
+/// A device byte count adapted to `usize` for a slice index, with the
+/// value and what it means named on refusal (never a wrap).
+fn as_usize(value: u64, what: &str) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| CoreError::invalid(format!("{what} {value} does not fit usize")))
+}
+
+/// Write `buf` at `offset` through aligned blocks drawn from `bounce`.
+///
+/// Interior blocks covered end to end copy straight in. Edge blocks
+/// read-modify-write so neighbouring bytes survive. The final block
+/// is **clamped to `sink.size()`**: a device whose extent ends inside
+/// a block has a partial tail, which reads and writes through
+/// [`Sink::read_tail_at`]/[`Sink::write_tail_at`] with only the valid
+/// bytes — never a full block past the device end. The caller window
+/// has already been validated as non-empty and in bounds; invalid
+/// windows go to the sink for its canonical message.
 fn bounce_write_range<S: Sink>(
     sink: &S,
     bounce: &mut AlignedBuf,
     offset: u64,
     buf: &[u8],
 ) -> Result<()> {
-    if bounce.len() != AlignedBuf::ALIGN {
-        return Err(CoreError::invalid(format!(
-            "bounce buffer has {} bytes, needs {}",
-            bounce.len(),
-            AlignedBuf::ALIGN
-        )));
-    }
+    check_bounce(bounce)?;
     if buf.is_empty() {
         return Ok(());
     }
+    let block_size = bounce.len() as u64;
+    let size = sink.size();
     let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
         CoreError::invalid(format!(
             "bounce write of {} bytes at offset {offset} overflows",
             buf.len()
         ))
     })?;
-    let mut block_start = offset / BOUNCE_ALIGN_U64 * BOUNCE_ALIGN_U64;
+    if end > size {
+        return Err(CoreError::invalid(format!(
+            "bounce write [{offset}, {end}) does not fit the {size} byte sink"
+        )));
+    }
+    let mut block_start = offset / block_size * block_size;
     while block_start < end {
-        let block_end = block_start.checked_add(BOUNCE_ALIGN_U64).ok_or_else(|| {
+        let next = block_start.checked_add(block_size).ok_or_else(|| {
             CoreError::invalid(format!("bounce block at offset {block_start} overflows"))
         })?;
-        let ov_start = if block_start > offset {
-            block_start
-        } else {
-            offset
-        };
-        let ov_end = if block_end < end { block_end } else { end };
+        let is_tail = next > size;
+        let block_end = if is_tail { size } else { next };
+        if block_end <= block_start {
+            return Err(CoreError::invalid(format!(
+                "bounce block at offset {block_start} has no room before the device end {size}"
+            )));
+        }
+        let ov_start = block_start.max(offset);
+        let ov_end = block_end.min(end);
         if ov_start >= ov_end {
             return Err(CoreError::invalid(format!(
                 "bounce block at offset {block_start} misses the write window at offset {offset}"
             )));
         }
-        let caller_start = usize::try_from(ov_start - offset).map_err(|_| {
-            CoreError::invalid(format!("bounce write offset {ov_start} does not fit usize"))
-        })?;
-        let caller_len = usize::try_from(ov_end - ov_start).map_err(|_| {
-            CoreError::invalid(format!(
-                "bounce write length for block at offset {block_start} does not fit usize"
-            ))
-        })?;
-        let bounce_start = usize::try_from(ov_start - block_start).map_err(|_| {
-            CoreError::invalid(format!("bounce block offset {ov_start} does not fit usize"))
-        })?;
+        let window_len = as_usize(block_end - block_start, "bounce block window")?;
+        let in_block = as_usize(ov_start - block_start, "bounce block offset")?;
+        let caller_start = as_usize(ov_start - offset, "bounce caller offset")?;
+        let caller_len = as_usize(ov_end - ov_start, "bounce caller length")?;
         let caller_end = caller_start.checked_add(caller_len).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bounce write window at offset {offset} overflows usize"
             ))
         })?;
-        let bounce_end = bounce_start.checked_add(caller_len).ok_or_else(|| {
+        let in_block_end = in_block.checked_add(caller_len).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bounce block window at offset {block_start} overflows usize"
             ))
         })?;
-        if ov_start == block_start && ov_end == block_end {
+        let full = !is_tail && in_block == 0 && caller_len == window_len;
+        let window = bounce.as_mut_slice().get_mut(..window_len).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "bounce block at offset {block_start} runs past the bounce buffer"
+            ))
+        })?;
+        if full {
             let src = buf.get(caller_start..caller_end).ok_or_else(|| {
                 CoreError::invalid(format!(
                     "bounce write window at offset {offset} runs past the caller buffer"
                 ))
             })?;
-            let dst = bounce.as_mut_slice().get_mut(..caller_len).ok_or_else(|| {
+            window.copy_from_slice(src);
+            sink.write_all_at(block_start, &window[..window_len])?;
+        } else {
+            // Read the whole valid window first: every byte outside
+            // the caller's overlap is then real device data, not an
+            // uninitialised remainder of the bounce buffer.
+            if is_tail {
+                sink.read_tail_at(block_start, &mut window[..])?;
+            } else {
+                sink.read_at(block_start, &mut window[..])?;
+            }
+            let src = buf.get(caller_start..caller_end).ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "bounce write window at offset {offset} runs past the caller buffer"
+                ))
+            })?;
+            let dst = window.get_mut(in_block..in_block_end).ok_or_else(|| {
                 CoreError::invalid(format!(
                     "bounce block at offset {block_start} runs past the bounce buffer"
                 ))
             })?;
             dst.copy_from_slice(src);
-            sink.write_all_at(block_start, bounce.as_slice())?;
-        } else {
-            sink.read_at(block_start, bounce.as_mut_slice())?;
-            let src = buf.get(caller_start..caller_end).ok_or_else(|| {
-                CoreError::invalid(format!(
-                    "bounce write window at offset {offset} runs past the caller buffer"
-                ))
-            })?;
-            let dst = bounce
-                .as_mut_slice()
-                .get_mut(bounce_start..bounce_end)
-                .ok_or_else(|| {
-                    CoreError::invalid(format!(
-                        "bounce block at offset {block_start} runs past the bounce buffer"
-                    ))
-                })?;
-            dst.copy_from_slice(src);
-            sink.write_all_at(block_start, bounce.as_slice())?;
+            if is_tail {
+                sink.write_tail_at(block_start, &window[..window_len])?;
+            } else {
+                sink.write_all_at(block_start, &window[..window_len])?;
+            }
         }
         block_start = block_end;
     }
     Ok(())
 }
 
-/// Read `buf.len()` bytes at `offset` through whole aligned blocks,
+/// Read `buf.len()` bytes at `offset` through aligned blocks,
 /// using `bounce` as the kernel-facing window and copying only the
-/// requested overlap out. The caller window must already be validated
-/// like [`bounce_write_range`] — invalid windows never reach here.
+/// requested overlap out. The final block is clamped to the device
+/// end and read through [`Sink::read_tail_at`], so a partial tail is
+/// returned without asking the kernel for a full block past EOF.
 fn bounce_read_range<S: Sink>(
     sink: &S,
     bounce: &mut AlignedBuf,
     offset: u64,
     buf: &mut [u8],
 ) -> Result<()> {
-    if bounce.len() != AlignedBuf::ALIGN {
-        return Err(CoreError::invalid(format!(
-            "bounce buffer has {} bytes, needs {}",
-            bounce.len(),
-            AlignedBuf::ALIGN
-        )));
-    }
+    check_bounce(bounce)?;
     if buf.is_empty() {
         return Ok(());
     }
+    let block_size = bounce.len() as u64;
+    let size = sink.size();
     let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
         CoreError::invalid(format!(
             "bounce read of {} bytes at offset {offset} overflows",
             buf.len()
         ))
     })?;
-    let mut block_start = offset / BOUNCE_ALIGN_U64 * BOUNCE_ALIGN_U64;
+    if end > size {
+        return Err(CoreError::invalid(format!(
+            "bounce read [{offset}, {end}) does not fit the {size} byte sink"
+        )));
+    }
+    let mut block_start = offset / block_size * block_size;
     while block_start < end {
-        let block_end = block_start.checked_add(BOUNCE_ALIGN_U64).ok_or_else(|| {
+        let next = block_start.checked_add(block_size).ok_or_else(|| {
             CoreError::invalid(format!("bounce block at offset {block_start} overflows"))
         })?;
-        let ov_start = if block_start > offset {
-            block_start
-        } else {
-            offset
-        };
-        let ov_end = if block_end < end { block_end } else { end };
+        let is_tail = next > size;
+        let block_end = if is_tail { size } else { next };
+        if block_end <= block_start {
+            return Err(CoreError::invalid(format!(
+                "bounce block at offset {block_start} has no room before the device end {size}"
+            )));
+        }
+        let ov_start = block_start.max(offset);
+        let ov_end = block_end.min(end);
         if ov_start >= ov_end {
             return Err(CoreError::invalid(format!(
                 "bounce block at offset {block_start} misses the read window at offset {offset}"
             )));
         }
-        let caller_start = usize::try_from(ov_start - offset).map_err(|_| {
-            CoreError::invalid(format!("bounce read offset {ov_start} does not fit usize"))
-        })?;
-        let caller_len = usize::try_from(ov_end - ov_start).map_err(|_| {
-            CoreError::invalid(format!(
-                "bounce read length for block at offset {block_start} does not fit usize"
-            ))
-        })?;
-        let bounce_start = usize::try_from(ov_start - block_start).map_err(|_| {
-            CoreError::invalid(format!("bounce block offset {ov_start} does not fit usize"))
-        })?;
+        let window_len = as_usize(block_end - block_start, "bounce block window")?;
+        let in_block = as_usize(ov_start - block_start, "bounce block offset")?;
+        let caller_start = as_usize(ov_start - offset, "bounce caller offset")?;
+        let caller_len = as_usize(ov_end - ov_start, "bounce caller length")?;
         let caller_end = caller_start.checked_add(caller_len).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bounce read window at offset {offset} overflows usize"
             ))
         })?;
-        let bounce_end = bounce_start.checked_add(caller_len).ok_or_else(|| {
+        let in_block_end = in_block.checked_add(caller_len).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bounce block window at offset {block_start} overflows usize"
             ))
         })?;
-        sink.read_at(block_start, bounce.as_mut_slice())?;
-        let src = bounce
-            .as_slice()
-            .get(bounce_start..bounce_end)
-            .ok_or_else(|| {
-                CoreError::invalid(format!(
-                    "bounce block at offset {block_start} runs past the bounce buffer"
-                ))
-            })?;
+        let window = bounce.as_mut_slice().get_mut(..window_len).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "bounce block at offset {block_start} runs past the bounce buffer"
+            ))
+        })?;
+        if is_tail {
+            sink.read_tail_at(block_start, &mut window[..])?;
+        } else {
+            sink.read_at(block_start, &mut window[..])?;
+        }
+        let src = window.get(in_block..in_block_end).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "bounce block at offset {block_start} runs past the bounce buffer"
+            ))
+        })?;
         let dst = buf.get_mut(caller_start..caller_end).ok_or_else(|| {
             CoreError::invalid(format!(
                 "bounce read window at offset {offset} runs past the caller buffer"
             ))
         })?;
         dst.copy_from_slice(src);
+        block_start = block_end;
+    }
+    Ok(())
+}
+
+/// Zero `[offset, offset + len)` through whole aligned blocks, using
+/// `bounce` as the kernel-facing window. Interior blocks get all
+/// zeroes; edge blocks and the final partial block read the valid
+/// window first so bytes outside the requested range survive, then
+/// write only that range back. No uninitialised bounce bytes and no
+/// write past the device end can reach the kernel.
+fn bounce_zero_range<S: Sink>(
+    sink: &S,
+    bounce: &mut AlignedBuf,
+    offset: u64,
+    len: u64,
+) -> Result<()> {
+    check_bounce(bounce)?;
+    if len == 0 {
+        return Ok(());
+    }
+    let block_size = bounce.len() as u64;
+    let size = sink.size();
+    let end = offset.checked_add(len).ok_or_else(|| {
+        CoreError::invalid(format!(
+            "bounce zero of {len} bytes at offset {offset} overflows"
+        ))
+    })?;
+    if end > size {
+        return Err(CoreError::invalid(format!(
+            "bounce zero [{offset}, {end}) does not fit the {size} byte sink"
+        )));
+    }
+    let mut block_start = offset / block_size * block_size;
+    while block_start < end {
+        let next = block_start.checked_add(block_size).ok_or_else(|| {
+            CoreError::invalid(format!("bounce block at offset {block_start} overflows"))
+        })?;
+        let is_tail = next > size;
+        let block_end = if is_tail { size } else { next };
+        if block_end <= block_start {
+            return Err(CoreError::invalid(format!(
+                "bounce block at offset {block_start} has no room before the device end {size}"
+            )));
+        }
+        let ov_start = block_start.max(offset);
+        let ov_end = block_end.min(end);
+        if ov_start >= ov_end {
+            return Err(CoreError::invalid(format!(
+                "bounce block at offset {block_start} misses the zero window at offset {offset}"
+            )));
+        }
+        let window_len = as_usize(block_end - block_start, "bounce block window")?;
+        let in_block = as_usize(ov_start - block_start, "bounce block offset")?;
+        let zero_len = as_usize(ov_end - ov_start, "bounce zero length")?;
+        let in_block_end = in_block.checked_add(zero_len).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "bounce block window at offset {block_start} overflows usize"
+            ))
+        })?;
+        let full = !is_tail && in_block == 0 && zero_len == window_len;
+        let window = bounce.as_mut_slice().get_mut(..window_len).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "bounce block at offset {block_start} runs past the bounce buffer"
+            ))
+        })?;
+        if full {
+            window.fill(0);
+        } else {
+            if is_tail {
+                sink.read_tail_at(block_start, &mut window[..])?;
+            } else {
+                sink.read_at(block_start, &mut window[..])?;
+            }
+            let zero = window.get_mut(in_block..in_block_end).ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "bounce block at offset {block_start} runs past the bounce buffer"
+                ))
+            })?;
+            zero.fill(0);
+        }
+        if is_tail {
+            sink.write_tail_at(block_start, &window[..window_len])?;
+        } else {
+            sink.write_all_at(block_start, &window[..window_len])?;
+        }
         block_start = block_end;
     }
     Ok(())
@@ -408,6 +529,9 @@ fn direct_read_at<S: Sink>(sink: &S, offset: u64, buf: &mut [u8]) -> Result<()> 
 /// already aligned (the sink keeps its own chunk and cancellation
 /// semantics), otherwise one bounce per caller chunk so cancellation
 /// still stops on whole-chunk boundaries with whole-chunk counts.
+/// The bounce is the writer's canonical 256 KiB aligned I/O buffer:
+/// a whole chunk then crosses to the kernel in one aligned request
+/// instead of being chopped into 4096-byte read-modify-writes.
 fn direct_write_cancellable<S: Sink>(
     sink: &S,
     offset: u64,
@@ -434,7 +558,7 @@ fn direct_write_cancellable<S: Sink>(
     if request_is_aligned(offset, buf.as_ptr() as usize, buf.len()) {
         return sink.write_all_at_cancellable(offset, buf, chunk, cancelled);
     }
-    let mut bounce = AlignedBuf::with_len(AlignedBuf::ALIGN);
+    let mut bounce = AlignedBuf::io_buffer();
     let total = buf.len();
     let mut done: usize = 0;
     while done < total {
@@ -505,11 +629,27 @@ impl<S: Sink> Target for SinkTarget<S> {
     }
 
     fn zero_range(&self, offset: u64, len: u64, _cancelled: &dyn Fn() -> bool) -> Result<()> {
-        // Dropped deliberately: zeroing is one fast `BLKZEROOUT`
-        // ioctl (or the sink's own fallback), so there is no chunk
-        // loop to consult the probe in — run-level cancellation
-        // happens between windows at the call sites instead.
-        self.sink.zero_range(offset, len)
+        // Cancellation is dropped deliberately: zeroing is one fast
+        // `BLKZEROOUT` ioctl (or a bounced window here), so there is
+        // no chunk loop to consult the probe in — run-level
+        // cancellation happens between windows at the call sites.
+        if !self.sink.is_direct() || len == 0 {
+            return self.sink.zero_range(offset, len);
+        }
+        let end = match offset.checked_add(len) {
+            Some(end) => end,
+            None => return self.sink.zero_range(offset, len),
+        };
+        if end > self.sink.size() {
+            return self.sink.zero_range(offset, len);
+        }
+        // A direct fd cannot accept an arbitrary hole length: it
+        // must see whole aligned blocks, with only the final partial
+        // block shortened to the device end. The 256 KiB buffer is
+        // zero-filled per block and the edge read-modify-write keeps
+        // every byte outside the requested window intact.
+        let mut bounce = AlignedBuf::io_buffer();
+        bounce_zero_range(&*self.sink, &mut bounce, offset, len)
     }
 
     fn discard(&self, offset: u64, len: u64) -> Result<()> {
@@ -1053,6 +1193,76 @@ impl DeviceOpener {
             opens: AtomicUsize::new(0),
         })))
     }
+
+    /// The exact writable data range of this opener's device: one
+    /// `(byte offset, byte length)` window for the data partition.
+    ///
+    /// This is the geometry query the S40 audit's "`data_ranges`
+    /// missing or wrong" finding is about. It is deliberately an
+    /// **inherent** method, not an [`Opener::data_ranges`] override:
+    /// that trait method's `path` names the *image file*, and
+    /// `furus_core::pipeline::write::raw::check_ranges` validates the
+    /// answer against `plan.image.size_bytes`. Returning device
+    /// partition windows there would zero the wrong bytes or refuse
+    /// every valid image. The trait impl below therefore delegates to
+    /// [`data_ranges_of_file`], while callers wanting device geometry
+    /// use this method. Do not "fix" the trait impl to return these
+    /// ranges — that reintroduces the audit's bug.
+    pub fn writable_data_ranges(&self) -> Result<Vec<(u64, u64)>> {
+        let Backend::Device { size, logical, .. } = &self.0.backend else {
+            return Err(CoreError::invalid(
+                "device opener lost its device backend".to_string(),
+            ));
+        };
+        device_data_ranges(self.0.layout, self.0.table, *logical, *size)
+    }
+}
+
+/// The exact writable data windows of a device for `layout` on `table`
+/// with `sector_size`-byte sectors and `size_bytes` bytes: the same
+/// byte-unit `(offset, len)` shape the
+/// [`Opener::data_ranges`](furus_core::pipeline::Opener::data_ranges)
+/// trait documents.
+///
+/// The window comes straight from [`data_window`] — the planner call
+/// the stamper uses and [`Shared::partition_volume`] formats — so the
+/// MBR/GPT reserved areas and the layout's ESP/MSR windows are
+/// excluded by construction, never recomputed here (an off-by-one in
+/// a hand-written reserved-area formula is exactly the audit bug).
+/// The resulting byte window is re-checked against the device extent
+/// with checked arithmetic: `size_bytes == 0` has no writable data,
+/// an unplannable geometry refuses, and a window that overflows or
+/// runs past the device is refused rather than returned as a
+/// whole-device range.
+pub(crate) fn device_data_ranges(
+    layout: LayoutKind,
+    table: TableKind,
+    sector_size: u32,
+    size_bytes: u64,
+) -> Result<Vec<(u64, u64)>> {
+    if size_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let (offset, len) = data_window(layout, table, sector_size, size_bytes)?;
+    if len == 0 {
+        return Err(CoreError::invalid(format!(
+            "the {} layout planned a zero-length data window on the {size_bytes} byte device",
+            layout.label()
+        )));
+    }
+    let end = offset.checked_add(len).ok_or_else(|| {
+        CoreError::invalid(format!(
+            "the {} layout's data window [{offset}, ...) overflows on the {size_bytes} byte device",
+            layout.label()
+        ))
+    })?;
+    if end > size_bytes {
+        return Err(CoreError::invalid(format!(
+            "the {} layout's data window [{offset}, {end}) does not fit the {size_bytes} byte device",
+            layout.label()
+        )));
+    }
+    Ok(vec![(offset, len)])
 }
 
 impl Opener for DeviceOpener {
@@ -1062,6 +1272,16 @@ impl Opener for DeviceOpener {
 
     fn partition(&self) -> Result<Box<dyn Volume>> {
         self.0.partition_volume()
+    }
+
+    fn data_ranges(&self, path: &Path) -> Result<Option<Vec<(u64, u64)>>> {
+        // `path` is the IMAGE file, not this device: the write step
+        // validates the answer against `plan.image.size_bytes`. A
+        // real-device opener must answer the image's hole map exactly
+        // as the file seam does. Device geometry is the separate
+        // inherent `DeviceOpener::writable_data_ranges` above — never
+        // return that window from this trait method.
+        data_ranges_of_file(path)
     }
 
     fn partition_path(&self) -> Result<PathBuf> {
@@ -1557,6 +1777,20 @@ mod tests {
             }
             Ok(())
         }
+
+        /// The tail is a real 512e device's exception: sector-aligned
+        /// geometry and a sector-aligned address from an
+        /// [`AlignedBuf`] window are legal even though the length is
+        /// shorter than `AlignedBuf::ALIGN`. Bounds stay checked.
+        fn check_tail(&self, offset: u64, len: usize, verb: &str) -> Result<()> {
+            self.check_window(offset, len as u64, verb)?;
+            if !offset.is_multiple_of(512) || !(len as u64).is_multiple_of(512) {
+                return Err(CoreError::invalid(format!(
+                    "unaligned O_DIRECT tail {verb}: offset {offset}, length {len}"
+                )));
+            }
+            Ok(())
+        }
     }
 
     impl Sink for DirectRamSink {
@@ -1586,6 +1820,28 @@ mod tests {
         fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
             self.check_window(offset, buf.len() as u64, "write")?;
             self.check_direct(offset, buf.as_ptr() as usize, buf.len(), "write")?;
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let base = offset as usize;
+            store[base..base + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn read_tail_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.check_tail(offset, buf.len(), "read")?;
+            let store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let base = offset as usize;
+            buf.copy_from_slice(&store[base..base + buf.len()]);
+            Ok(())
+        }
+
+        fn write_tail_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+            self.check_tail(offset, buf.len(), "write")?;
             let mut store = self
                 .store
                 .lock()
@@ -1625,7 +1881,17 @@ mod tests {
             Ok(done as u64)
         }
 
-        fn zero_range(&self, _offset: u64, _len: u64) -> Result<()> {
+        fn zero_range(&self, offset: u64, len: u64) -> Result<()> {
+            self.check_window(offset, len, "zero")?;
+            if len == 0 {
+                return Err(CoreError::invalid("cannot zero a zero-length window"));
+            }
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let base = offset as usize;
+            store[base..base + len as usize].fill(0);
             Ok(())
         }
 
@@ -1717,6 +1983,165 @@ mod tests {
             image[1024..].iter().all(|&byte| byte == 0),
             "nothing past the two sectors was touched"
         );
+    }
+
+    /// Seed a direct RAM fixture with a known pattern so an
+    /// accidental overwrite outside the requested window is visible.
+    fn seed_direct(sink: &DirectRamSink, byte: u8) -> Vec<u8> {
+        let mut store = sink
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (index, slot) in store.iter_mut().enumerate() {
+            *slot = byte.wrapping_add((index % 251) as u8);
+        }
+        store.clone()
+    }
+
+    #[test]
+    fn direct_target_handles_aligned_and_partial_tail_lengths() {
+        // A 512e device whose extent may end inside a 4096 block.
+        // Every case writes an unaligned caller slice (a plain `Vec`,
+        // so the fast path is impossible) and must land exactly those
+        // bytes without growing the device or disturbing its neighbours.
+        let aligned = 3 * AlignedBuf::ALIGN;
+        let cases = [
+            (aligned, 0u64, aligned),                           // aligned total length
+            (aligned + 512, aligned as u64, 512),               // the partial final block
+            (aligned + 512, (aligned - 256) as u64, 256 + 512), // straddles into the tail
+        ];
+        for (size, offset, len) in cases {
+            let sink = Arc::new(DirectRamSink::new(size));
+            let target = SinkTarget::new(Arc::clone(&sink), 512);
+            let seed = seed_direct(&sink, 0x11);
+            let payload: Vec<u8> = (0..len).map(|index| (index % 97 + 1) as u8).collect();
+            let at = offset as usize;
+
+            target
+                .write_all_at(offset, &payload)
+                .unwrap_or_else(|error| panic!("size {size} write {offset}+{len}: {error}"));
+            let image = sink.snapshot();
+            assert_eq!(image.len(), size, "the device did not grow");
+            assert_eq!(
+                &image[at..at + len],
+                &payload[..],
+                "every caller byte landed"
+            );
+            assert_eq!(
+                &image[..at],
+                &seed[..at],
+                "nothing before the window changed"
+            );
+            assert_eq!(
+                &image[at + len..],
+                &seed[at + len..],
+                "nothing after the window changed"
+            );
+
+            // The read bounces the other way into another unaligned
+            // caller buffer and returns exactly the written bytes.
+            let mut backing = vec![0u8; len + 1];
+            let out = &mut backing[1..];
+            target
+                .read_at(offset, out)
+                .unwrap_or_else(|error| panic!("size {size} read {offset}+{len}: {error}"));
+            assert_eq!(out, &payload[..], "the tail reads back exactly");
+        }
+    }
+
+    #[test]
+    fn direct_target_cancellable_write_preserves_the_partial_tail() {
+        // The bulk path uses the 256 KiB aligned window, which is
+        // larger than this fixture: its one block is the whole device,
+        // clamped to the partial tail. The read-modify-write must keep
+        // the untouched sectors byte for byte.
+        let size = 3 * AlignedBuf::ALIGN + 512;
+        let sink = Arc::new(DirectRamSink::new(size));
+        let target = SinkTarget::new(Arc::clone(&sink), 512);
+        let seed = seed_direct(&sink, 0x22);
+
+        let payload = vec![0x5Au8; 512];
+        let done = target
+            .write_all_at_cancellable(size as u64 - 512, &payload, 512, &|| false)
+            .expect("the cancellable bulk write lands");
+        assert_eq!(done, 512, "the full piece counts as written");
+        let image = sink.snapshot();
+        assert_eq!(image.len(), size, "no byte past the device end");
+        assert_eq!(
+            &image[size - 512..],
+            &payload[..],
+            "the tail holds the payload"
+        );
+        assert_eq!(
+            &image[..size - 512],
+            &seed[..size - 512],
+            "the read-modify-write preserved every other byte"
+        );
+    }
+
+    #[test]
+    fn direct_target_zero_range_writes_exactly_the_requested_window() {
+        // Short range inside one block, long range spanning several
+        // 256 KiB buffers plus a partial tail. Both must zero exactly
+        // the requested bytes: no uninitialised bounce remainder and
+        // nothing past the device end.
+        let small_size = 2 * AlignedBuf::ALIGN + 512;
+        let sink = Arc::new(DirectRamSink::new(small_size));
+        let target = SinkTarget::new(Arc::clone(&sink), 512);
+        let seed = seed_direct(&sink, 0x7E);
+
+        target
+            .zero_range(100, 57, &|| false)
+            .expect("short zero lands");
+        let after_short = sink.snapshot();
+        assert_eq!(&after_short[..100], &seed[..100], "before the short window");
+        assert!(
+            after_short[100..157].iter().all(|byte| *byte == 0),
+            "exactly 57 bytes are zero"
+        );
+        assert_eq!(&after_short[157..], &seed[157..], "after the short window");
+
+        let start = AlignedBuf::ALIGN + 100;
+        target
+            .zero_range(start as u64, (small_size - start) as u64, &|| false)
+            .expect("the long zero through the tail lands");
+        let image = sink.snapshot();
+        assert_eq!(
+            &image[..start],
+            &after_short[..start],
+            "the head (including the earlier short window) is untouched"
+        );
+        assert!(
+            image[start..].iter().all(|byte| *byte == 0),
+            "the long window is zero to the device end"
+        );
+        assert_eq!(image.len(), small_size, "the device did not grow");
+
+        // A longer device needs several 256 KiB blocks; the interior
+        // ones are all-zero writes, the last one is a clamped tail.
+        let large_size = 2 * AlignedBuf::IO_BUFFER_LEN + 512;
+        let big = Arc::new(DirectRamSink::new(large_size));
+        let big_target = SinkTarget::new(Arc::clone(&big), 512);
+        let big_seed = seed_direct(&big, 0x3C);
+        big_target
+            .zero_range(100, (large_size - 200) as u64, &|| false)
+            .expect("the multi-buffer zero lands");
+        let image = big.snapshot();
+        assert_eq!(&image[..100], &big_seed[..100], "100 byte head survives");
+        assert!(
+            image[100..large_size - 100].iter().all(|byte| *byte == 0),
+            "the whole requested span is zero"
+        );
+        assert_eq!(
+            &image[large_size - 100..],
+            &big_seed[large_size - 100..],
+            "100 byte tail survives"
+        );
+
+        let error = target
+            .zero_range(0, 0, &|| false)
+            .expect_err("a zero-length window is invalid");
+        assert!(error.to_string().contains("zero-length"), "{error}");
     }
 
     #[test]
@@ -2316,6 +2741,230 @@ mod tests {
             return;
         };
         assert!(ranges.is_empty(), "{ranges:?}");
+    }
+
+    #[test]
+    fn device_data_ranges_are_exact_planner_windows_for_mbr_and_gpt() {
+        // Expected byte windows are spelled out from the planner's
+        // own frame (MBR: one reserved sector then the 1 MiB grid;
+        // GPT: 32 entry sectors at each end plus the same grid), so
+        // an off-by-one or a sector/byte mix-up in the helper cannot
+        // hide behind a second call to `data_window`.
+        const MIB: u64 = 1024 * 1024;
+        type Case = (TableKind, LayoutKind, u32, u64, (u64, u64), u64);
+        let cases: [Case; 6] = [
+            (
+                TableKind::Mbr,
+                LayoutKind::Single,
+                512,
+                64 * MIB,
+                (MIB, 63 * MIB),
+                MIB,
+            ),
+            (
+                TableKind::Mbr,
+                LayoutKind::UefiNtfs,
+                512,
+                64 * MIB,
+                (2 * MIB, 62 * MIB),
+                2 * MIB,
+            ),
+            (
+                TableKind::Gpt,
+                LayoutKind::Single,
+                512,
+                64 * MIB,
+                (MIB, 66_043_392),
+                MIB,
+            ),
+            // 1 MiB grid + 100 MiB ESP + 16 MiB MSR = 117 MiB.
+            (
+                TableKind::Gpt,
+                LayoutKind::WindowsToGo,
+                512,
+                1024 * MIB,
+                (122_683_392, 951_041_536),
+                117 * MIB,
+            ),
+            (
+                TableKind::Mbr,
+                LayoutKind::Persistence,
+                512,
+                512 * MIB,
+                (MIB, 267_386_880),
+                MIB,
+            ),
+            (
+                TableKind::Gpt,
+                LayoutKind::Single,
+                4096,
+                64 * MIB,
+                (MIB, 66_039_808),
+                MIB,
+            ),
+        ];
+        for (table, layout, sector, size, expected, reserved_floor) in cases {
+            let ranges = device_data_ranges(layout, table, sector, size)
+                .unwrap_or_else(|error| panic!("{table:?} {layout:?} {sector}: {error}"));
+            assert_eq!(ranges, vec![expected], "{table:?} {layout:?} {sector}");
+            let (offset, len) = ranges[0];
+            // Byte units, not sector counts: a count would be 2048
+            // here, not 1 MiB.
+            assert_eq!(
+                offset % u64::from(sector),
+                0,
+                "byte offset is sector aligned"
+            );
+            assert_eq!(len % u64::from(sector), 0, "byte length is sector aligned");
+            assert!(
+                offset >= reserved_floor,
+                "{table:?} {layout:?}: reserved/ESP/MSR areas are excluded"
+            );
+            assert!(
+                offset.checked_add(len).is_some_and(|end| end <= size),
+                "{table:?} {layout:?}: the window is inside the device"
+            );
+            if layout == LayoutKind::Persistence {
+                assert!(
+                    offset + len < size,
+                    "the persistence tail is excluded from the data window"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_data_ranges_refuse_zero_size_and_unplannable_or_overflowing_geometry() {
+        // A zero-size device has no writable data, but the query
+        // succeeds with an empty map rather than a whole-device range.
+        assert_eq!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 512, 0)
+                .expect("an empty device has no data"),
+            Vec::new()
+        );
+        // Smaller than one sector: the shared planner refuses.
+        assert!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 512, 256).is_err(),
+            "a sub-sector device is unplannable"
+        );
+        // WindowsToGo has no MBR spelling (no MSR type byte).
+        assert!(
+            device_data_ranges(
+                LayoutKind::WindowsToGo,
+                TableKind::Mbr,
+                512,
+                1024 * 1024 * 1024
+            )
+            .is_err(),
+            "an unsupported layout/table pair refuses"
+        );
+        // Boundary: the smallest MBR disk with a usable 1 MiB-aligned
+        // sector, and one byte below it.
+        let just_fits = 2049 * 512;
+        assert_eq!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 512, just_fits)
+                .expect("one usable sector fits"),
+            vec![(1024 * 1024, 512)]
+        );
+        assert!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 512, just_fits - 1).is_err(),
+            "one byte short of the frame has no writable window"
+        );
+        // u64-scale geometries must refuse through checked arithmetic,
+        // never wrap into a small bogus window.
+        assert!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 512, u64::MAX).is_err(),
+            "a u64::MAX MBR disk overflows its 32-bit LBA fields"
+        );
+        // A u64-scale GPT disk still has a window that fits (the GPT
+        // frame ends 33 sectors below the last LBA): the invariant is
+        // no panic and no wrapped/bogus window, not that it must fail.
+        if let Ok(ranges) = device_data_ranges(LayoutKind::Single, TableKind::Gpt, 512, u64::MAX) {
+            assert_eq!(ranges.len(), 1, "one data window");
+            let (offset, len) = ranges[0];
+            assert!(len > 0, "a non-empty window");
+            assert!(
+                offset.checked_add(len).is_some(),
+                "the checked byte window does not wrap"
+            );
+        }
+        assert!(
+            device_data_ranges(LayoutKind::Single, TableKind::Mbr, 0, 64 * 1024 * 1024).is_err(),
+            "a zero sector size refuses through the planner"
+        );
+    }
+
+    #[test]
+    fn device_opener_writable_ranges_are_device_geometry_but_trait_ranges_are_the_image() {
+        use crate::model::Transport;
+        use std::io::Seek as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let size = 64 * 1024 * 1024;
+        let image = dir.path().join("image.img");
+        // A sparse image with two data runs and holes around them.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&image)
+            .expect("sparse image creates");
+        file.write_all(&[0xC3u8; 4096]).expect("head run writes");
+        file.seek(std::io::SeekFrom::Start(2 * 1024 * 1024))
+            .expect("hole seeks");
+        file.write_all(&[0x3Cu8; 4096]).expect("tail run writes");
+        file.set_len(4 * 1024 * 1024).expect("sparse image sizes");
+        drop(file);
+
+        let device = Device {
+            sysfs: dir.path().join("sys/class/block/sdb").display().to_string(),
+            name: "sdb".to_string(),
+            dev_path: dir.path().join("disk.img").display().to_string(),
+            size_bytes: size,
+            sector_size: 512,
+            physical_sector_size: 512,
+            removable: true,
+            read_only: false,
+            usb: true,
+            vendor: None,
+            model: None,
+            serial: None,
+            transport: Transport::Unknown,
+            partition_table: None,
+            vid_pid: None,
+            port_path: None,
+            partitions: Vec::new(),
+        };
+        let opener = DeviceOpener::new_in(
+            dir.path().join("dev"),
+            &device,
+            TableKind::Mbr,
+            LayoutKind::Single,
+            SysfsRoot::new(dir.path().join("sys")),
+        )
+        .expect("a plannable geometry opens");
+
+        // The inherent method is the audit's device-geometry answer:
+        // the data partition window, not the whole device.
+        assert_eq!(
+            opener.writable_data_ranges().expect("device ranges read"),
+            vec![(1024 * 1024, 63 * 1024 * 1024)]
+        );
+
+        // The trait method's `path` is the IMAGE: the write step
+        // validates its answer against `plan.image.size_bytes`, so a
+        // real-device opener must answer the image's hole map. A
+        // filesystem without hole queries may answer `None`.
+        let Some(ranges) = opener.data_ranges(&image).expect("image ranges read") else {
+            return;
+        };
+        assert_eq!(ranges, [(0, 4096), (2 * 1024 * 1024, 4096)]);
+        assert_ne!(
+            ranges.first().map(|range| range.1),
+            Some(63 * 1024 * 1024),
+            "the trait answer is never the device window"
+        );
     }
 
     #[test]

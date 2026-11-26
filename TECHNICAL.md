@@ -3732,3 +3732,93 @@ zbus has materialised the `String`, so it bounds helper-side parsing,
 not the transport's own buffering. No system bus, polkit daemon,
 privileged device or real block node was used in tests: everything is
 a fixture. Full record: `docs/handoffs/HANDOFF-S40-slice-9.md`.
+
+### Slice 10/12 — O_DIRECT tail, bounce zeroing, aligned I/O buffer and device data ranges
+
+Four independent fixes in the `furus-linux` write adapter, all behind
+one invariant: **a direct fd may only see aligned geometry, and its
+last byte is the device's declared extent — never a block rounded up
+past it.**
+
+1. **The final partial block is now handled, not delegated.** The
+   pre-slice `direct_write_all_at`/`direct_read_at`/`direct_write_cancellable`
+   sent any request whose end equalled or exceeded the device extent
+   straight to the sink. On a 512e disk whose byte size is not a
+   4096 multiple, the bounce's read-modify-write asked for a full
+   4096-byte block that ran past `Sink::size()` and failed (or, on a
+   sink without bounds checks, wrote past the medium). The three
+   bounce helpers now clamp each final block to `min(block_start +
+   bounce_len, sink.size())` and route it through the new
+   [`Sink::read_tail_at`/`write_tail_at`] capability: those keep the
+   window check but drop only the conservative 4096 gate, because the
+   kernel's real O_DIRECT rule is the *logical sector size*. On
+   `BlockDevice` a `check_tail` guard verifies sector-multiple offset
+   and length before the syscall; the buffer still comes from an
+   `AlignedBuf` window, so its address stays aligned. Every edge block
+   reads the whole valid window before overlaying caller bytes, so
+   no uninitialised bounce remainder and no neighbour byte can reach
+   the device. Tests cover aligned total lengths, a 512-byte final
+   block, and a write straddling the boundary into the tail, plus a
+   cancellable bulk write that proves the surrounding sectors survive.
+2. **`zero_range` bounces through the same aligned window.** The old
+   `SinkTarget::zero_range` delegated unconditionally; on a direct
+   sink that means a `BLKZEROOUT` ioctl or a fallback whose last piece
+   can be a non-block-multiple length, which the kernel rejects. It
+   now bounces on direct sinks through a 256 KiB zero-filled
+   `AlignedBuf`: full interior blocks get all-zero aligned writes,
+   edge and final partial blocks get a read-modify-write so only the
+   requested bytes become zero. Length 0, an overflowing window and
+   an out-of-bounds window still delegate to the sink for its
+   canonical error. Tests assert the exact bytes before, inside and
+   after a short range, a range ending at the tail, and a range
+   spanning several 256 KiB buffers on a 512 KiB+ fixture.
+3. **The bulk I/O buffer is 4096-aligned and exactly 256 KiB.**
+   `AlignedBuf::IO_BUFFER_LEN = 256 * 1024` (64 × alignment) and
+   `AlignedBuf::io_buffer()` build the writer's canonical direct-I/O
+   window from the existing safe over-allocated-`Vec` strategy — no
+   `alloc::alloc`, no `posix_memalign`, no unsafe site. The canonical
+   buffer is now what `direct_write_cancellable` uses, so a whole
+   256 KiB image chunk crosses to the kernel in one aligned request
+   instead of being chopped into 4096-byte read-modify-writes. The
+   alignment matters because the kernel checks the *address* at the
+   syscall, long after the device was claimed: a heap `Vec` would be
+   refused with `EINVAL`. A test pins pointer modulo 4096, the exact
+   256 KiB length, its block/sector divisibility, and the 512-byte
+   alignment of the tail window.
+4. **`DeviceOpener` data ranges are exact and the trait conflict is
+   explicit.** A pure `device_data_ranges(layout, table, sector,
+   size)` helper derives the one writable `(byte offset, byte len)`
+   window from the same `data_window` planner call `Mkpart` stamps
+   and `Shared::partition_volume` formats, so MBR/GPT reserved
+   areas, the ESP and the MSR are excluded by construction — never by
+   a second hand-written formula. It returns an empty map for a
+   zero-size device, refuses zero-length and unplannable geometries,
+   and re-checks `offset + len` against the device extent with
+   checked arithmetic. `DeviceOpener::writable_data_ranges()` is an
+   **inherent** method (geometry, in bytes). The `Opener::data_ranges`
+   trait method is different: its `path` names the *image file* and
+   `furus_core::pipeline::write::raw::check_ranges` validates the
+   answer against `plan.image.size_bytes`. Returning device partition
+   windows from that trait method would zero the wrong bytes or
+   refuse every valid image, so the impl delegates to
+   `data_ranges_of_file(path)` exactly as the file seam does. This
+   distinction is documented in the code and must not be "fixed" by
+   collapsing the two. Table-driven tests pin exact byte windows for
+   MBR/GPT layouts (including 4096-byte sectors and the
+   Windows-to-go ESP+MSR floor), zero-size, sub-sector, boundary,
+   unsupported-pair and `u64::MAX` geometries, plus an opener test
+   proving the inherent answer is device geometry while the trait
+   answer is the image's hole map.
+
+Honest limits: no real block device, loop node or root privileges were
+used in tests. The alignment rule is exercised against a hand-built
+`BlockDevice` over a scratch regular file with its `direct` flag forced
+on (the syscalls are plain positional file I/O) and against a RAM
+direct sink that refuses unaligned geometry like the kernel does.
+That double models the conservative 4096 rule and a 512e tail
+exception; it cannot prove a specific driver's O_DIRECT behaviour,
+`BLKZEROOUT` support, or that a real filesystem accepts the tail
+request. Sparse hole queries are filesystem-dependent, so the image
+tests accept `None` where `SEEK_DATA`/`SEEK_HOLE` is unsupported.
+No unsafe site was added. Full record:
+`docs/handoffs/HANDOFF-S40-slice-10.md`.

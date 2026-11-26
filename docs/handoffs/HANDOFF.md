@@ -3,9 +3,23 @@
 > Written 2026-11-16. This document is the single source of truth for a fresh session.
 > Read this fully before doing anything. The original conversation adds nothing beyond it.
 
-## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
+## 0. CURRENT STATUS — S40 audit remediation (2026-11-26)
 
-**Current: Slice 9/12** — helper hardening across five independent
+**Current: Slice 10/12** — four `furus-linux` write-adapter fixes:
+the O_DIRECT final partial block is clamped to the device extent and
+bounced through a sector-aligned tail window; `zero_range` bounces
+through the same aligned window so a hole is exactly the requested
+range; the bulk I/O buffer is a safe over-allocated 4096-aligned
+256 KiB `AlignedBuf` used by `direct_write_cancellable`; and
+`DeviceOpener` gains exact device geometry through the inherent
+`writable_data_ranges()` (planner-derived, reserved areas/ESP/MSR
+excluded) while its `Opener::data_ranges` trait impl correctly keeps
+answering the *image file's* hole map. Implemented and gate-verified
+(all six gates green: 2119 passed / 0 failed / 29 ignored); awaiting
+reviewer audit and commit (coder does not commit). Authoritative
+record: `docs/handoffs/HANDOFF-S40-slice-10.md`.
+
+**Previous: Slice 9/12** — helper hardening across five independent
 bugs: race-free single-session `flock` on one persistent fd (no unlink
 or recreate of a live lock inode), image `O_NOFOLLOW` open with the
 digest hashing that fd plus additive `msdos_dir` path-shape rules,
@@ -72,22 +86,22 @@ semantic checks, image digest, live device identity and safety verdict),
 committed as `fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`.
 **Slice 1/12** — whole-disk release before copy mount and FreeDOS
 short-circuit, committed as `34f73ea`; record
-`docs/handoffs/HANDOFF-S40-slice-1.md`. All nine slices are summarised
+`docs/handoffs/HANDOFF-S40-slice-1.md`. All ten slices are summarised
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 10/12** — O_DIRECT tail partial block, bounce
-`zero_range`, 4096-aligned 256 KiB buffer, and
-`DeviceOpener::data_ranges` in `crates/furus-linux/src/adapter.rs`.
-Wait for the main session's diagnosis and hand it through coder →
-reviewer one command at a time. Do not push, tag or invoke
-`publisher`: the user has not authorized publication of any S40 slice.
+**Next: Slice 11/12** — set by the main session's audit diagnosis;
+nothing from it was started here. Wait for that diagnosis and hand it
+through coder → reviewer one command at a time. Do not push, tag or
+invoke `publisher`: the user has not authorized publication of any
+S40 slice.
 
-Gates at slice 9: see `docs/handoffs/HANDOFF-S40-slice-9.md` for the
-exact results of `cargo check -p furus-helper --all-targets`,
+Gates at slice 10: see `docs/handoffs/HANDOFF-S40-slice-10.md` for the
+exact results of `cargo fmt --all`,
+`cargo check -p furus-linux --all-targets`,
 `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2111 passed / 0 failed / 29 ignored) and
+`cargo test --workspace` (2119 passed / 0 failed / 29 ignored) and
 `git diff --check`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 
