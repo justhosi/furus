@@ -5,7 +5,24 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-26)
 
-**Current: Slice 10/12** — four `furus-linux` write-adapter fixes:
+**Current: Slice 11/12** — four `furus-core` audit groups: (A)
+`options.persistence` now stamps `Layout::Persistence` on the
+`Mkpart` step so the 256 MiB ext4 tail exists on the medium, the
+data partition keeps its caller `data_type` (only the tail is Linux),
+and impossible combinations (ESP/MSR layouts and FAT32-only DOS
+bootloaders) fail closed with `PlanError::Usage`; (B) explicit
+FAT32 `--cluster-bytes` is validated before any write and shared
+with every tier invariant, mkfs forwards it, and UDF's logical→block
+mapping is pure; (C) each bad-blocks pattern is write → flush →
+read with duplicate defects counted once; (D) decompression is
+cancellable inside every bounded stdout pull, wired through the real
+write loop. `fs/tool.rs` and `furus-helper/src/process.rs` required
+no change and the reasons are recorded. Implemented and gate-verified
+(all six gates green: 2131 passed / 0 failed / 29 ignored); awaiting
+reviewer audit and commit (coder does not commit). Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-11.md`.
+
+**Previous: Slice 10/12** — four `furus-linux` write-adapter fixes:
 the O_DIRECT final partial block is clamped to the device extent and
 bounced through a sector-aligned tail window; `zero_range` bounces
 through the same aligned window so a hole is exactly the requested
@@ -14,10 +31,9 @@ range; the bulk I/O buffer is a safe over-allocated 4096-aligned
 `DeviceOpener` gains exact device geometry through the inherent
 `writable_data_ranges()` (planner-derived, reserved areas/ESP/MSR
 excluded) while its `Opener::data_ranges` trait impl correctly keeps
-answering the *image file's* hole map. Implemented and gate-verified
-(all six gates green: 2119 passed / 0 failed / 29 ignored); awaiting
-reviewer audit and commit (coder does not commit). Authoritative
-record: `docs/handoffs/HANDOFF-S40-slice-10.md`.
+answering the *image file's* hole map. Reviewed and committed as
+`67b103d` (`(slice 10/12)`). Record:
+`docs/handoffs/HANDOFF-S40-slice-10.md`.
 
 **Previous: Slice 9/12** — helper hardening across five independent
 bugs: race-free single-session `flock` on one persistent fd (no unlink
@@ -90,18 +106,20 @@ short-circuit, committed as `34f73ea`; record
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 11/12** — set by the main session's audit diagnosis;
-nothing from it was started here. Wait for that diagnosis and hand it
+**Next: Slice 12/12** — GUI IPC cancellation (`NameOwnerChanged`),
+`mount_summary` NVMe/SD/loop naming plus octal unescape, zenity
+cancellation, clipboard child reaping, and the final `TECHNICAL.md`
++ `HANDOFF-S40.md`. Wait for the main session's diagnosis and hand it
 through coder → reviewer one command at a time. Do not push, tag or
 invoke `publisher`: the user has not authorized publication of any
 S40 slice.
 
-Gates at slice 10: see `docs/handoffs/HANDOFF-S40-slice-10.md` for the
+Gates at slice 11: see `docs/handoffs/HANDOFF-S40-slice-11.md` for the
 exact results of `cargo fmt --all`,
-`cargo check -p furus-linux --all-targets`,
+`cargo check -p furus-core --all-targets`,
 `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2119 passed / 0 failed / 29 ignored) and
+`cargo test --workspace` (2131 passed / 0 failed / 29 ignored) and
 `git diff --check`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 

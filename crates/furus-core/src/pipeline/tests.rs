@@ -24,6 +24,7 @@ use crate::hash::Algo;
 use crate::hash::hash_file_with;
 use crate::part::plan;
 use crate::pipeline::event::VecReporter;
+use crate::pipeline::steps::RunContext;
 use crate::pipeline::target::Target;
 use crate::pipeline::target::VecTarget;
 
@@ -3159,6 +3160,76 @@ struct PatternOpener {
     target: PatternTarget,
 }
 
+/// A target that records the order of writes, flushes and reads, so a
+/// test can pin the barrier between a pass's write and read halves.
+#[derive(Debug, Clone)]
+struct FlushTarget {
+    inner: VecTarget,
+    log: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Target for FlushTarget {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.log.borrow_mut().push("read");
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.log.borrow_mut().push("write");
+        self.inner.write_all_at(offset, buf)
+    }
+
+    fn write_all_at_cancellable(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        chunk: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64> {
+        self.log.borrow_mut().push("write");
+        self.inner
+            .write_all_at_cancellable(offset, buf, chunk, cancelled)
+    }
+
+    fn zero_range(&self, offset: u64, len: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        self.log.borrow_mut().push("write");
+        self.inner.zero_range(offset, len, cancelled)
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.log.borrow_mut().push("flush");
+        self.inner.flush()
+    }
+}
+
+/// An opener for [`FlushTarget`], used to call `badblocks::run`
+/// directly so wipe's own I/O cannot pollute the operation log.
+struct FlushOpener {
+    target: FlushTarget,
+}
+
+impl Opener for FlushOpener {
+    fn device(&self) -> Result<Box<dyn Target>> {
+        Ok(Box::new(self.target.clone()))
+    }
+
+    fn partition(&self) -> Result<Box<dyn Volume>> {
+        Err(CoreError::invalid("the fixture has no partition"))
+    }
+
+    fn partition_path(&self) -> Result<std::path::PathBuf> {
+        Err(CoreError::invalid("the fixture has no partition node"))
+    }
+}
+
 impl Opener for PatternOpener {
     fn device(&self) -> Result<Box<dyn Target>> {
         Ok(Box::new(self.target.clone()))
@@ -3330,6 +3401,68 @@ fn badblocks_merge_ranges_across_passes() {
             .any(|line| line.contains("1024 bad bytes (first at offset 0)")),
         "the summary names the count and the offset too: {texts:?}"
     );
+}
+
+#[test]
+fn badblocks_flush_barrier_sits_between_each_write_and_read_pass() {
+    // A 64 KiB device is one block, so each of the four patterns
+    // produces exactly one write, one flush and one read. Calling the
+    // scan directly (not through Wipe) keeps wipe's own I/O out of
+    // the log: the barrier must be visible between every pair.
+    const LEN: u64 = 64 * 1024;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let opener = FlushOpener {
+        target: FlushTarget {
+            inner: VecTarget::new(LEN, 512).expect("fixture target fits"),
+            log: Rc::clone(&log),
+        },
+    };
+    let mut reporter = VecReporter::new();
+    let never = || false;
+    let mut ctx = RunContext {
+        opener: &opener,
+        target: None,
+        table: None,
+        partitioned: None,
+        logger: Logger::new(Level::Info),
+        reporter: &mut reporter,
+        cancelled: &never,
+        options: badblocks_options(),
+    };
+    super::badblocks::run(&mut ctx).expect("a clean device scans");
+    assert_eq!(
+        *log.borrow(),
+        ["write", "flush", "read"].repeat(4),
+        "every pattern writes in full, flushes, then reads"
+    );
+}
+
+#[test]
+fn badblocks_count_a_defect_seen_in_two_passes_once() {
+    // The same 512-byte window is corrupted during the 0x00 and the
+    // 0xFF passes. Unique-byte accounting must report 512 in one
+    // range, not 1024: a repeat defect is the same bad sector, not a
+    // second one.
+    const LEN: u64 = 64 * 1024;
+    let opener = PatternOpener {
+        target: PatternTarget {
+            inner: VecTarget::new(LEN, 512).expect("fixture target fits"),
+            rules: vec![(0x00, 0, 512), (0xFF, 0, 512)],
+            current: Rc::new(Cell::new(0x00)),
+        },
+    };
+    let mut reporter = VecReporter::new();
+    let error = run(
+        &test_plan(vec![Step::Wipe]),
+        &opener,
+        &badblocks_options(),
+        &mut reporter,
+        &|| false,
+    )
+    .expect_err("the repeated defect still refuses");
+    let text = error.to_string();
+    assert!(text.contains("512 bad bytes in 1 range"), "{text}");
+    assert!(!text.contains("1024"), "no double counting: {text}");
 }
 
 #[test]

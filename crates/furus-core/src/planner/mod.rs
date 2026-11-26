@@ -108,13 +108,32 @@ impl BootloaderOpt {
         }
     }
 
-    /// The partition layout the plan's mkpart step stamps.
+    /// The partition layout the plan's mkpart step stamps, before the
+    /// persistence option is considered. `UefiNtfs` and `Windows` carry
+    /// their own ESP/MSR tails and cannot also hold a persistence tail;
+    /// `build` refuses the combination instead of silently dropping it.
     #[must_use]
     pub fn layout(self) -> Layout {
         match self {
             BootloaderOpt::UefiNtfs => Layout::UefiNtfs,
             BootloaderOpt::Windows => Layout::WindowsToGo,
             _ => Layout::Single,
+        }
+    }
+
+    /// The partition layout the plan's mkpart step actually stamps:
+    /// [`Layout::Persistence`] when the user asked for persistence and
+    /// the bootloader has no specialised layout, otherwise
+    /// [`layout`](BootloaderOpt::layout). The executor derives the
+    /// data window and the partition node from this same layout, so the
+    /// 256 MiB persistence tail is reserved on the disk itself — not
+    /// merely recorded in the plan's `options` for the UI.
+    #[must_use]
+    pub(crate) fn layout_with_persistence(self, persistence: bool) -> Layout {
+        if persistence && self.layout() == Layout::Single {
+            Layout::Persistence
+        } else {
+            self.layout()
         }
     }
 }
@@ -162,7 +181,11 @@ pub struct Options {
     pub bad_blocks: bool,
     /// Read-back verification.
     pub verify: bool,
-    /// Persistence partition.
+    /// Persistence partition. A true value makes [`steps`] stamp a
+    /// [`Layout::Persistence`] table (data partition plus a 256 MiB
+    /// ext4 tail) instead of a single data partition; the ESP/MSR
+    /// layouts of `uefi-ntfs` and `windows` cannot carry it and are
+    /// refused by [`build`].
     pub persistence: bool,
     /// "Show all devices" was on.
     pub show_all: bool,
@@ -392,7 +415,8 @@ pub fn write_mode(image: &Path, kind: &ImageKind, iso_mode: bool) -> WriteMode {
 /// WIM onto the mounted NTFS data partition itself, and no tree
 /// reader takes a WIM (so a copy step could only refuse).
 /// The mkpart step carries the selector's layout (`UefiNtfs` for
-/// `uefi-ntfs`, `WindowsToGo` for `windows`, `Single` otherwise),
+/// `uefi-ntfs`, `WindowsToGo` for `windows`, `Persistence` when
+/// `persistence` is set on a plain data layout, `Single` otherwise),
 /// and a `windows` plan formats the data partition NTFS whatever
 /// `--filesystem` says: the `--filesystem` flag is overridden for
 /// this mode (the ESP is separate and is not this step). A `windows`
@@ -450,7 +474,9 @@ pub fn steps(image: &Path, kind: &ImageKind, options: &Options) -> Vec<Step> {
         },
         Step::Mkpart {
             scheme: options.scheme.clone(),
-            layout: options.bootloader.layout(),
+            layout: options
+                .bootloader
+                .layout_with_persistence(options.persistence),
         },
         Step::Mkfs {
             filesystem,
@@ -497,7 +523,10 @@ pub fn steps(image: &Path, kind: &ImageKind, options: &Options) -> Vec<Step> {
 /// bootloader with `--scheme gpt` is refused here too: both write BIOS
 /// boot code into the post-MBR gap and preserve the MBR partition table
 /// bytes a GPT disk uses for its protective MBR, so the plan would
-/// otherwise corrupt the layout at write time.
+/// otherwise corrupt the layout at write time. Persistence is refused
+/// on `uefi-ntfs`/`windows` (they own their tail) and on the FAT32-only
+/// `freedos`/`kolibri`/`msdos` bootloaders (they cannot use an ext4
+/// persistence tail).
 pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Plan, PlanError> {
     if options.bootloader == BootloaderOpt::UefiNtfs
         && options.filesystem != Filesystem::Ntfs
@@ -550,6 +579,38 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
         return Err(PlanError::Usage(format!(
             "{name} writes BIOS boot code into the post-MBR gap and preserves the MBR partition table at bytes 446..510, which a GPT disk holds as its protective MBR; choose --scheme mbr or the UEFI path instead"
         )));
+    }
+    // Persistence reserves a tail partition behind the data partition.
+    // The two specialised layouts already own that tail (an ESP for
+    // uefi-ntfs, ESP + MSR for Windows To Go), so a persistence request
+    // there cannot be honoured: refuse rather than quietly planning a
+    // table with no persistence partition while options says true.
+    if options.persistence
+        && matches!(
+            options.bootloader.layout(),
+            Layout::UefiNtfs | Layout::WindowsToGo
+        )
+    {
+        return Err(PlanError::Usage(
+            "persistence needs a single data partition; uefi-ntfs and windows reserve their own esp/msr partitions instead"
+                .to_owned(),
+        ));
+    }
+    // The persistence tail is an ext4 volume for Linux live media.
+    // The DOS-family installers are FAT32-only and cannot use that
+    // tail, so a combined request cannot be honoured honestly — fail
+    // closed with a usage error rather than stamping a table with an
+    // unused Linux partition or mislabelling their FAT32 data volume.
+    if options.persistence
+        && matches!(
+            options.bootloader,
+            BootloaderOpt::Freedos | BootloaderOpt::Kolibri | BootloaderOpt::MsDos
+        )
+    {
+        return Err(PlanError::Usage(
+            "persistence is a Linux ext4 tail and cannot be combined with freedos, kolibri or msdos; choose a Linux bootloader or drop --persistence"
+                .to_owned(),
+        ));
     }
     let steps = steps(Path::new(&image.path), &image.kind, options);
     // Pre-flight label validation: the builders' output is the single
@@ -1317,5 +1378,129 @@ mod tests {
         assert_eq!(device.serial.as_deref(), Some("ABC123"));
         assert_eq!(device.model.as_deref(), Some("Furus Test Stick"));
         assert_eq!(device.sysfs.as_deref(), Some("/sys/class/block/sdb"));
+    }
+
+    #[test]
+    fn persistence_reserves_a_tail_partition_and_the_default_does_not() {
+        // The option must reach the table `mkpart` stamps, not just the
+        // plan's options record: `Persistence` plans a data partition
+        // plus a 256 MiB ext4 tail, the default plans one data
+        // partition. Pin both through the same `PlanRequest` the
+        // executor derives from the step's layout.
+        const SIZE: u64 = 512 * 1024 * 1024;
+        let table = |persistence: bool| {
+            let mut options = test_options(false);
+            options.persistence = persistence;
+            let plan =
+                build(test_device(), test_image(ImageKind::Iso), &options).expect("the plan seals");
+            assert_eq!(plan.options.persistence, persistence);
+            let layout = plan
+                .steps
+                .iter()
+                .find_map(|step| match step {
+                    Step::Mkpart { layout, .. } => Some(layout.clone()),
+                    _ => None,
+                })
+                .expect("the plan carries an mkpart step");
+            let request = crate::part::plan::request(
+                crate::pipeline::steps::layout_kind_of(&layout),
+                crate::part::TableKind::Mbr,
+                512,
+                SIZE,
+                crate::part::plan::DataType::Fat32,
+            )
+            .expect("the request plans");
+            crate::part::plan::plan(&request).expect("the table plans")
+        };
+        let plain = table(false);
+        let with = table(true);
+        assert_eq!(plain.partitions.len(), 1, "the default plans one partition");
+        assert_eq!(plain.partitions[0].role, "data");
+        assert!(
+            plain
+                .partitions
+                .iter()
+                .all(|part| part.role != "persistence"),
+            "no tail without the option: {:?}",
+            plain.partitions
+        );
+        assert_eq!(with.partitions.len(), 2, "persistence plans two partitions");
+        assert_eq!(with.partitions[0].role, "data");
+        let tail = &with.partitions[1];
+        assert_eq!(tail.role, "persistence");
+        let tail_bytes = (tail.last_lba - tail.start_lba + 1) * 512;
+        assert!(
+            tail_bytes >= 256 * 1024 * 1024,
+            "the reserved tail is at least 256 MiB: {tail_bytes}"
+        );
+        let plain_data = (plain.partitions[0].last_lba - plain.partitions[0].start_lba + 1) * 512;
+        let with_data = (with.partitions[0].last_lba - with.partitions[0].start_lba + 1) * 512;
+        assert!(
+            with_data + tail_bytes <= plain_data,
+            "the data partition pays for the tail: {with_data} + {tail_bytes} <= {plain_data}"
+        );
+    }
+
+    #[test]
+    fn build_refuses_persistence_on_layouts_that_own_the_tail() {
+        // uefi-ntfs and windows already stamp an ESP (and an MSR); a
+        // persistence tail cannot be added there, so the option must be
+        // refused rather than silently dropped from the mkpart layout.
+        for (bootloader, filesystem) in [
+            (BootloaderOpt::UefiNtfs, Filesystem::Ntfs),
+            (BootloaderOpt::Windows, Filesystem::Fat32),
+        ] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            options.filesystem = filesystem;
+            options.persistence = true;
+            let error = build(test_device(), test_image(ImageKind::Iso), &options)
+                .expect_err("the specialised layout refuses persistence");
+            assert!(
+                matches!(error, PlanError::Usage(_)),
+                "a usage refusal: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("persistence"), "{text}");
+            assert!(text.contains("esp/msr"), "{text}");
+        }
+    }
+
+    #[test]
+    fn build_refuses_persistence_with_dos_family_bootloaders() {
+        // The persistence tail is an ext4 Linux volume; FreeDOS,
+        // KolibriOS and MS-DOS are FAT32-only and cannot use it. A
+        // combined request must fail closed with a usage error instead
+        // of stamping an unusable 0x83 tail beside their FAT32 data
+        // volume (or silently dropping the option).
+        for bootloader in [
+            BootloaderOpt::Freedos,
+            BootloaderOpt::Kolibri,
+            BootloaderOpt::MsDos,
+        ] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            options.filesystem = Filesystem::Fat32;
+            if bootloader == BootloaderOpt::MsDos {
+                options.msdos_dir = Some("/tmp/furus-msdos".to_owned());
+            }
+            options.persistence = true;
+            let error = build(test_device(), test_image(ImageKind::Iso), &options)
+                .expect_err("the DOS-family layout refuses persistence");
+            assert!(
+                matches!(error, PlanError::Usage(_)),
+                "a usage refusal for {bootloader:?}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("persistence"), "{text}");
+            assert!(text.contains("ext4"), "{text}");
+        }
+        // The same installers without persistence still seal, so the
+        // refusal is specific to the combination, not to the mode.
+        let mut options = test_options(false);
+        options.bootloader = BootloaderOpt::Freedos;
+        options.filesystem = Filesystem::Fat32;
+        build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("FreeDOS alone still plans");
     }
 }

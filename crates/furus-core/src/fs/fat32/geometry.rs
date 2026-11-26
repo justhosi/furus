@@ -89,6 +89,10 @@ const CLUSTER_TIERS: [(u64, u64); 4] = [
 /// Cluster size for volumes at or beyond the last tier threshold: the
 /// large-FAT32 64 KiB cluster.
 const LARGE_CLUSTER_BYTES: u64 = 64 * 1024;
+/// Bounds of an explicitly requested cluster size: one sector at the
+/// small end and the FAT32 64 KiB ceiling at the large end.
+const CLUSTER_MIN_BYTES: u32 = 512;
+const CLUSTER_MAX_BYTES: u32 = 64 * 1024;
 
 /// Most fixed-point rounds the solver may burn (see [`solve_table`]).
 /// The delta argument in its docs bounds the settling depth by
@@ -195,7 +199,10 @@ impl Geometry {
 }
 
 /// Resolve the FAT32 geometry for a volume of `total_bytes` laid out
-/// on `sector_size`-byte sectors.
+/// on `sector_size`-byte sectors, with the tier-derived cluster size.
+/// Callers with an explicit cluster size use
+/// [`geometry_with_cluster_bytes`]; the refusal rules below apply to
+/// both.
 ///
 /// Refusals (all [`CoreError::invalid`], ASCII, numbers in the form
 /// that reads best):
@@ -218,10 +225,35 @@ impl Geometry {
 /// The field [`Geometry::total_bytes`] keeps the caller's reading so
 /// the formatter can name both numbers in its cross-check.
 pub fn geometry(total_bytes: u64, sector_size: u32) -> Result<Geometry> {
+    geometry_with_cluster_bytes(total_bytes, sector_size, None)
+}
+
+/// Resolve FAT32 geometry with an optional explicit cluster size.
+///
+/// `None` picks the tier size from the volume bytes exactly as
+/// [`geometry`] does. `Some(cluster_bytes)` overrides that tier: it
+/// must be a power of two in `512..=65536` and a whole number of
+/// `sector_size` bytes, so a cluster always spans an integral number
+/// of sectors (FAT32 clusters are sector-aligned and the BPB stores
+/// `sectors_per_cluster`, not a byte count). An out-of-range,
+/// non-power-of-two or partially-sector-sized request is refused
+/// naming the value; it never silently falls back to a tier.
+///
+/// Every other refusal and the fixed-point solver are shared with
+/// [`geometry`], so an explicit cluster size cannot bypass the FAT32
+/// cluster-count law or the 2 TiB ceiling.
+pub fn geometry_with_cluster_bytes(
+    total_bytes: u64,
+    sector_size: u32,
+    cluster_bytes: Option<u32>,
+) -> Result<Geometry> {
     if !ACCEPTED_SECTOR_SIZES.contains(&sector_size) {
         return Err(CoreError::invalid(format!(
             "sector size {sector_size} is not supported: fat32 writes 512 and 4096 byte sectors only"
         )));
+    }
+    if let Some(cluster) = cluster_bytes {
+        validate_cluster_bytes(cluster, sector_size)?;
     }
     if total_bytes > MAX_VOLUME_BYTES {
         return Err(CoreError::invalid(format!(
@@ -242,14 +274,21 @@ pub fn geometry(total_bytes: u64, sector_size: u32) -> Result<Geometry> {
             4_294_967_295u64
         )));
     }
-    let tier_bytes = cluster_bytes_for(total_bytes);
+    // An explicit cluster size replaces the tier; `None` keeps the
+    // volume-derived tier. Both go through the same solver and the
+    // same cluster-count law below.
+    let cluster = cluster_bytes
+        .map(u64::from)
+        .unwrap_or_else(|| cluster_bytes_for(total_bytes));
     // A cluster occupies at least one sector: on 4096-byte-sector media
     // the sub-260-MiB 512-byte tier is smaller than one sector, so the
     // tier clamps up (`max(1)`) and the cluster spans exactly one 4Kn
     // sector — `cluster_bytes = max(tier, sector)`. Without the clamp a
     // 512/4096 division lands at 0 and the solver below would divide
-    // by it (panicked on every sub-260-MiB 4Kn volume).
-    let sectors = (tier_bytes / sector).max(1);
+    // by it (panicked on every sub-260-MiB 4Kn volume). An explicit
+    // size is already a whole number of sectors (validated above), so
+    // this clamp is a no-op for it.
+    let sectors = (cluster / sector).max(1);
     let sectors_per_cluster: u32 = sectors.try_into().map_err(|_| {
         CoreError::invalid(format!(
             "sectors per cluster {sectors} does not fit the 32-bit fat32 addressing"
@@ -281,6 +320,31 @@ pub fn geometry(total_bytes: u64, sector_size: u32) -> Result<Geometry> {
         cluster_count,
         total_bytes,
     })
+}
+
+/// Validate an explicitly requested cluster size against the FAT32
+/// representation: the BPB carries `sectors_per_cluster`, so a byte
+/// count must be a whole number of the volume's sectors as well as a
+/// power of two within `512..=65536`. Refusals name the offending
+/// value and rule; there is no silent clamp to a tier.
+fn validate_cluster_bytes(cluster_bytes: u32, sector_size: u32) -> Result<()> {
+    if !(CLUSTER_MIN_BYTES..=CLUSTER_MAX_BYTES).contains(&cluster_bytes) {
+        return Err(CoreError::invalid(format!(
+            "cluster size {cluster_bytes} is out of range: fat32 accepts {}..={} bytes",
+            CLUSTER_MIN_BYTES, CLUSTER_MAX_BYTES
+        )));
+    }
+    if !cluster_bytes.is_power_of_two() {
+        return Err(CoreError::invalid(format!(
+            "cluster size {cluster_bytes} is not a power of two"
+        )));
+    }
+    if !cluster_bytes.is_multiple_of(sector_size) {
+        return Err(CoreError::invalid(format!(
+            "cluster size {cluster_bytes} is not a whole number of {sector_size}-byte sectors"
+        )));
+    }
+    Ok(())
 }
 
 /// Cluster size in bytes a volume of `total_bytes` gets, per the Furus
@@ -700,5 +764,74 @@ mod tests {
         assert_eq!(ragged.fat_sectors, clean.fat_sectors);
         assert_eq!(ragged.cluster_count, clean.cluster_count);
         assert_eq!(ragged.total_bytes, clean.total_bytes + 300);
+    }
+
+    #[test]
+    fn explicit_cluster_bytes_replace_the_tier_and_keep_the_same_law() {
+        // A 1 GiB tier picks 4 KiB clusters (spc 8); asking for 8 KiB
+        // must change only that choice: same total sectors, same FAT32
+        // cluster-count law, self-consistent FAT. (A 4 KiB request on a
+        // 64 MiB volume would be refused by the cluster-count law —
+        // 16,347 clusters — so the comparison uses a large enough
+        // volume for both sizes to be legal.)
+        const SIZE: u64 = 1024 * 1024 * 1024;
+        let tier = geometry(SIZE, 512).expect("tier geometry");
+        let explicit =
+            geometry_with_cluster_bytes(SIZE, 512, Some(8192)).expect("explicit 8 KiB cluster");
+        assert_eq!(tier.sectors_per_cluster, 8);
+        assert_eq!(explicit.sectors_per_cluster, 16);
+        assert_eq!(explicit.cluster_bytes(), 8192);
+        assert_eq!(explicit.total_sectors, tier.total_sectors);
+        assert_eq!(explicit.total_bytes, SIZE);
+        assert!(explicit.cluster_count >= MIN_CLUSTERS);
+        assert!(
+            u64::from(explicit.reserved_sectors)
+                + u64::from(explicit.num_fats) * u64::from(explicit.fat_sectors)
+                + u64::from(explicit.cluster_count) * u64::from(explicit.sectors_per_cluster)
+                <= u64::from(explicit.total_sectors),
+            "the layout invariant holds with an explicit cluster"
+        );
+
+        // 4Kn media: a 16 KiB cluster is four sectors, not one. At
+        // 1 GiB that would be 65,495 clusters — just under the FAT32
+        // floor — so this case uses 2 GiB.
+        let explicit_4kn = geometry_with_cluster_bytes(2 * SIZE, 4096, Some(16_384))
+            .expect("explicit 16 KiB on 4Kn");
+        assert_eq!(explicit_4kn.sectors_per_cluster, 4);
+        assert_eq!(explicit_4kn.cluster_bytes(), 16_384);
+
+        // An explicit 64 KiB cluster on a tiny volume still trips the
+        // cluster-count law rather than silently formatting FAT16-like
+        // media.
+        let error = geometry_with_cluster_bytes(34 * 1024 * 1024, 512, Some(65_536))
+            .expect_err("too few clusters at 64 KiB");
+        assert!(error.to_string().contains("at least 65525"), "{error}");
+    }
+
+    #[test]
+    fn explicit_cluster_bytes_refuse_out_of_range_non_power_of_two_and_partial_sectors() {
+        let size = 64 * 1024 * 1024;
+        for (cluster, sector, fragment) in [
+            (256, 512, "out of range"),
+            (131_072, 512, "out of range"),
+            (1536, 512, "not a power of two"),
+            (512, 4096, "not a whole number"),
+        ] {
+            let error = geometry_with_cluster_bytes(size, sector, Some(cluster))
+                .expect_err("an invalid explicit cluster is refused");
+            let text = error.to_string();
+            assert!(text.contains(&cluster.to_string()), "{text}");
+            assert!(text.contains(fragment), "{text}");
+        }
+        // At the inclusive bounds both ends are accepted on 512-byte
+        // sectors (the 64 KiB case on a 34 MiB volume would fail the
+        // cluster-count law, so use a comfortably large volume here).
+        let min = geometry_with_cluster_bytes(size, 512, Some(512)).expect("512 floor");
+        // 64 KiB clusters need at least 65,525 clusters, i.e. a volume
+        // of ~4 GiB; 8 GiB keeps the boundary test legal.
+        let max = geometry_with_cluster_bytes(8 * 1024_u64.pow(3), 512, Some(65_536))
+            .expect("64 KiB ceiling");
+        assert_eq!(min.sectors_per_cluster, 1);
+        assert_eq!(max.sectors_per_cluster, 128);
     }
 }

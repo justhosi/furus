@@ -23,7 +23,8 @@
 //! The four layouts (PLAN §9-S08): `single` (one data partition,
 //! default for Linux ISOs), `uefi-ntfs` (a small FAT `UEFI_NTFS`
 //! partition plus the data partition), `windows-togo` (ESP + MSR +
-//! Windows data), `persistence` (Linux data + ext4 persistence tail).
+//! Windows data), `persistence` (data partition with the caller's type +
+//! ext4 persistence tail).
 //!
 //! Rules the tests pin:
 //!
@@ -188,11 +189,12 @@ pub struct PlanRequest {
     pub sector_size: u32,
     /// The device's final sector index (`size / sector - 1`).
     pub last_lba: u64,
-    /// The `data` partition's type. `Single` and `UefiNtfs` take the
-    /// type the caller asks for; `WindowsToGo` pins Microsoft Basic
-    /// Data (a Windows layout) and `Persistence` pins the Linux
-    /// types for both of its partitions (ext4 is the persistence
-    /// filesystem, and the pair is meant for a Linux domain).
+    /// The `data` partition's type. `Single`, `UefiNtfs` and
+    /// `Persistence` take the type the caller asks for; `WindowsToGo`
+    /// pins Microsoft Basic Data (a Windows layout). Only the
+    /// `persistence` *tail* is pinned to Linux, since ext4 is its
+    /// filesystem — the data partition must still match whatever
+    /// `mkfs` writes there (FAT32 is `0x0c`, the ext family `0x83`).
     pub data_type: DataType,
     /// The UEFI:NTFS ESP window; `0` selects the planner default
     /// (1 MiB). Whatever is supplied is rounded up to the 1 MiB grid
@@ -299,9 +301,9 @@ impl Rendered {
 /// by construction. A zero sector size or a disk smaller than one
 /// sector refuses, naming the numbers.
 ///
-/// `data_type` is the `data` partition's type; layouts that pin their
-/// own types (`WindowsToGo`, `Persistence`) ignore it for the pinned
-/// partitions (see [`plan`]).
+/// `data_type` is the `data` partition's type; `WindowsToGo` pins its
+/// own and ignores it, while `Persistence` uses it for the data
+/// partition and pins only the ext4 tail to Linux (see [`plan`]).
 pub fn request(
     kind: LayoutKind,
     table: TableKind,
@@ -694,13 +696,17 @@ pub fn plan(req: &PlanRequest) -> Result<TablePlan> {
                         span_bytes,
                     )
                 })?;
+            // The data partition keeps the caller's type: the step's
+            // `mkfs` formats it with the plan's filesystem, so a FAT32
+            // volume must stay 0x0c (DOS-family loaders refuse 0x83)
+            // and only the ext4 tail is pinned to Linux.
             vec![
                 partition_data(
                     "data",
                     first,
                     persistence_start - 1,
                     "Basic Data Partition",
-                    DataType::Linux,
+                    req.data_type,
                 )?,
                 partition_data(
                     "persistence",
@@ -1366,9 +1372,54 @@ mod tests {
             "persistence window at least 256 MiB"
         );
         assert_eq!(persistence.name, "persistence");
-        for planned in &req_plan.partitions {
-            assert_eq!(planned.type_guid, LINUX_FILESYSTEM_GUID);
-            assert_eq!(planned.mbr_type, 0x83);
+        // Only the ext4 tail is pinned to Linux. The data partition
+        // follows the request (`plan_for` uses basic data here), so a
+        // FAT32 or ext volume is never mislabelled as 0x83.
+        let data = &req_plan.partitions[0];
+        assert_eq!(data.role, "data");
+        assert_eq!(data.type_guid, MICROSOFT_BASIC_DATA_GUID);
+        assert_eq!(data.mbr_type, 0x07);
+        assert_eq!(persistence.type_guid, LINUX_FILESYSTEM_GUID);
+        assert_eq!(persistence.mbr_type, 0x83);
+    }
+
+    #[test]
+    fn persistence_data_type_follows_the_filesystem_and_only_the_tail_is_linux() {
+        // `mkpart` derives the request's `data_type` from the plan's
+        // filesystem; `plan` must honour it for the data partition.
+        // A FAT32 volume stamped 0x83 would be unreadable to the
+        // DOS-family loaders that need 0x0c, and the same bug hits
+        // exFAT/NTFS/UDF/live-USB-FAT32 persistence.
+        let last_lba = 2048 * 320;
+        for (data_type, mbr_type, guid) in [
+            (DataType::Fat32, 0x0c, MICROSOFT_BASIC_DATA_GUID),
+            (DataType::Linux, 0x83, LINUX_FILESYSTEM_GUID),
+            (DataType::Exfat, 0x07, MICROSOFT_BASIC_DATA_GUID),
+        ] {
+            for table in [TableKind::Mbr, TableKind::Gpt] {
+                let req_plan = plan(&PlanRequest {
+                    kind: LayoutKind::Persistence,
+                    table,
+                    sector_size: 512,
+                    last_lba,
+                    data_type,
+                    esp_bytes: 0,
+                    persistence_bytes: 0,
+                })
+                .unwrap_or_else(|error| panic!("persistence {data_type:?}/{table:?}: {error}"));
+                assert_plan_geometry(&req_plan, 512, last_lba, &["data", "persistence"]);
+                let data = &req_plan.partitions[0];
+                let tail = &req_plan.partitions[1];
+                assert_eq!(data.role, "data");
+                assert_eq!(data.mbr_type, mbr_type, "{data_type:?}/{table:?} data");
+                assert_eq!(data.type_guid, guid, "{data_type:?}/{table:?} data");
+                assert_eq!(tail.role, "persistence");
+                assert_eq!(tail.mbr_type, 0x83, "{data_type:?}/{table:?} tail");
+                assert_eq!(
+                    tail.type_guid, LINUX_FILESYSTEM_GUID,
+                    "{data_type:?}/{table:?} tail"
+                );
+            }
         }
     }
 

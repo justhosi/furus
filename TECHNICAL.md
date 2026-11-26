@@ -3822,3 +3822,102 @@ request. Sparse hole queries are filesystem-dependent, so the image
 tests accept `None` where `SEEK_DATA`/`SEEK_HOLE` is unsupported.
 No unsafe site was added. Full record:
 `docs/handoffs/HANDOFF-S40-slice-10.md`.
+
+### Slice 11/12 — persistence layout, filesystem sizing, badblocks and cancellable decompression
+
+Four audit groups, all in `furus-core` except the two group-D findings
+that needed no code change (explained below). The common theme is that
+a plan's *options* must reach the bytes on the medium, and a long
+operation must stay interruptible at every wait point.
+
+1. **`options.persistence` now reaches the partition table, and the
+   impossible combinations fail closed.** `steps()` stamps
+   `Step::Mkpart.layout` with
+   `BootloaderOpt::layout_with_persistence(options.persistence)`, so a
+   true value reserves the 256 MiB ext4 tail on the disk itself — the
+   executor derives the data window and the partition node from that
+   same layout — instead of merely recording the flag in `plan.options`
+   for the UI. `layout_with_persistence` only upgrades a plain
+   `Layout::Single`; `uefi-ntfs` and `windows` already own an ESP (and
+   an MSR), so `build` refuses persistence there with `PlanError::Usage`
+   rather than silently planning a table with no tail. The harder
+   case is the FAT32-only DOS family: `Layout::Persistence` used to pin
+   **both** partitions to `DataType::Linux` (`0x83`), so a
+   persistence-enabled FreeDOS/Kolibri/MS-DOS plan would stamp its
+   FAT32 data partition as Linux, which those loaders cannot read. The
+   fix keeps the caller's `data_type` for the data partition and pins
+   only the ext4 tail to Linux; `build` additionally refuses
+   persistence with `Freedos`/`Kolibri`/`MsDos`, because an ext4 tail is
+   useless to them and accepting it would hide a broken request. The
+   trade-off is deliberate: persistence remains available for Linux
+   live media (its intended use), a FAT32 data partition under a
+   Linux loader stays `0x0c`, and a request that cannot be honoured
+   honestly is refused up front. Tests pin both partitions' MBR/GPT
+   types for FAT32/Linux/exFAT data, the reserved tail's size and the
+   data partition paying for it, and each refusal (including that the
+   same bootloader without persistence still seals).
+2. **Filesystem sizing honours the caller's explicit sizes.**
+   `fs::fat32::geometry_with_cluster_bytes(total, sector, Option<u32>)`
+   replaces the volume-derived tier only when a size is supplied. The
+   explicit value must be a power of two within `512..=65536` and a
+   whole number of the volume's sectors — the BPB stores
+   `sectors_per_cluster`, never a byte count, so a partial sector would
+   have to be silently rounded. Every other refusal (sector sizes, the
+   2 TiB ceiling, the FAT32 cluster-count law) is shared with the tier
+   path, so an explicit size cannot bypass the invariants.
+   `format_with_cluster_bytes` is the matching wrapper; validation
+   happens before any byte is written, so an illegal request leaves the
+   volume untouched. `pipeline::mkfs` passes the step's
+   `--cluster-bytes` into the native FAT32 arm as it already did for
+   exFAT/NTFS/UDF. For UDF, the device-logical → `mkudffs` block choice
+   moves into the pure `BlockSize::for_logical_block_size` mapping
+   (512 → 512; 2048/4096 → 2048; everything else refused naming the
+   value) so mkfs can pin it in a test without opening a device. Tests
+   cover tier replacement, 4Kn media, both inclusive bounds, and each
+   refusal fragment.
+3. **Bad-blocks passes are separated and defects are counted once.**
+   Each pattern now runs as a full write pass, an explicit `flush`
+   barrier, then a full read-and-compare pass; comparing before the
+   write cache drains would call healthy sectors bad (or hide real
+   ones). `BadReport::record` merges overlapping and adjacent ranges
+   across passes and adds only bytes not already covered, so the same
+   bad sector under two patterns is one defect, not two. A recording
+   target pins the exact `write, flush, read` sequence for all four
+   patterns; injected seams prove a defect seen in two passes reports
+   one 512-byte range, and the pre-existing multi-range merge test
+   still passes.
+4. **Decompression stays cancellable inside a stdout wait.** The
+   former `ToolStream` pulled stdout with a blocking `read`; a tool
+   that slept without producing a byte could not be cancelled at all,
+   and the child was left alive. Stdout is now drained by a bounded
+   channel reader and `read_cancellable` checks the flag before each
+   `recv_timeout(10 ms)` wait, killing and reaping the child on a set
+   flag. Crucially, `pipeline::write::Source::fill` passes the real
+   `pump` cancellation flag into every pull — the never-cancelled
+   `read()` remains only for tests and callers with no signal — so the
+   capability is reachable from a real write, not just unit-tested. A
+   tool stalled on stdout is cancelled from inside the pull and
+   reported as `CoreError::Cancelled` with no orphan.
+
+**Group D findings that needed no code change (recorded, not skipped).**
+`fs::tool.rs` needs no trusted-path constants or shell quoting: every
+family builds a `std::process::Command` from a `PathBuf` plus separate
+argv (`Command::new(candidate).arg(flag)`, never a shell and never a
+`PATH` mutation), so there is no shell-metacharacter surface to quote
+and no single trusted path to pin — tool discovery from `PATH` is the
+documented design. `furus-helper/src/process.rs` is already
+cancellable and zombie-free (process-group kill, wait, drain, join);
+its module-level `#![allow(dead_code)]` is *justified*, not accidental:
+the whole supervised-process seam is complete but only wired by the
+writing executor, and the comment says to remove the allow when that
+consumer arrives. Both decisions are documented rather than left as
+silent non-changes.
+
+Honest limits: no hardware, block device, loop node or root privileges
+were used. The FAT32/UDF/badblocks/persistence proofs are RAM/regular-
+file fixtures and synthetic seams, so they pin geometry, type bytes and
+pass ordering but cannot prove a real loader accepts the partition type
+or that a real device's write cache needs the flush. The cancellation
+test uses a synthetic silent tool under `sh -c 'exec sleep 30'`, not a
+real decompressor under a stalled kernel pipe. No unsafe site was
+added. Full record: `docs/handoffs/HANDOFF-S40-slice-11.md`.

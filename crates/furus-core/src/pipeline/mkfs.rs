@@ -178,7 +178,11 @@ pub(crate) fn run(
                 hidden_sectors,
                 oem: fat32::bpb::DEFAULT_OEM,
             };
-            fat32::format::format(partition.as_mut(), &options)?;
+            // The user's `--cluster-bytes` reaches the native FAT32
+            // writer here, as it already does for exFAT/NTFS/UDF.
+            // `None` keeps the volume-derived tier; a bad size is
+            // refused by the formatter before any byte moves.
+            fat32::format::format_with_cluster_bytes(partition.as_mut(), &options, *cluster_bytes)?;
             Ok(())
         }
         Filesystem::Exfat => {
@@ -222,17 +226,10 @@ pub(crate) fn run(
             // Read the sector size first (this opens the device when
             // nothing has yet), then release before the tool claims the
             // node — same protocol as the arms above.
-            let block = match ctx.device()?.sector_size() {
-                512 => udf::BlockSize::Bytes512,
-                // 2048-byte blocks are the tool's largest: 4Kn media
-                // formats with them.
-                2048 | 4096 => udf::BlockSize::Bytes2048,
-                other => {
-                    return Err(CoreError::invalid(format!(
-                        "sector size {other} is not supported for udf: udf formats 512 and 2048 byte blocks"
-                    )));
-                }
-            };
+            // One pure mapping owns the device-logical -> tool-block
+            // decision, so a caller outside mkfs can pin it in tests
+            // without opening a device.
+            let block = udf::BlockSize::for_logical_block_size(ctx.device()?.sector_size())?;
             let mut options = udf::Options::new(block);
             if let Some(name) = label {
                 options = options.with_label(name.clone())?;
@@ -272,6 +269,67 @@ mod tests {
     use crate::pipeline::event::VecReporter;
     use crate::pipeline::opener::Opener;
     use crate::pipeline::target::{Target, VecTarget};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A `Volume` over bytes shared with the test, so the mkfs arm's
+    /// writes can be inspected after `run` without a real partition.
+    #[derive(Clone)]
+    struct SharedVolume {
+        bytes: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl Volume for SharedVolume {
+        fn total_bytes(&self) -> u64 {
+            self.bytes.borrow().len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            let bytes = self.bytes.borrow();
+            let at = usize::try_from(offset).map_err(|_| {
+                CoreError::invalid("the read offset does not fit a usize".to_string())
+            })?;
+            let window = bytes.get(at..at + buf.len()).ok_or_else(|| {
+                CoreError::invalid("the read window runs past the shared volume".to_string())
+            })?;
+            buf.copy_from_slice(window);
+            Ok(())
+        }
+
+        fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+            let mut bytes = self.bytes.borrow_mut();
+            let at = usize::try_from(offset).map_err(|_| {
+                CoreError::invalid("the write offset does not fit a usize".to_string())
+            })?;
+            let window = bytes.get_mut(at..at + buf.len()).ok_or_else(|| {
+                CoreError::invalid("the write window runs past the shared volume".to_string())
+            })?;
+            window.copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    /// An opener that serves the whole disk and one shared FAT32
+    /// partition view, with no partition node (the native arms need
+    /// none).
+    struct FatOpener {
+        target: VecTarget,
+        partition: SharedVolume,
+    }
+
+    impl Opener for FatOpener {
+        fn device(&self) -> Result<Box<dyn Target>> {
+            Ok(Box::new(self.target.clone()))
+        }
+
+        fn partition(&self) -> Result<Box<dyn Volume>> {
+            Ok(Box::new(self.partition.clone()))
+        }
+
+        fn partition_path(&self) -> Result<std::path::PathBuf> {
+            Err(CoreError::invalid("the fixture has no partition node"))
+        }
+    }
 
     /// A minimal opener serving one [`VecTarget`] as the whole disk. The
     /// helper under test only needs the device's size and sector size,
@@ -331,6 +389,81 @@ mod tests {
             partition_start_lba(&mut ctx).expect("the start resolves"),
             expected,
             "the helper returns the planned data start in sectors"
+        );
+    }
+
+    #[test]
+    fn fat32_mkfs_passes_the_cluster_bytes_to_the_formatter() {
+        // The FAT32 arm must forward the step's `--cluster-bytes`. The
+        // BPB's sectors-per-cluster byte is the observable: 8192 bytes
+        // on 512-byte sectors means 16, where the volume tier (4 KiB)
+        // would have written 8.
+        const LEN: u64 = 1024 * 1024 * 1024;
+        let shared = Rc::new(RefCell::new(vec![0u8; LEN as usize]));
+        let opener = FatOpener {
+            target: VecTarget::new(LEN, 512).expect("fixture target fits"),
+            partition: SharedVolume {
+                bytes: Rc::clone(&shared),
+            },
+        };
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        let mut ctx = RunContext {
+            opener: &opener,
+            target: None,
+            table: Some(TableKind::Mbr),
+            partitioned: Some((TableKind::Mbr, LayoutKind::Single)),
+            logger: Logger::new(Level::Info),
+            reporter: &mut reporter,
+            cancelled: &never,
+            options: crate::pipeline::RunOptions {
+                verify: false,
+                badblocks: false,
+                retries: 3,
+                retry_delay: std::time::Duration::ZERO,
+                reset_usb: false,
+            },
+        };
+        run(&mut ctx, &Filesystem::Fat32, &None, &Some(8192), true)
+            .expect("the FAT32 arm formats with the explicit cluster size");
+        assert_eq!(
+            shared.borrow()[13],
+            16,
+            "the BPB carries the requested 8192-byte cluster (16 sectors)"
+        );
+
+        // An illegal size is refused by the formatter through this
+        // same path before any byte is written.
+        let pristine = Rc::new(RefCell::new(vec![0u8; LEN as usize]));
+        let bad_opener = FatOpener {
+            target: VecTarget::new(LEN, 512).expect("fixture target fits"),
+            partition: SharedVolume {
+                bytes: Rc::clone(&pristine),
+            },
+        };
+        let mut bad_reporter = VecReporter::new();
+        let mut bad_ctx = RunContext {
+            opener: &bad_opener,
+            target: None,
+            table: Some(TableKind::Mbr),
+            partitioned: Some((TableKind::Mbr, LayoutKind::Single)),
+            logger: Logger::new(Level::Info),
+            reporter: &mut bad_reporter,
+            cancelled: &never,
+            options: crate::pipeline::RunOptions {
+                verify: false,
+                badblocks: false,
+                retries: 3,
+                retry_delay: std::time::Duration::ZERO,
+                reset_usb: false,
+            },
+        };
+        let error = run(&mut bad_ctx, &Filesystem::Fat32, &None, &Some(1536), true)
+            .expect_err("a non-power-of-two cluster refuses");
+        assert!(error.to_string().contains("power of two"), "{error}");
+        assert!(
+            pristine.borrow().iter().all(|&byte| byte == 0),
+            "no byte was written before the refusal"
         );
     }
 }

@@ -31,7 +31,12 @@
 //! blocks, and mid-block cancellation is not claimed; the abort
 //! threshold below is this project's policy (the reference aborts
 //! too, but the decompiled evidence carries no constant, so none is
-//! claimed here).
+//! claimed here). Each pattern runs as a full write pass, then an
+//! explicit [`flush`](super::Target::flush) barrier, then a full read
+//! pass: comparing before the write cache drains would report healthy
+//! sectors as bad or hide real ones. The same bad sector seen under
+//! two patterns is counted once — [`BadReport::record`] merges
+//! overlapping ranges and counts only new bytes.
 
 use std::time::Instant;
 
@@ -260,8 +265,11 @@ pub(crate) fn run(ctx: &mut RunContext<'_>) -> Result<()> {
                 PATTERNS.len()
             ),
         });
+        // Write pass first, over the whole device. No read-back is
+        // mixed into it: every byte of this pattern is handed to the
+        // target before the compare starts, so the barrier below has
+        // an unambiguous meaning.
         let mut offset = 0u64;
-        let mut pass_done = 0u64;
         while offset < size {
             check_cancelled(ctx)?;
             let len = (size - offset).min(block);
@@ -274,12 +282,43 @@ pub(crate) fn run(ctx: &mut RunContext<'_>) -> Result<()> {
                 window.fill(*pattern);
                 let started = Instant::now();
                 ctx.device()?.write_all_at(pos, window)?;
+                ema.observe(n as u64, started.elapsed());
+                pos += n as u64;
+            }
+            offset += len;
+        }
+        // Explicit flush barrier between the write and read passes. A
+        // write cache that has not drained would make the compare read
+        // stale bytes and report healthy sectors as bad (or hide a
+        // real defect). The flush is a target capability, so a real
+        // device can use its own cache-flush primitive; the fixture
+        // counts it.
+        check_cancelled(ctx)?;
+        ctx.device()?.flush()?;
+
+        // Read pass: compare every piece against the pattern that was
+        // just written. The report folds repeat defects across passes
+        // into unique byte ranges, so the same bad sector seen under
+        // two patterns is counted once (see `BadReport::record`).
+        let mut offset = 0u64;
+        let mut pass_done = 0u64;
+        while offset < size {
+            check_cancelled(ctx)?;
+            let len = (size - offset).min(block);
+            let mut pos = offset;
+            while pos < offset + len {
+                let n = (offset + len - pos).min(piece_len as u64) as usize;
+                let expected = pattern_buf.get_mut(..n).ok_or_else(|| {
+                    CoreError::invalid("bad-blocks pattern window runs past its buffer")
+                })?;
+                expected.fill(*pattern);
                 let back = read_buf.get_mut(..n).ok_or_else(|| {
                     CoreError::invalid("bad-blocks read window runs past its buffer")
                 })?;
+                let started = Instant::now();
                 ctx.device()?.read_at(pos, back)?;
                 ema.observe(n as u64, started.elapsed());
-                record_differences(&mut report, window, back, pos);
+                record_differences(&mut report, expected, back, pos);
                 pos += n as u64;
                 pass_done += n as u64;
                 if over_threshold(&report, size) {

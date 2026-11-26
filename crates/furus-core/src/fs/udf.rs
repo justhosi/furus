@@ -177,6 +177,23 @@ impl BlockSize {
             Self::Bytes2048 => 2048,
         }
     }
+
+    /// Pick the `-b` block size for a device's logical block size, the
+    /// pure mapping the mkfs step needs before it releases the device.
+    /// `512` formats with 512-byte UDF blocks; the larger media sizes
+    /// (2048-byte logical blocks and 4Kn) format with 2048-byte UDF
+    /// blocks, `mkudffs`'s largest supported value under this mandate.
+    /// Every other size is refused naming it, rather than rounded down
+    /// to a block size the formatter would lay out differently.
+    pub fn for_logical_block_size(logical_bytes: u32) -> Result<Self> {
+        match logical_bytes {
+            512 => Ok(Self::Bytes512),
+            2048 | 4096 => Ok(Self::Bytes2048),
+            other => Err(CoreError::invalid(format!(
+                "sector size {other} is not supported for udf: udf formats 512 and 2048 byte blocks"
+            ))),
+        }
+    }
 }
 
 /// The write-side options of [`format`]: the block size and an optional
@@ -597,6 +614,32 @@ mod tests {
         let options = Options::new(BlockSize::Bytes512);
         assert_eq!(options.block_bytes, BlockSize::Bytes512);
         assert_eq!(options.label, None);
+    }
+
+    #[test]
+    fn logical_block_size_maps_to_the_udf_block_size() {
+        // 512 keeps 512-byte UDF blocks; the larger logical sizes use
+        // 2048, the tool's largest value under the mandate. Nothing is
+        // rounded: an unsupported size is refused naming it, so mkfs
+        // cannot silently format a different block geometry.
+        for (logical, want) in [
+            (512, BlockSize::Bytes512),
+            (2048, BlockSize::Bytes2048),
+            (4096, BlockSize::Bytes2048),
+        ] {
+            assert_eq!(
+                BlockSize::for_logical_block_size(logical).expect("a supported logical size"),
+                want,
+                "logical block size {logical}"
+            );
+        }
+        for unsupported in [0, 1, 256, 1024, 8192, u32::MAX] {
+            let error = BlockSize::for_logical_block_size(unsupported)
+                .expect_err("an unsupported logical size is refused");
+            let text = error.to_string();
+            assert!(text.contains(&unsupported.to_string()), "{text}");
+            assert!(text.contains("udf formats 512 and 2048"), "{text}");
+        }
     }
 
     #[test]

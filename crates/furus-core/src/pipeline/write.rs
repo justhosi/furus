@@ -154,8 +154,11 @@ impl Source {
     /// Fill `buf`: the file arm reads exactly (a short read before EOF
     /// is the Furus `Read error` shape, naming the offset); the pipe
     /// arm pulls until full or EOF, returning what arrived (`0` only
-    /// at EOF).
-    fn fill(&mut self, buf: &mut [u8], offset: u64) -> Result<usize> {
+    /// at EOF). The pipe arm passes `cancelled` into every bounded
+    /// stdout pull, so a decompressor that stalls without producing a
+    /// byte can still be cancelled (and its child reaped) instead of
+    /// wedging the loop.
+    fn fill(&mut self, buf: &mut [u8], offset: u64, cancelled: &dyn Fn() -> bool) -> Result<usize> {
         match self {
             Source::File { file, path } => {
                 file.read_exact(buf).map_err(|error| {
@@ -172,7 +175,7 @@ impl Source {
             Source::Pipe(stream) => {
                 let mut filled = 0;
                 while filled < buf.len() {
-                    let read = stream.read(&mut buf[filled..])?;
+                    let read = stream.read_cancellable(&mut buf[filled..], cancelled)?;
                     if read == 0 {
                         break;
                     }
@@ -619,10 +622,9 @@ fn pump(
         // Copy the probe out first: the device borrow below rules out
         // holding another `ctx` borrow across the call. A set flag
         // kills a piped child before refusing, so no decompressor
-        // outlives its run; checking once per chunk is the whole
-        // cancellation cadence — a source stalled inside `fill` (a
-        // decompressor producing nothing) stalls cancellation with it
-        // until it produces more or exits.
+        // outlives its run. `fill` passes the same flag into every
+        // bounded stdout pull, so a child stalled with no output is
+        // still cancelled inside the pull rather than wedging it.
         let cancelled = ctx.cancelled;
         if cancelled() {
             source.cancel();
@@ -634,7 +636,7 @@ fn pump(
         let chunk = buf
             .get_mut(..want)
             .ok_or_else(|| CoreError::invalid("write chunk window runs past its buffer"))?;
-        let read = source.fill(chunk, done)?;
+        let read = source.fill(chunk, done, cancelled)?;
         if read == 0 {
             // EOF: only the unknown-total stream can end here (the
             // file arm reads exactly or errors), so the loop is over.

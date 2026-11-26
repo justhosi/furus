@@ -40,7 +40,7 @@ use crate::fs::fat32::geometry::FSINFO_SECTOR;
 use crate::fs::fat32::geometry::Geometry;
 use crate::fs::fat32::geometry::NUM_FATS;
 use crate::fs::fat32::geometry::ROOT_CLUSTER;
-use crate::fs::fat32::geometry::geometry;
+use crate::fs::fat32::geometry::geometry_with_cluster_bytes;
 use crate::fs::fat32::put_bytes;
 use crate::fs::fat32::put_u32;
 
@@ -112,16 +112,31 @@ impl Default for FormatOptions<'_> {
 /// in either measurement is refused naming the two readings.
 ///
 /// Failures (all [`CoreError::invalid`] unless the store itself
-/// reports I/O): the size class is refused by [`geometry`], a mis-sized
+/// reports I/O): the size class is refused by
+/// [`geometry_with_cluster_bytes`], a mis-sized
 /// volume is refused by the cross-check, a `0` volume id is refused,
 /// and any store error bubbles up as it happened.
 pub fn format(volume: &mut dyn Volume, options: &FormatOptions<'_>) -> Result<Geometry> {
+    format_with_cluster_bytes(volume, options, None)
+}
+
+/// Format through [`format`]'s full byte-by-byte path, but with an
+/// explicit cluster size instead of the volume-derived tier. `None`
+/// is exactly [`format`]; `Some(bytes)` is validated by
+/// [`geometry_with_cluster_bytes`] before any byte is written, so an
+/// illegal size refuses without touching the volume.
+pub fn format_with_cluster_bytes(
+    volume: &mut dyn Volume,
+    options: &FormatOptions<'_>,
+    cluster_bytes: Option<u32>,
+) -> Result<Geometry> {
     if options.volume_id == 0 {
         return Err(CoreError::invalid(
             "volume id 0 is refused: the caller must generate a real one",
         ));
     }
-    let geometry = geometry(volume.total_bytes(), volume.sector_size())?;
+    let geometry =
+        geometry_with_cluster_bytes(volume.total_bytes(), volume.sector_size(), cluster_bytes)?;
     // The sizing cross-check: both geometry inputs are re-read so a
     // volume that grew, shrank or resynced its sector size after the
     // derivation is refused instead of formatted into a different
@@ -188,7 +203,7 @@ pub fn format(volume: &mut dyn Volume, options: &FormatOptions<'_>) -> Result<Ge
 }
 
 /// Absolute byte offset of reserved-sector number `index` (the boot
-/// region constants of [`geometry`] live here).
+/// region constants of [`geometry_with_cluster_bytes`] live here).
 fn reserved_offset(geometry: &Geometry, index: u32) -> Result<u64> {
     u64::from(geometry.bytes_per_sector)
         .checked_mul(u64::from(index))
@@ -273,6 +288,7 @@ mod tests {
     use super::*;
     use crate::fs::VecVolume;
     use crate::fs::fat32::bpb::BOOT_SECTOR_BYTES;
+    use crate::fs::fat32::geometry::geometry;
     use std::cell::Cell;
     use std::io;
     use std::sync::OnceLock;
@@ -390,6 +406,37 @@ mod tests {
         assert!(
             root + geometry.cluster_bytes() <= volume.total_bytes(),
             "the root cluster stays inside the volume"
+        );
+    }
+
+    #[test]
+    fn format_with_cluster_bytes_writes_the_requested_cluster_size() {
+        // The pipeline passes the user's cluster size through this
+        // entry point; the BPB's sectors-per-cluster byte and the
+        // returned geometry must both carry it, not the volume tier.
+        const SIZE: u64 = 1024 * 1024 * 1024;
+        let options = FormatOptions {
+            volume_id: 0x1A2B_3C4D,
+            ..FormatOptions::default()
+        };
+        let mut volume = VecVolume::new(SIZE, 512).expect("1 GiB of RAM");
+        let geometry = format_with_cluster_bytes(&mut volume, &options, Some(8192))
+            .expect("explicit 8 KiB clusters format");
+        assert_eq!(geometry.sectors_per_cluster, 16);
+        assert_eq!(geometry.cluster_bytes(), 8192);
+        let mut boot = [0u8; BOOT_SECTOR_BYTES];
+        volume.read_exact_at(0, &mut boot).expect("boot sector");
+        assert_eq!(boot[13], 16, "the BPB carries the explicit cluster size");
+
+        // A rejected size refuses before any byte moves: the whole
+        // volume is still zero where the formatter would have written.
+        let mut untouched = VecVolume::new(SIZE, 512).expect("1 GiB of RAM");
+        let error = format_with_cluster_bytes(&mut untouched, &options, Some(1536))
+            .expect_err("a non-power-of-two cluster refuses");
+        assert!(error.to_string().contains("power of two"), "{error}");
+        assert!(
+            untouched.bytes().iter().all(|&byte| byte == 0),
+            "no byte moved before the refusal"
         );
     }
 
