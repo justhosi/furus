@@ -10,7 +10,9 @@
 //! * a user cancelling the portal dialog is a terminal `Cancelled` — we never
 //!   pop a second dialog on top of a cancelled first one;
 //! * only a technical `Unavailable` (no session bus, no portal service, a
-//!   malformed reply) falls through to `zenity`/`kdialog`.
+//!   malformed reply) falls through to `zenity`/`kdialog`;
+//! * the same rule holds inside the legacy chain: a helper's exit 1 with no
+//!   selection is a `Cancelled` decision and never a "no picker" failure.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -202,6 +204,36 @@ fn resolve_chain(
     }
 }
 
+/// Classify one legacy helper's exit so a user's Cancel is never surfaced as a
+/// "No file picker found" failure. Both zenity and kdialog use exit status 1
+/// with an empty stdout for "user dismissed the dialog"; that is a terminal
+/// decision, exactly like the portal's response code 1. Everything else
+/// (success without a path, a signal kill, a real error code) is technical and
+/// falls through to the next helper. Kept pure for table-driven tests.
+fn classify_legacy_output(exit_code: Option<i32>, stdout: &[u8]) -> LegacyOutcome {
+    match exit_code {
+        Some(0) => {
+            let path = String::from_utf8_lossy(stdout).trim().to_string();
+            if path.is_empty() {
+                LegacyOutcome::Retry
+            } else {
+                LegacyOutcome::Selected(PathBuf::from(path))
+            }
+        }
+        Some(1) if stdout.iter().all(u8::is_ascii_whitespace) => LegacyOutcome::Cancelled,
+        _ => LegacyOutcome::Retry,
+    }
+}
+
+/// Result of one legacy helper attempt. Mirrors `PickerOutcome` but keeps
+/// "try the next helper" explicit instead of overloading `Unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyOutcome {
+    Selected(PathBuf),
+    Cancelled,
+    Retry,
+}
+
 /// Legacy helpers, used only when the portal is unavailable. Args mirror the
 /// historical `pick_image_path()` in `main.rs`.
 fn pick_via_fallbacks() -> PickerOutcome {
@@ -223,11 +255,10 @@ fn pick_via_fallbacks() -> PickerOutcome {
         let Ok(output) = std::process::Command::new(program).args(&args).output() else {
             continue;
         };
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return PickerOutcome::Selected(PathBuf::from(path));
-            }
+        match classify_legacy_output(output.status.code(), &output.stdout) {
+            LegacyOutcome::Selected(path) => return PickerOutcome::Selected(path),
+            LegacyOutcome::Cancelled => return PickerOutcome::Cancelled,
+            LegacyOutcome::Retry => continue,
         }
     }
     PickerOutcome::Unavailable(
@@ -239,7 +270,10 @@ fn pick_via_fallbacks() -> PickerOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{PickerOutcome, decode_file_uri, request_object_path, resolve_chain};
+    use super::{
+        LegacyOutcome, PickerOutcome, classify_legacy_output, decode_file_uri, request_object_path,
+        resolve_chain,
+    };
 
     #[test]
     fn decode_file_uri_handles_spaces_utf8_and_reserved_characters() {
@@ -323,5 +357,36 @@ mod tests {
         assert!(PickerOutcome::Unavailable("x".into()).falls_through());
         assert!(!PickerOutcome::Cancelled.falls_through());
         assert!(!PickerOutcome::Selected("/x".into()).falls_through());
+    }
+
+    #[test]
+    fn legacy_helper_output_distinguishes_cancel_from_a_real_error() {
+        // zenity/kdialog: exit 0 + path = selection; exit 1 + empty stdout =
+        // user dismissed the dialog (a decision, not a failure); everything
+        // else is technical and retries the next helper.
+        let cases: [(Option<i32>, &[u8], LegacyOutcome); 7] = [
+            (
+                Some(0),
+                b"/home/user/boot.iso\n",
+                LegacyOutcome::Selected("/home/user/boot.iso".into()),
+            ),
+            (
+                Some(0),
+                b"/home/user/My Images/boot image.iso\n",
+                LegacyOutcome::Selected("/home/user/My Images/boot image.iso".into()),
+            ),
+            (Some(0), b"", LegacyOutcome::Retry),
+            (Some(1), b"", LegacyOutcome::Cancelled),
+            (Some(1), b"  \n", LegacyOutcome::Cancelled),
+            (Some(2), b"", LegacyOutcome::Retry),
+            (None, b"", LegacyOutcome::Retry), // killed by a signal
+        ];
+        for (exit_code, stdout, expected) in cases {
+            assert_eq!(
+                classify_legacy_output(exit_code, stdout),
+                expected,
+                "exit={exit_code:?} stdout={stdout:?}"
+            );
+        }
     }
 }

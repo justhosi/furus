@@ -14,7 +14,8 @@ use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Pr
 
 use super::{
     CancelBridge, Session, WueForm, caption, checksum_digests, checksum_progress, checksum_status,
-    confirmation_facts, log_lines, run_view, startup_refusal, status_with_device_warning,
+    confirmation_facts, log_lines, mount_source_matches, mount_summary_from_table, run_view,
+    startup_refusal, status_with_device_warning, unescape_mount_field,
 };
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -489,6 +490,75 @@ fn cancel_bridge_is_one_shot_and_survives_early_cancel() {
     bridge.request();
     bridge.request();
     assert_eq!(calls.load(Ordering::Relaxed), 1, "still exactly once");
+}
+
+#[test]
+fn cancel_bridge_latches_early_cancel_before_a_handle_exists() {
+    let bridge = CancelBridge::default();
+    let flag = bridge.early_cancel();
+    assert!(!flag.load(Ordering::Relaxed), "no request yet");
+    bridge.request();
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "a Cancel during authorization reaches the transport flag"
+    );
+    // Each run gets a fresh bridge, so a new run never inherits a stale flag.
+    assert!(
+        !CancelBridge::default()
+            .early_cancel()
+            .load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn mount_source_matches_every_partition_naming_scheme() {
+    for (source, dev_path, expected) in [
+        ("/dev/sdb", "/dev/sdb", true),           // whole disk
+        ("/dev/sdb1", "/dev/sdb", true),          // classic plain-digit suffix
+        ("/dev/nvme0n1p1", "/dev/nvme0n1", true), // p-separated NVMe namespace
+        ("/dev/mmcblk0p2", "/dev/mmcblk0", true), // SD/mmc
+        ("/dev/loop0p1", "/dev/loop0", true),     // loop device partition
+        ("/dev/nvme0n2", "/dev/nvme0n1", false),  // a different namespace
+        ("/dev/nvme0n12", "/dev/nvme0n1", false), // not a partition either
+        ("/dev/sdc1", "/dev/sdb", false),         // a different disk
+        ("tmpfs", "/dev/sdb", false),             // virtual source
+    ] {
+        assert_eq!(
+            mount_source_matches(source, dev_path),
+            expected,
+            "source {source} vs disk {dev_path}"
+        );
+    }
+}
+
+#[test]
+fn mount_summary_from_table_decodes_octal_and_matches_partitions() {
+    let table = "tmpfs /run tmpfs rw 0 0\n\
+                 /dev/nvme0n1p1 /media/My\\040Boot\\040Stick vfat rw 0 0\n";
+    assert_eq!(
+        mount_summary_from_table(table, "/dev/nvme0n1"),
+        "mounted at /media/My Boot Stick"
+    );
+    // Plain-digit disks and an unescaped target keep working.
+    let plain = "/dev/sdb1 /media/usb vfat rw 0 0\n";
+    assert_eq!(
+        mount_summary_from_table(plain, "/dev/sdb"),
+        "mounted at /media/usb"
+    );
+    assert_eq!(mount_summary_from_table(plain, "/dev/sdc"), "not mounted");
+}
+
+#[test]
+fn unescape_mount_field_keeps_unknown_escapes_and_control_bytes_safe() {
+    assert_eq!(unescape_mount_field("/a\\040b"), "/a b");
+    assert_eq!(unescape_mount_field("/a\\134b"), "/a\\b");
+    // Tabs/newlines stay escaped so no control byte reaches the status line.
+    assert_eq!(unescape_mount_field("/a\\011b"), "/a\\011b");
+    assert_eq!(unescape_mount_field("/a\\012b"), "/a\\012b");
+    // A truncated or unknown escape is left verbatim, never guessed.
+    assert_eq!(unescape_mount_field("/a\\04"), "/a\\04");
+    assert_eq!(unescape_mount_field("/a\\999b"), "/a\\999b");
+    assert_eq!(unescape_mount_field("plain"), "plain");
 }
 
 #[test]

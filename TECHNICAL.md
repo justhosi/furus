@@ -3921,3 +3921,89 @@ or that a real device's write cache needs the flush. The cancellation
 test uses a synthetic silent tool under `sh -c 'exec sleep 30'`, not a
 real decompressor under a stalled kernel pipe. No unsafe site was
 added. Full record: `docs/handoffs/HANDOFF-S40-slice-11.md`.
+
+### Slice 12/12 — GUI IPC cancellation, mount facts, picker Cancel, clipboard reaping
+
+Five audit fixes, all in `furus-gui`, all verifyable without root, a display,
+a bus or a real device. This is the final S40 slice; the tree is left
+uncommitted for the reviewer (coder never commits).
+
+1. **Cancel reaches pkexec while it is still waiting for polkit.** The GUI's
+   `CancelBridge` now owns an `early_cancel: Arc<AtomicBool>` alongside its
+   one-shot latch. `CancelBridge::request()` sets the flag before the latch,
+   so a Cancel pressed while `start` blocks on authorization reaches the
+   transport even though no `CancelHandle` exists yet. `open_helper_with_cancel`
+   shares the flag with both the preferred and the fallback pkexec transport;
+   D-Bus needs no flag (its `start` does not wait on polkit).
+   `PkexecTransport::first_message` now polls in `CANCEL_POLL = 20 ms` slices
+   against the 120 s budget and returns `FirstMessage::Cancelled`, `TimedOut`
+   or `Ready`. Both abnormal outcomes share one `abort_start`: kill, reap and
+   join the helper and remove the temporary plan. The timeout path therefore
+   gains the same complete cleanup as cancellation.
+2. **D-Bus sessions fail closed when their owner disappears.** The client
+   subscribes to `NameOwnerChanged` on the system bus before calling
+   `Execute`, and takes the session owner from the `Execute` reply's sender
+   (a `GetNameOwner` pre-call fails `NameHasNoOwner` for bus-activated
+   services and wrongly forced the pkexec fallback). The helper signal stream
+   and the owner stream are polled together in one `zbus::block_on`. The pure
+   `owner_change_ends(name, old, new, session_owner)` returns true only for
+   this helper's name whose *old* owner is the answering connection and whose
+   new owner differs: a release or replacement emits a transport error and
+   ends the iterator, while activation (empty old owner) and re-announcement
+   of the same owner stay benign. A malformed signal also fails closed.
+3. **`mount_summary` handles every partition naming scheme and decodes kernel
+   escapes.** `mount_source_matches` accepts `p<N>` suffixes (`nvme0n1p1`,
+   `mmcblk0p1`, `loop0p1`) as well as plain digits (`sdb1`), and refuses a
+   bare-digit match when the disk name already ends in a digit so that
+   `nvme0n2` is not mistaken for a partition of `nvme0n1`.
+   `unescape_mount_field` decodes `\040` and `\134` (space and backslash)
+   while leaving `\011`/`\012` and unknown escapes verbatim: the summary is a
+   one-line UI status, so it must not receive control characters. The pure
+   `mount_summary_from_table` seam is what the tests drive; the public
+   function still reads `/proc/self/mounts` and reports "mount state unknown"
+   when the read fails. *Handover discrepancy:* this fix was reported as
+   already landed, but inspection of the tree showed the original digit-only,
+   unescaped implementation. It was implemented here so the slice is complete.
+4. **zenity/kdialog Cancel is no longer reported as a failure.** The legacy
+   fallback used to treat every non-success exit as "no picker found", which
+   put a misleading note in the status line after the user dismissed the
+   dialog. The pure `classify_legacy_output(exit_code, stdout)` maps exit 0
+   plus a non-empty path to `Selected`, exit 1 plus empty/whitespace stdout to
+   a terminal `Cancelled`, and everything else (signal kill, other codes,
+   empty success) to `Retry` for the next helper — the same rule the portal
+   path already uses for its response code 1.
+5. **The clipboard helper child is always reaped.** `ReapOnDrop<C>` owns the
+   spawned `Child` from the instant it exists; on `Drop` it kills the process
+   best-effort and then waits. This covers the formerly leaking paths: a
+   failed stdin write, a failed waiter-thread spawn and a panic on that
+   thread. The small `ReapableChild` seam exists only so the kill-then-wait
+   guarantee is unit-testable without `waitpid` (the crate forbids unsafe).
+
+**S40 remediation summary — 12 slices.** The original audit produced 25
+findings plus 5 minor observations; the findings were fixed one at a time
+through the coder → reviewer loop, with no publication authorized.
+
+| # | Commit | What it fixed |
+|---|--------|---------------|
+| 1 | `34f73ea` | Release the whole-disk handle before the copy mount (`EBUSY`); short-circuit FreeDOS before image-tree setup. |
+| 2 | `fbde481` | Fail-closed pre-flight gates for `furus write --plan`: size, semantics, digest, live device identity, safety verdict. |
+| 3 | `52904e5` | Require libwim in CI/packages; validate image index; report intra-partition split progress. |
+| 4 | `4feda95` | Refuse BIOS GRUB2/GRUB4DOS on GPT disks (MBR-only gate). |
+| 5 | `d112ff1` | Registry `ri` subkey lists, `lh` hashes and case-insensitive key names. |
+| 6 | `610059d` | Windows path hardening via a symlink-free ancestor chain; split oversized FAT32 WIMs; detect image architecture; reject reserved device names in usernames. |
+| 7 | `9fc7445` | Fall back to copying symlinks as files on filesystems without symlink support, with an honest warning. |
+| 8 | `39e2ee3` | Linux mount identity, one shared deepest-first unmount order, fail-closed source resolution, unpredictable copy-mount modes, bounded partition wait, `p<N>` partition numbers, uevent watch. |
+| 9 | `9db427f` | Helper single-session `flock`, `O_NOFOLLOW` image open with digest, helper-side filesystem consistency, 1 MiB plan cap and claim cleanup. |
+| 10 | `67b103d` | Clamp the O_DIRECT tail to the device extent, zero through an aligned bounce window, use a 4096-aligned `AlignedBuf`, expose planner-derived writable data ranges. |
+| 11 | `1d766c5` | Stamp persistence into the partition table and refuse impossible layouts; validate explicit cluster/UDF block sizes; separate bad-blocks passes and merge defects; make decompression cancellable inside stdout waits. |
+| 12 | uncommitted | pkexec early cancellation, D-Bus `NameOwnerChanged`, `mount_summary` partition naming/octal decoding, zenity Cancel classification, clipboard child reaping. Final docs and gates; awaits reviewer commit. |
+
+Honest limits: the IPC proofs use stub executables and a fake D-Bus signal,
+not a real polkit prompt or a bus-activated helper; the mount facts test a
+synthetic mount table, not this host's live `/proc`. No device, root, display
+or network was used. No unsafe site was added (the crate keeps
+`#![forbid(unsafe_code)]`). All four gates are green: `cargo fmt --all --
+--check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace` (2141 passed / 0 failed / 29 ignored over 30 result
+lines) and `git diff --check`. Final record:
+`docs/handoffs/HANDOFF-S40.md`.

@@ -16,11 +16,13 @@
 //! helper can enforce that caller identity.
 //!
 //! If the helper exits mid-run without a `Done`, the bus connection and
-//! signal stream can remain open, so the event iterator may wait indefinitely.
-//! Slice 4/5 should decide whether to watch `NameOwnerChanged` or accept this
-//! wait; this transport deliberately does not watch name ownership yet.
+//! signal stream can remain open, so the event iterator could wait forever.
+//! The client therefore also watches `NameOwnerChanged` for the helper's bus
+//! name: when the owner that answered `Execute` is released or replaced, the
+//! event stream fails closed with a transport error instead of hanging.
 
 use std::sync::mpsc;
+use std::task::Poll;
 use std::thread;
 
 use furus_proto::{
@@ -29,6 +31,7 @@ use furus_proto::{
     OBJECT_PATH, Outcome, Plan, Progress,
 };
 use zbus::export::futures_core::Stream;
+use zbus::fdo::{DBusProxy, NameOwnerChanged};
 
 use super::{CancelHandle, EventStream, HelperTransport, IpcError, Started};
 
@@ -42,6 +45,14 @@ const UNKNOWN_TOTAL: i64 = -1;
 pub(super) enum BusPhase {
     BeforeExecute,
     AfterExecute,
+}
+
+/// The two signal sources polled by an active session. Both streams are
+/// subscribed before `Execute`, so a fast helper cannot change ownership or
+/// emit its first event in the gap after the method reply.
+enum SessionSignal {
+    Helper(Option<zbus::Message>),
+    Owner(NameOwnerChanged),
 }
 
 /// Unprivileged system-bus client. Construction does not touch the bus;
@@ -100,20 +111,52 @@ fn run_session(
         let proxy = zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME)
             .await
             .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
-        // Install the subscription before Execute: a fast helper must not
-        // emit its first event in the gap between method reply and subscribe.
+        // Install both subscriptions before Execute: a fast helper must not
+        // emit an event or change ownership in the gap between method reply
+        // and subscribe.
         let signals = proxy
             .receive_all_signals()
             .await
             .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
-        let session: String = proxy
-            .call("Execute", &(plan_json,))
+        let bus = DBusProxy::new(&connection)
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        let owner_signals = bus
+            .receive_name_owner_changed()
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        // Call the bus directly so the reply message itself yields the helper's
+        // unique name. `GetNameOwner` before Execute fails NameHasNoOwner for
+        // a bus-activated service and would wrongly fall back to pkexec; the
+        // reply's sender is exactly the connection that answered Execute.
+        let reply = connection
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE_NAME),
+                "Execute",
+                &(plan_json,),
+            )
             .await
             .map_err(|error| map_bus_error(error, BusPhase::AfterExecute))?;
-        Ok::<_, IpcError>((session, connection, signals))
+        let session: String = reply
+            .body()
+            .deserialize()
+            .map_err(|error| map_bus_error(error, BusPhase::AfterExecute))?;
+        let owner = reply
+            .header()
+            .sender()
+            .map(|sender| sender.to_string())
+            .unwrap_or_default();
+        if owner.is_empty() {
+            return Err(transport_error(
+                "D-Bus Execute reply had no sender; cannot watch helper ownership",
+            ));
+        }
+        Ok::<_, IpcError>((session, connection, signals, owner_signals, owner))
     });
 
-    let (session, connection, mut signals) = match opened {
+    let (session, connection, mut signals, mut owner_signals, owner) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -125,9 +168,37 @@ fn run_session(
     }
 
     loop {
-        let message = zbus::block_on(std::future::poll_fn(|context| {
-            Stream::poll_next(std::pin::Pin::new(&mut signals), context)
+        // Poll both streams in one `block_on`: the helper's signal stream and
+        // the bus driver's owner-change stream share this transport thread.
+        let next = zbus::block_on(std::future::poll_fn(|context| {
+            if let Poll::Ready(message) =
+                Stream::poll_next(std::pin::Pin::new(&mut signals), context)
+            {
+                return Poll::Ready(SessionSignal::Helper(message));
+            }
+            if let Poll::Ready(Some(signal)) =
+                Stream::poll_next(std::pin::Pin::new(&mut owner_signals), context)
+            {
+                return Poll::Ready(SessionSignal::Owner(signal));
+            }
+            Poll::Pending
         }));
+        let message = match next {
+            SessionSignal::Helper(message) => message,
+            SessionSignal::Owner(signal) => match owner_change_ends_session(&signal, &owner) {
+                Ok(false) => continue,
+                Ok(true) => {
+                    let _ = lines.send(Err(IpcError::Transport(
+                        "D-Bus helper name owner changed during the run".to_string(),
+                    )));
+                    return;
+                }
+                Err(error) => {
+                    let _ = lines.send(Err(error));
+                    return;
+                }
+            },
+        };
         let Some(message) = message else {
             let _ = lines.send(Err(IpcError::Transport(
                 "D-Bus signal stream ended before Done".to_string(),
@@ -156,6 +227,43 @@ fn run_session(
             return;
         }
     }
+}
+
+/// Whether a parsed `NameOwnerChanged` means the helper that answered
+/// `Execute` is gone. Only a signal about the helper's name whose *old* owner
+/// is the session's owner counts: the bus-activated service announces itself
+/// with an empty old owner, which must not end a session. A release or a
+/// replacement then fails closed; a re-announcement of the same owner is
+/// benign. The optional args come from zbus's `Optional<UniqueName>` wire
+/// type, where `None` is the empty string.
+fn owner_change_ends(
+    name: &str,
+    old_owner: Option<&str>,
+    new_owner: Option<&str>,
+    session_owner: &str,
+) -> bool {
+    name == BUS_NAME
+        && old_owner == Some(session_owner)
+        && new_owner.is_none_or(|owner| owner != session_owner)
+}
+
+/// Decode the typed zbus signal into the pure decision above. Argument
+/// decoding can fail on a malformed signal, which fails the session closed
+/// rather than leaving the event iterator waiting for a `Done` that cannot
+/// arrive.
+fn owner_change_ends_session(
+    signal: &NameOwnerChanged,
+    session_owner: &str,
+) -> Result<bool, IpcError> {
+    let args = signal
+        .args()
+        .map_err(|error| transport_error(format!("invalid NameOwnerChanged signal: {error}")))?;
+    Ok(owner_change_ends(
+        args.name().as_str(),
+        args.old_owner().as_ref().map(|owner| owner.as_str()),
+        args.new_owner().as_ref().map(|owner| owner.as_str()),
+        session_owner,
+    ))
 }
 
 fn signal_event(message: &zbus::Message) -> Result<Option<Event>, IpcError> {
@@ -340,8 +448,8 @@ mod tests {
     use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Progress};
 
     use super::{
-        BusPhase, INTERFACE_NAME, OBJECT_PATH, log_event, map_bus_error, map_cancel_result,
-        map_helper_error, progress_event, signal_event,
+        BUS_NAME, BusPhase, INTERFACE_NAME, OBJECT_PATH, log_event, map_bus_error,
+        map_cancel_result, map_helper_error, owner_change_ends, progress_event, signal_event,
     };
     use crate::ipc::{EventStream, IpcError};
 
@@ -600,5 +708,36 @@ mod tests {
             BusPhase::BeforeExecute,
         );
         assert!(!error.to_string().chars().any(char::is_control));
+    }
+
+    #[test]
+    fn name_owner_changed_only_ends_the_session_that_was_answered() {
+        let owner = ":1.42";
+        // A release or replacement of the exact owner that answered Execute
+        // ends the session (fails closed instead of waiting for a lost Done).
+        assert!(owner_change_ends(BUS_NAME, Some(owner), None, owner));
+        assert!(owner_change_ends(
+            BUS_NAME,
+            Some(owner),
+            Some(":1.99"),
+            owner
+        ));
+        // Bus activation announces itself with an empty old owner: benign.
+        assert!(!owner_change_ends(BUS_NAME, None, Some(owner), owner));
+        // Unrelated bus name, unrelated session owner, and a re-announcement
+        // of the same owner are all benign.
+        assert!(!owner_change_ends(
+            "org.example.Other",
+            Some(owner),
+            None,
+            owner
+        ));
+        assert!(!owner_change_ends(BUS_NAME, Some(":1.7"), None, owner));
+        assert!(!owner_change_ends(
+            BUS_NAME,
+            Some(owner),
+            Some(owner),
+            owner
+        ));
     }
 }

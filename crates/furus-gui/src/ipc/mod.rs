@@ -4,6 +4,7 @@
 //! `furus-proto` and is not re-implemented here.
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use furus_proto::{Event, LineError, Plan, from_jsonl_line};
@@ -38,10 +39,25 @@ impl HelperTransport for TransportChoice {
 /// pkexec via [`start_with_fallback`].
 #[must_use]
 pub fn open_helper(prefer_dbus: impl FnOnce() -> bool) -> TransportChoice {
+    open_helper_with_cancel(prefer_dbus, Arc::new(AtomicBool::new(false)))
+}
+
+/// Prefer the system-bus service, sharing `authorization_cancel` with a
+/// pkexec transport so an early Cancel can abort its authorization wait.
+///
+/// D-Bus needs no flag here: its `start` does not wait on polkit. The flag is
+/// threaded through the pkexec branch (and its fallback) only.
+#[must_use]
+pub fn open_helper_with_cancel(
+    prefer_dbus: impl FnOnce() -> bool,
+    authorization_cancel: Arc<AtomicBool>,
+) -> TransportChoice {
     if prefer_dbus() {
         TransportChoice::Dbus(DbusTransport::new())
     } else {
-        TransportChoice::Pkexec(PkexecTransport::new())
+        TransportChoice::Pkexec(PkexecTransport::with_authorization_cancel(
+            authorization_cancel,
+        ))
     }
 }
 

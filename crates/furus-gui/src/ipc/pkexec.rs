@@ -20,6 +20,10 @@ use super::{CancelHandle, EventStream, HelperTransport, IpcError, Started};
 
 const STDERR_LIMIT: usize = 8 * 1024;
 const DEFAULT_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the authorization wait re-checks an early cancellation request.
+/// Without a bounded poll, `recv_timeout` could sleep for the whole budget
+/// after the user pressed Cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Starts `furus-helper --plan … --progress jsonl` through `pkexec`.
@@ -32,6 +36,9 @@ pub struct PkexecTransport {
     args_prefix: Vec<std::ffi::OsString>,
     authorization_timeout: Duration,
     helper_program: PathBuf,
+    /// Set by an early Cancel while `start` is still waiting on polkit, before
+    /// a `CancelHandle` exists to hand back to the caller.
+    authorization_cancel: Arc<AtomicBool>,
 }
 
 impl PkexecTransport {
@@ -47,7 +54,27 @@ impl PkexecTransport {
                 std::env::current_exe().ok().as_deref(),
                 Path::new(HELPER_BIN_PATH),
             ),
+            authorization_cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Construct the production transport sharing an early-cancel flag.
+    ///
+    /// The GUI's cancel bridge holds the other end: a Cancel pressed while
+    /// `start` waits for authorization sets the flag and aborts the wait,
+    /// killing and reaping the helper instead of leaking it for the whole
+    /// authorization budget.
+    #[must_use]
+    pub fn with_authorization_cancel(cancel: Arc<AtomicBool>) -> Self {
+        let mut transport = Self::new();
+        transport.authorization_cancel = cancel;
+        transport
+    }
+
+    /// Clone the flag observed by the authorization wait.
+    #[must_use]
+    pub fn authorization_cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.authorization_cancel)
     }
 
     /// Construct a command-backed transport for tests.
@@ -85,6 +112,7 @@ impl PkexecTransport {
             args_prefix: args_prefix.into_iter().map(Into::into).collect(),
             authorization_timeout,
             helper_program: PathBuf::from("furus-helper"),
+            authorization_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -170,19 +198,24 @@ impl HelperTransport for PkexecTransport {
             }
         };
 
-        let (session, first) = match first_message(&receiver, self.authorization_timeout) {
-            Ok(message) => message,
-            Err(()) => {
-                let _ = cancel_child(&child, None);
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.wait();
-                }
-                let _ = reader.join();
-                drop(plan_file);
+        let (session, first) = match first_message(
+            &receiver,
+            self.authorization_timeout,
+            &self.authorization_cancel,
+        ) {
+            FirstMessage::Ready { session, first } => (session, first),
+            FirstMessage::TimedOut => {
+                abort_start(&child, reader, plan_file);
                 return Err(IpcError::Transport(format!(
                     "no helper event within {}; authorization not completed",
                     format_duration(self.authorization_timeout)
                 )));
+            }
+            FirstMessage::Cancelled => {
+                abort_start(&child, reader, plan_file);
+                return Err(IpcError::Transport(
+                    "cancelled while waiting for helper authorization".to_string(),
+                ));
             }
         };
         let lines = ProcessLines {
@@ -335,16 +368,47 @@ fn cancel_child(
     }
 }
 
+/// Why the authorization wait stopped. `Cancelled` is distinct from a timeout
+/// so an early Cancel can return promptly instead of waiting out the budget.
+enum FirstMessage {
+    Ready {
+        session: String,
+        first: Option<ReaderMessage>,
+    },
+    TimedOut,
+    Cancelled,
+}
+
+/// Kill, reap and join a helper whose start did not complete. This is the
+/// cleanup shared by the authorization timeout and an early cancellation, so
+/// neither path can leave an orphaned process or a temporary plan behind.
+fn abort_start(child: &Arc<Mutex<Child>>, reader: JoinHandle<()>, plan_file: PlanFile) {
+    let _ = cancel_child(child, None);
+    if let Ok(mut child) = child.lock() {
+        let _ = child.wait();
+    }
+    let _ = reader.join();
+    drop(plan_file);
+}
+
 fn first_message(
     receiver: &Receiver<ReaderMessage>,
     timeout: Duration,
-) -> Result<(String, Option<ReaderMessage>), ()> {
+    cancel: &AtomicBool,
+) -> FirstMessage {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(());
+        if cancel.load(Ordering::Acquire) {
+            return FirstMessage::Cancelled;
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if std::time::Instant::now() >= deadline {
+            return FirstMessage::TimedOut;
+        }
+        // Bound each wait so a Cancel arriving mid-poll is seen within
+        // CANCEL_POLL instead of at the end of the authorization budget.
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(CANCEL_POLL);
         match receiver.recv_timeout(remaining) {
             Ok(ReaderMessage::Line(line)) if is_empty_line(&line) => continue,
             Ok(message @ ReaderMessage::Line(_)) => {
@@ -352,11 +416,24 @@ fn first_message(
                     ReaderMessage::Line(line) => session_from_line(line),
                     ReaderMessage::Error(_) | ReaderMessage::Exit { .. } => String::new(),
                 };
-                return Ok((session, Some(message)));
+                return FirstMessage::Ready {
+                    session,
+                    first: Some(message),
+                };
             }
-            Ok(message) => return Ok((String::new(), Some(message))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok((String::new(), None)),
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(()),
+            Ok(message) => {
+                return FirstMessage::Ready {
+                    session: String::new(),
+                    first: Some(message),
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return FirstMessage::Ready {
+                    session: String::new(),
+                    first: None,
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -681,7 +758,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use furus_proto::{
@@ -922,6 +1000,81 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!process.exists(), "timed-out helper is reaped");
+        let _ = fs::remove_file(marker);
+    }
+
+    #[test]
+    fn with_authorization_cancel_shares_the_injected_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let transport = PkexecTransport::with_authorization_cancel(Arc::clone(&flag));
+        assert!(
+            !transport
+                .authorization_cancel_handle()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            transport
+                .authorization_cancel_handle()
+                .load(std::sync::atomic::Ordering::Acquire),
+            "the transport observes the caller's Cancel"
+        );
+    }
+
+    #[test]
+    fn cancelling_during_authorization_aborts_promptly_and_reaps_helper() {
+        let _serial = TEST_LOCK.lock().expect("test lock is available");
+        let marker = std::env::temp_dir().join(format!(
+            "furus-early-cancel-pid-{}-{}",
+            std::process::id(),
+            super::TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let before = prefixed_plan_files();
+        let script = format!("echo $$ > '{}'; exec sleep 30", marker.display());
+        let mut transport = transport(&script);
+        let cancel = transport.authorization_cancel_handle();
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        // Wait until the stub's pid is on disk so the helper is definitely
+        // spawned before the early Cancel arrives; no root or pkexec involved.
+        let wait_for_marker = marker.clone();
+        let trigger = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if wait_for_marker.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started_at = Instant::now();
+        let result = transport.start(&plan());
+        trigger.join().expect("cancel trigger completed");
+        assert!(
+            matches!(
+                result,
+                Err(IpcError::Transport(message))
+                    if message == "cancelled while waiting for helper authorization"
+            ),
+            "an early cancel is a cancellation, not an authorization timeout"
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_secs(2),
+            "cancel must abort promptly, not wait out the 120 s budget"
+        );
+        assert_eq!(prefixed_plan_files(), before, "cancelled plan is removed");
+        let pid: u32 = fs::read_to_string(&marker)
+            .expect("stub recorded its process id")
+            .trim()
+            .parse()
+            .expect("stub process id parses");
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..100 {
+            if !process.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.exists(), "cancelled helper is killed and reaped");
         let _ = fs::remove_file(marker);
     }
 

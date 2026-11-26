@@ -14,7 +14,7 @@
 //! wait only for the *spawned* process's exit status on a background thread.
 
 use std::io::Write;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 
 /// Outcome of one clipboard write attempt.
@@ -47,6 +47,54 @@ impl CommandBackend {
     }
 }
 
+/// The slice of `std::process::Child` the reaping guard needs. The trait
+/// exists solely so the kill-then-wait Drop behaviour is unit-testable with a
+/// fake; production uses the one `Child` impl below.
+trait ReapableChild {
+    fn try_kill(&mut self) -> std::io::Result<()>;
+    fn reap(&mut self) -> std::io::Result<ExitStatus>;
+}
+
+impl ReapableChild for Child {
+    fn try_kill(&mut self) -> std::io::Result<()> {
+        self.kill()
+    }
+
+    fn reap(&mut self) -> std::io::Result<ExitStatus> {
+        self.wait()
+    }
+}
+
+/// Owns a spawned helper from the instant it is created so no exit path can
+/// leave a zombie. On `Drop` it kills the process if it is still running, then
+/// always waits to collect its status (`Child::wait` is idempotent, so an
+/// explicit reap earlier is safe). A failed stdin write, a failed waiter spawn
+/// and a panic on the waiter thread all go through this guard.
+struct ReapOnDrop<C: ReapableChild>(Option<C>);
+
+impl<C: ReapableChild> ReapOnDrop<C> {
+    fn new(child: C) -> Self {
+        Self(Some(child))
+    }
+
+    fn reap(&mut self) -> std::io::Result<ExitStatus> {
+        self.0
+            .as_mut()
+            .expect("reap guard holds its child until drop")
+            .reap()
+    }
+}
+
+impl<C: ReapableChild> Drop for ReapOnDrop<C> {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            // Best effort: an already-exited child returns InvalidInput here.
+            let _ = child.try_kill();
+            let _ = child.reap();
+        }
+    }
+}
+
 impl ClipboardBackend for CommandBackend {
     fn copy(&self, text: &str) -> ClipboardOutcome {
         let mut child = match Command::new(self.program)
@@ -68,23 +116,29 @@ impl ClipboardBackend for CommandBackend {
             Err(error) => return ClipboardOutcome::Failed(sanitize(&error.to_string())),
         };
 
-        // Feed the helper and close stdin so it observes EOF and commits the
-        // selection. Dropping the handle at the end of this scope is the EOF.
-        if let Some(mut stdin) = child.stdin.take()
+        // Take stdin before wrapping the child: the guard then owns every
+        // later exit path, including a failed stdin write or waiter spawn.
+        let stdin = child.stdin.take();
+        let helper = ReapOnDrop::new(child);
+        if let Some(mut stdin) = stdin
             && let Err(error) = stdin.write_all(text.as_bytes())
         {
-            let _ = child.kill();
+            // `helper` drops here: kill + reap, no zombie.
             return ClipboardOutcome::Failed(sanitize(&error.to_string()));
         }
+        // `stdin` drops here so the helper sees EOF and commits the selection
+        // before the waiter collects its status.
 
-        // Wait for the spawned process on a short-lived background thread.
-        // `child.wait()` does not read the piped stderr, so it cannot hang on
-        // a daemon that inherited the descriptor; the caller joins this
-        // thread to obtain the status synchronously.
+        // Wait on a short-lived background thread. `Child::wait` does not read
+        // the piped stderr, so it cannot hang on a daemon that inherited the
+        // descriptor; the caller joins to obtain the status synchronously.
         let program = self.program;
         let waiter = thread::Builder::new()
             .name("furus-clipboard-wait".to_string())
-            .spawn(move || child.wait());
+            .spawn(move || {
+                let mut helper = helper;
+                helper.reap()
+            });
         let status = match waiter {
             Ok(handle) => match handle.join() {
                 Ok(status) => status,
@@ -337,5 +391,49 @@ mod tests {
         assert_eq!(sanitize("a\nb"), "a?b");
         assert_eq!(sanitize("caf\u{e9}"), "caf?");
         assert_eq!(sanitize(""), "unknown error");
+    }
+
+    /// Records kill/wait calls so the reaping guarantee is observable without
+    /// spawning a real process (the crate forbids unsafe, so no waitpid probes).
+    struct RecordingChild {
+        calls: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl ReapableChild for RecordingChild {
+        fn try_kill(&mut self) -> std::io::Result<()> {
+            self.calls.borrow_mut().push("kill");
+            Ok(())
+        }
+
+        fn reap(&mut self) -> std::io::Result<ExitStatus> {
+            self.calls.borrow_mut().push("wait");
+            Ok(ExitStatus::from_raw(0))
+        }
+    }
+
+    #[test]
+    fn reap_guard_kills_and_waits_on_drop() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        {
+            let _guard = ReapOnDrop::new(RecordingChild {
+                calls: Rc::clone(&calls),
+            });
+            // No explicit reap: Drop must kill the child and collect its status
+            // so it cannot be left as a zombie.
+        }
+        assert_eq!(*calls.borrow(), ["kill", "wait"]);
+    }
+
+    #[test]
+    fn reap_guard_returns_status_and_stays_safe_after_an_explicit_reap() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut guard = ReapOnDrop::new(RecordingChild {
+            calls: Rc::clone(&calls),
+        });
+        assert!(guard.reap().expect("fake child reaps").success());
+        assert_eq!(*calls.borrow(), ["wait"]);
+        drop(guard);
+        // Child::wait is idempotent; the extra best-effort kill is harmless.
+        assert_eq!(*calls.borrow(), ["wait", "kill", "wait"]);
     }
 }

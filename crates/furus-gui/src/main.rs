@@ -60,7 +60,7 @@ use furus_gui::checksum::{
 use furus_gui::clipboard::ClipboardOutcome;
 use furus_gui::config_bridge::GuiPrefs;
 use furus_gui::i18n_bridge::LocaleCatalog;
-use furus_gui::ipc::{IpcError, PkexecTransport, open_helper, start_with_fallback};
+use furus_gui::ipc::{IpcError, PkexecTransport, open_helper_with_cancel, start_with_fallback};
 use furus_gui::picker::PickerOutcome;
 use furus_gui::run::{CancelRequest, DeviceFacts, LogEntry, Run, RunState};
 use furus_gui::state::{GuiState, WindowsImageOption};
@@ -358,26 +358,80 @@ fn device_label(device: &Device) -> String {
     label
 }
 
-/// Read-only mount-state summary from `/proc/self/mounts` (display
-/// facts only; reads of `/proc` are allowed for the GUI).
-fn mount_summary(device: &Device) -> String {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
-        return "mount state unknown".to_string();
+/// Whether a `/proc/self/mounts` source names the selected disk or one of its
+/// partitions. Classic disks append the number (`sdb1`); NVMe, mmc/SD and
+/// loop nodes append a `p` separator (`nvme0n1p1`, `mmcblk0p1`, `loop0p1`).
+/// A bare-digit suffix is only unambiguous when the disk name itself does not
+/// end in a digit (`nvme0n2` is another namespace, not a partition of
+/// `nvme0n1`).
+fn mount_source_matches(source: &str, dev_path: &str) -> bool {
+    if source == dev_path {
+        return true;
+    }
+    let Some(tail) = source.strip_prefix(dev_path) else {
+        return false;
     };
+    if let Some(digits) = tail.strip_prefix('p') {
+        return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    !tail.is_empty()
+        && tail.bytes().all(|byte| byte.is_ascii_digit())
+        && !dev_path.as_bytes().last().is_some_and(u8::is_ascii_digit)
+}
+
+/// Decode the two octal escapes worth showing in a one-line status: `\040`
+/// (space) and `\134` (backslash). Tab/newline escapes stay verbatim so a
+/// hostile mountpoint cannot inject a control character into the status line.
+/// Splitting is done on the raw field first, so an escape never becomes a
+/// field boundary; an unknown escape is left as written rather than guessed.
+fn unescape_mount_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(index) = rest.find('\\') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let decoded = match after.as_bytes().get(1..4) {
+            Some(b"040") => Some(' '),
+            Some(b"134") => Some('\\'),
+            _ => None,
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pure form of [`mount_summary`] over an already-read mount table, so the
+/// matching and escaping rules are testable without a real mount namespace.
+fn mount_summary_from_table(mounts: &str, dev_path: &str) -> String {
     for line in mounts.lines() {
         let Some((source, rest)) = line.split_once(' ') else {
             continue;
         };
-        let same = source == device.dev_path
-            || source
-                .strip_prefix(&device.dev_path)
-                .is_some_and(|tail| tail.chars().all(|c| c.is_ascii_digit()));
-        if same {
+        if mount_source_matches(source, dev_path) {
             let target = rest.split(' ').next().unwrap_or("?");
-            return format!("mounted at {target}");
+            return format!("mounted at {}", unescape_mount_field(target));
         }
     }
     "not mounted".to_string()
+}
+
+/// Read-only mount-state summary from `/proc/self/mounts` (display
+/// facts only; reads of `/proc` are allowed for the GUI).
+fn mount_summary(device: &Device) -> String {
+    match std::fs::read_to_string("/proc/self/mounts") {
+        Ok(mounts) => mount_summary_from_table(&mounts, &device.dev_path),
+        Err(_) => "mount state unknown".to_string(),
+    }
 }
 
 fn step_name(step: &Step) -> &'static str {
@@ -415,6 +469,8 @@ fn describe_plan(plan: &Plan) -> String {
 /// The `Run` owns a `CancelRequest` whose action is `bridge.request()`. The
 /// handle only exists once the worker has started the transport, so an early
 /// cancellation is latched and delivered at `install` instead of being lost.
+/// The same request also sets `early_cancel`, which the pkexec transport reads
+/// while it waits on polkit — before any `CancelHandle` can be installed.
 #[derive(Clone, Default)]
 struct CancelBridge {
     inner: Arc<Mutex<CancelBridgeInner>>,
@@ -425,6 +481,7 @@ struct CancelBridgeInner {
     requested: bool,
     fired: bool,
     sink: Option<Box<dyn Fn() + Send>>,
+    early_cancel: Arc<AtomicBool>,
 }
 
 impl CancelBridge {
@@ -432,6 +489,7 @@ impl CancelBridge {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        inner.early_cancel.store(true, Ordering::Release);
         if inner.fired {
             return;
         }
@@ -440,6 +498,17 @@ impl CancelBridge {
             sink();
             inner.fired = true;
         }
+    }
+
+    /// Flag watched by the transport while `start` is still waiting on the
+    /// helper. The worker holds a clone; a Cancel from the UI reaches it
+    /// without waiting for `install`.
+    fn early_cancel(&self) -> Arc<AtomicBool> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .early_cancel
+            .clone()
     }
 
     /// Install the worker's cancellation action. A request made before the
@@ -758,8 +827,16 @@ fn finish_run_as_failed(session: &mut Session, code: &str, message: String) {
 /// Transport work runs here because `start` may block on polkit for the whole
 /// authorization budget. No Slint API is touched from this thread.
 fn run_worker(plan: Plan, bridge: CancelBridge, sender: mpsc::Sender<RunMessage>) {
-    let mut transport = open_helper(prefer_system_bus);
-    match start_with_fallback(&mut transport, &plan, || Box::new(PkexecTransport::new())) {
+    // A Cancel pressed while pkexec authenticates must reach the transport
+    // before `Started` (and its CancelHandle) exists. Share the bridge's flag
+    // with both the preferred and the fallback pkexec transport.
+    let early_cancel = bridge.early_cancel();
+    let mut transport = open_helper_with_cancel(prefer_system_bus, Arc::clone(&early_cancel));
+    match start_with_fallback(&mut transport, &plan, || {
+        Box::new(PkexecTransport::with_authorization_cancel(Arc::clone(
+            &early_cancel,
+        )))
+    }) {
         Ok(started) => {
             bridge.install({
                 let cancel = started.cancel.clone();

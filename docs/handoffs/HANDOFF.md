@@ -5,7 +5,22 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-26)
 
-**Current: Slice 11/12** — four `furus-core` audit groups: (A)
+**Current: Slice 12/12 — COMPLETE.** The final S40 slice is implemented
+and gate-verified (all four gates green: 2141 passed / 0 failed / 29
+ignored); the tree is left **uncommitted** for the reviewer (coder does not
+commit). It closes five `furus-gui` audit fixes: pkexec early cancellation
+while `start` waits on polkit, D-Bus `NameOwnerChanged` fail-closed session
+ownership, `mount_summary` `p<N>` partition naming plus octal unescape
+(found absent during inspection and implemented here despite earlier
+reports it was done), zenity/kdialog Cancel classification, and clipboard
+child reaping. No unsafe site was added and `furus-gui` keeps
+`#![forbid(unsafe_code)]`. The **S40 remediation is complete pending the
+final reviewer review and commit** of this slice. Final report:
+`docs/handoffs/HANDOFF-S40.md`; per-slice record:
+`docs/handoffs/HANDOFF-S40-slice-11.md` (slice 12 has no separate slice
+handoff — this section and `HANDOFF-S40.md` are its record).
+
+**Previous: Slice 11/12** — four `furus-core` audit groups: (A)
 `options.persistence` now stamps `Layout::Persistence` on the
 `Mkpart` step so the 256 MiB ext4 tail exists on the medium, the
 data partition keeps its caller `data_type` (only the tail is Linux),
@@ -18,8 +33,8 @@ read with duplicate defects counted once; (D) decompression is
 cancellable inside every bounded stdout pull, wired through the real
 write loop. `fs/tool.rs` and `furus-helper/src/process.rs` required
 no change and the reasons are recorded. Implemented and gate-verified
-(all six gates green: 2131 passed / 0 failed / 29 ignored); awaiting
-reviewer audit and commit (coder does not commit). Authoritative record:
+(all six gates green: 2131 passed / 0 failed / 29 ignored); reviewed
+and committed as `1d766c5` (`(slice 11/12)`). Authoritative record:
 `docs/handoffs/HANDOFF-S40-slice-11.md`.
 
 **Previous: Slice 10/12** — four `furus-linux` write-adapter fixes:
@@ -102,25 +117,25 @@ semantic checks, image digest, live device identity and safety verdict),
 committed as `fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`.
 **Slice 1/12** — whole-disk release before copy mount and FreeDOS
 short-circuit, committed as `34f73ea`; record
-`docs/handoffs/HANDOFF-S40-slice-1.md`. All ten slices are summarised
+`docs/handoffs/HANDOFF-S40-slice-1.md`. All twelve slices are summarised
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 12/12** — GUI IPC cancellation (`NameOwnerChanged`),
-`mount_summary` NVMe/SD/loop naming plus octal unescape, zenity
-cancellation, clipboard child reaping, and the final `TECHNICAL.md`
-+ `HANDOFF-S40.md`. Wait for the main session's diagnosis and hand it
-through coder → reviewer one command at a time. Do not push, tag or
-invoke `publisher`: the user has not authorized publication of any
-S40 slice.
+**Next: none — Slice 12/12 is done.** GUI IPC cancellation
+(`NameOwnerChanged`), `mount_summary` NVMe/SD/loop naming plus octal
+unescape, zenity cancellation, clipboard child reaping, and the final
+`TECHNICAL.md` + `HANDOFF-S40.md` are all in place. The reviewer's only
+remaining action is to audit and commit the uncommitted Slice 12 tree;
+then mark it committed here with its hash. Do not push, tag or invoke
+`publisher`: the user has not authorized publication of any S40 slice.
+There is no Slice 13.
 
-Gates at slice 11: see `docs/handoffs/HANDOFF-S40-slice-11.md` for the
-exact results of `cargo fmt --all`,
-`cargo check -p furus-core --all-targets`,
-`cargo fmt --all -- --check`,
+Final gates (Slice 12, all exit 0): `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2131 passed / 0 failed / 29 ignored) and
-`git diff --check`. The rest of this file is the older Windows To Go
+`cargo test --workspace` (2141 passed / 0 failed / 29 ignored across 30
+result lines) and `git diff --check`. Final report:
+`docs/handoffs/HANDOFF-S40.md`; prior detail:
+`docs/handoffs/HANDOFF-S40-slice-11.md`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 
 ## 1. Objective (user's task, verbatim intent)
