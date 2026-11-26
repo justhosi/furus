@@ -3651,3 +3651,84 @@ unmatched, but if `N` coincides with a real partition minor on the
 target disk the alias does exist and the mount is unmounted — a
 coincidental collision, not a proven identification. Full record:
 `docs/handoffs/HANDOFF-S40-slice-8.md`.
+
+### Slice 9/12 — helper session, image, plan and claim hardening
+
+Five independent helper-side fixes, all behind the same rule: a
+privileged helper must base a decision on the *kernel object it will
+use*, never on a pathname or pid text it merely looked at earlier.
+
+1. **Race-free single-session lock.** `claim_lock` used `create_new` on
+   root/`.lock`, read a pid, and — when the pid looked dead — unlinked
+   that path and retried. A second helper could therefore unlink the
+   inode a live process still held and create a fresh inode of its own,
+   so both helpers believed they owned the lock. `session.rs` now opens
+   the path **once** (`O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW`, mode 0600)
+   and holds an exclusive `flock` on that single fd for the whole run;
+   `Session` owns the fd and closes it on drop. A second non-blocking
+   `flock` fails with code `"busy"`; the pid text is only a human hint,
+   never the authority. When a holder dies the kernel drops its flock
+   and the next claimant overwrites the stale pid **in place** on the
+   same inode. Nothing unlinks `.lock`, neither on claim, in `sweep`,
+   nor on drop: unlinking a path another process holds a flock on is
+   exactly the race being removed. `O_NOFOLLOW` also stops a planted
+   symlink from redirecting the pid write. Trade-off: the lock file is
+   now a persistent on-disk artifact after a run (the session directory
+   is still removed); tests assert the inode survives and is reclaimable.
+   Deterministic serialization tests use two acquisitions on one fd,
+   no sleeps or subprocesses.
+2. **Image TOCTOU / `msdos_dir`.** `check_image` used `fs::metadata`,
+   which follows symlinks, and the digest phase reopened the path
+   separately, so a link swapped between the two could redirect the
+   privileged read. Both phases now use one `open_image` helper with
+   `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`; the fast facts come from `fstat` on
+   that fd, and the digest hashes the same fd through a cancellable
+   progress-reading adapter over `furus_core::hash::hash_reader`. A
+   symlink at the plan path is refused by the kernel at open time in
+   both phases with `image_unreadable`. The MS-DOS directory rules in
+   `check_steps` were *extended* (not duplicated): a hand-built plan
+   must supply an absolute path, with no `..` component and no symlink
+   anywhere in the existing ancestor chain (each prefix is checked
+   with `symlink_metadata`, never canonicalised). Trade-off: a plan
+   whose `msdos_dir` is relative is now refused even if a caller would
+   have resolved it against the helper's cwd — fail closed is the
+   required behaviour for a root reader.
+3. **`Mkfs.filesystem` consistency.** The CLI pre-flight rejects a
+   step that formats a filesystem different from `options.filesystem`,
+   but a hand-built plan could bypass it and name one step while the
+   rest of the plan described another. `check_steps` now repeats the
+   check helper-side, refusing with `invalid_step` and a message naming
+   both values. Existing bootloader-pairing tests were updated to
+   keep the mkfs step consistent with the options they mutate, so each
+   rule remains tested in isolation.
+4. **D-Bus plan cap and claim release.** The D-Bus `Execute` method
+   hands the helper an owned `String` before any helper code runs; it
+   was parsed without a size limit, unlike the CLI's 1 MiB file
+   pre-flight. `Registry::execute` now calls `check_plan_size` before
+   claiming the slot or parsing, reusing `validate::MAX_PLAN_BYTES`
+   (1,048,576 bytes) and returning `invalid_plan` for oversized input.
+   On `Opening::Failed` (and on a disconnected worker channel),
+   `execute` also releases the busy claim explicitly instead of relying
+   on the worker's `ClaimGuard` dropping at an arbitrary later time —
+   a failed open could otherwise look `Busy` to a caller that arrived
+   in between. Trade-off: a check on string length cannot undo the
+   transport's own allocation; it does prevent the large `Plan` parse
+   and the wedged slot.
+5. **Dead `Action::Serve(RunArgs)`.** `serve()` takes no arguments and
+   `main` ignored the payload; `parse` constructed a bogus empty
+   `RunArgs{plan: "", progress: false}` only to satisfy the variant.
+   The variant is now a unit `Action::Serve`. `RunArgs` itself stays —
+   it is the real payload of `Action::Run` and of `run(&RunArgs)`.
+
+Honest limits: the `flock` tests exercise two claims from one process
+on a scratch inode; they prove serialization and in-place reclaim but
+not cross-process behavior (Linux flock is associated with the open
+file description, so separate `open()` calls in one process do contend).
+`O_NOFOLLOW` is verified with a planted symlink, not with an attacker
+swapping a live image mid-hash; the bytes of a regular file can still
+change between digest and S17's write, which remains the open PLAN §6
+"pass the image as an fd" obligation. The D-Bus cap is checked after
+zbus has materialised the `String`, so it bounds helper-side parsing,
+not the transport's own buffering. No system bus, polkit daemon,
+privileged device or real block node was used in tests: everything is
+a fixture. Full record: `docs/handoffs/HANDOFF-S40-slice-9.md`.

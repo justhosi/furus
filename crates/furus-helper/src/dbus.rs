@@ -702,6 +702,12 @@ impl Registry {
             }
         }
 
+        // The D-Bus input is attacker-controlled and already a String
+        // by the time zbus hands it over: cap it before it is parsed
+        // into a Plan (or a claim is taken), just like the CLI's
+        // --plan pre-flight. A plan is a small document.
+        Self::check_plan_size(plan_json)?;
+
         // 2. + 3. Claim the single slot under ONE lock acquisition,
         //    installing this run's fresh `Cancel` at the same breath
         //    (a cancelled leftover of a previous run must never leak
@@ -782,12 +788,23 @@ impl Registry {
         // the one every event of the run carries.
         match rx.recv() {
             Ok(Opening::Started(session)) => Ok(session),
-            Ok(Opening::Failed(code, message)) => Err(ServiceError::from_session(code, message)),
-            Err(_disconnected) => Err(ServiceError::internal(
-                "io",
-                "the furus-session worker ended without reporting its session (a helper bug)"
-                    .to_string(),
-            )),
+            Ok(Opening::Failed(code, message)) => {
+                // The worker's guard will also clear the claim, but
+                // `execute` returns as soon as it receives the
+                // report. Release it here too, so a second caller is
+                // never refused `Busy` by a run that already failed
+                // to open (and so no path depends on thread timing).
+                self.release_claim();
+                Err(ServiceError::from_session(code, message))
+            }
+            Err(_disconnected) => {
+                self.release_claim();
+                Err(ServiceError::internal(
+                    "io",
+                    "the furus-session worker ended without reporting its session (a helper bug)"
+                        .to_string(),
+                ))
+            }
         }
     }
 
@@ -882,6 +899,19 @@ impl Registry {
         *self.lock_state() = None;
     }
 
+    /// The D-Bus half of the 1 MiB plan cap shared with the CLI's
+    /// pre-flight and the helper's file loader. Checked before any
+    /// parse allocation and before the busy claim is taken.
+    fn check_plan_size(plan_json: &str) -> Result<(), ServiceError> {
+        if plan_json.len() > validate::MAX_PLAN_BYTES {
+            return Err(ServiceError::invalid_plan(
+                "the plan is larger than 1 MiB - a plan is a small document; rebuild the plan"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Parse `plan_json` and run the validator; both refusals are the
     /// one `InvalidPlan` class, carrying their rule code in the
     /// message (`device_text` as the belt over the suspenders, like
@@ -890,6 +920,7 @@ impl Registry {
         plan_json: &str,
         env: &validate::Env,
     ) -> Result<validate::Validated, ServiceError> {
+        Self::check_plan_size(plan_json)?;
         let plan: furus_proto::Plan = serde_json::from_str(plan_json).map_err(|source| {
             ServiceError::invalid_plan(device_text(&format!(
                 "the plan is not valid JSON: {source}"

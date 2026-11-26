@@ -5,7 +5,19 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
 
-**Current: Slice 8/12** — Linux mount/watch/wipe correctness fixes
+**Current: Slice 9/12** — helper hardening across five independent
+bugs: race-free single-session `flock` on one persistent fd (no unlink
+or recreate of a live lock inode), image `O_NOFOLLOW` open with the
+digest hashing that fd plus additive `msdos_dir` path-shape rules,
+helper-side `Mkfs.filesystem` consistency as defence in depth, a D-Bus
+1 MiB plan cap before parse/claim with synchronous `Claim` release on
+`Opening::Failed`, and removal of the dead `RunArgs` payload on
+`Action::Serve`. Implemented and gate-verified (all five gates green:
+2111 passed / 0 failed / 29 ignored); awaiting reviewer audit and
+commit (coder does not commit). Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-9.md`.
+
+**Previous: Slice 8/12** — Linux mount/watch/wipe correctness fixes
 (eight related bugs): raw mountpoint identity for unmount syscalls,
 `/proc/thread-self/mountinfo` with a narrow fallback, one shared
 deepest-first `unmount_order` for every host-unmount path (stacked mounts
@@ -13,12 +25,10 @@ deduped), fail-closed Btrfs/by-uuid mount-source resolution, unpredictable
 `0o700` copy-mount directories, a bounded cancellable wait for
 `/dev/<part>`, `p<N>` partition numbers on NVMe/mmc/loop, and
 `NETLINK_KOBJECT_UEVENT` uevents replacing inotify on sysfs with a pure
-parse seam and a 2 s poll fallback. Implemented and gate-verified (all
-six gates green: 2101 passed / 0 failed / 29 ignored); awaiting reviewer
-audit and commit (coder does not commit). Authoritative record:
-`docs/handoffs/HANDOFF-S40-slice-8.md`.
+parse seam and a 2 s poll fallback. Reviewed and committed as `39e2ee3`
+(`(slice 8/12)`). Record: `docs/handoffs/HANDOFF-S40-slice-8.md`.
 
-**Previous: Slice 7/12** — graceful symlink fallback on FAT32/exFAT:
+**Before that: Slice 7/12** — graceful symlink fallback on FAT32/exFAT:
 `EPERM`, `EOPNOTSUPP`/`ENOTSUP` and `ENOSYS` from `symlink(2)` are
 classified by raw errno in `copy::dest`, and the copy walk falls back
 to the existing dereference-and-copy-as-regular-file path with an
@@ -62,21 +72,22 @@ semantic checks, image digest, live device identity and safety verdict),
 committed as `fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`.
 **Slice 1/12** — whole-disk release before copy mount and FreeDOS
 short-circuit, committed as `34f73ea`; record
-`docs/handoffs/HANDOFF-S40-slice-1.md`. All eight slices are summarised
+`docs/handoffs/HANDOFF-S40-slice-1.md`. All nine slices are summarised
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 9/12** — helper `flock` race, image TOCTOU / `msdos_dir`,
-mkfs/filesystem mismatch, D-Bus plan cap + claim release, and unused
-`RunArgs`. Wait for the main session's diagnosis and hand it through
-coder → reviewer one command at a time. Do not push, tag or invoke
+**Next: Slice 10/12** — O_DIRECT tail partial block, bounce
+`zero_range`, 4096-aligned 256 KiB buffer, and
+`DeviceOpener::data_ranges` in `crates/furus-linux/src/adapter.rs`.
+Wait for the main session's diagnosis and hand it through coder →
+reviewer one command at a time. Do not push, tag or invoke
 `publisher`: the user has not authorized publication of any S40 slice.
 
-Gates at slice 8: see `docs/handoffs/HANDOFF-S40-slice-8.md` for the
-exact results of `cargo check -p furus-linux --all-targets`,
-`cargo check -p furus-helper`, `cargo fmt --all -- --check`,
+Gates at slice 9: see `docs/handoffs/HANDOFF-S40-slice-9.md` for the
+exact results of `cargo check -p furus-helper --all-targets`,
+`cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2101 passed / 0 failed / 29 ignored) and
+`cargo test --workspace` (2111 passed / 0 failed / 29 ignored) and
 `git diff --check`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 

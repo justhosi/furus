@@ -88,7 +88,8 @@ enum Action {
     /// The one privileged argv form.
     Run(RunArgs),
     /// Serve the D-Bus object instead of running one plan (S06 5b).
-    Serve(RunArgs),
+    /// No `RunArgs`: `serve()` has no plan or sink of its own.
+    Serve,
 }
 
 fn usage() -> &'static str {
@@ -170,12 +171,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
         if progress.is_some() {
             return Err("--progress belongs to --plan, not to --dbus".to_string());
         }
-        // The service has no plan or sink of its own; the struct is
-        // only a carrier so `main` has one privileged entry point.
-        return Ok(Action::Serve(RunArgs {
-            plan: PathBuf::new(),
-            progress: false,
-        }));
+        return Ok(Action::Serve);
     }
     let Some(plan) = plan else {
         return Err("no --plan and no --dbus given".to_string());
@@ -208,7 +204,7 @@ fn main() {
             0
         }
         Ok(Action::Run(run_args)) => run(&run_args),
-        Ok(Action::Serve(_)) => serve(),
+        Ok(Action::Serve) => serve(),
     };
     let _ = io::stdout().flush();
     // No destructor needs running at this point (sessions were dropped

@@ -13,30 +13,34 @@
 //!
 //! The lock protocol in one paragraph, because it is the contract that
 //! keeps two helpers from ever driving the box at once (PLAN §6 "one
-//! session at a time"): root/`.lock` is created with `create_new` and
-//! stores *the locking run's own pid* — chosen over a pid in the
-//! session directory because the lock may already be the only on-disk
-//! trace of a run that died before it got a session id. A second helper
-//! meeting an existing lock reads the pid: `/proc/<pid>` present means
-//! another session is genuinely running (fail with code `"busy"`);
-//! absent means the lock is a crash leftover — remove it once and
-//! retry. A lock whose pid cannot be parsed is treated as stale for the
-//! same reason: the helper is the only writer of this file, so an
-//! unparseable one can only come from a crash mid-write, and wedging
-//! every future run behind it would be worse than racing a dying one
-//! (the retry loses at most one removal).
+//! session at a time"): root/`.lock` is opened **once** with `O_CREAT`
+//! (and `O_NOFOLLOW`) and one exclusive `flock` is held on that single
+//! fd for the whole run. The file stores *the locking run's own pid* —
+//! chosen over a pid in the session directory because the lock may
+//! already be the only on-disk trace of a run that died before it got a
+//! session id. A second helper's non-blocking `flock` fails while a
+//! live run holds the lock (fail with code `"busy"`, naming the pid
+//! written there when it can be read). When a holder dies the kernel
+//! drops its flock automatically, so the next opener takes the **same
+//! inode** and overwrites the stale pid in place. The lock file is
+//! never unlinked: unlinking a path another process still holds a
+//! flock on would let that process and a fresh claimant both own a
+//! lock, which is the race this protocol exists to prevent.
 //!
 //! [`sweep`] runs before every claim and clears the crash leftovers
-//! this implies: session directories whose `pid` names a dead process,
-//! and a stale `.lock`. It never follows symlinks (`symlink_metadata`
-//! throughout), never removes anything that is not a directory directly
-//! under `root`, and ignores errors that merely mean "already gone" —
-//! two helpers sweeping concurrently is a normal race, not an incident.
+//! this implies: session directories whose `pid` names a dead process.
+//! It never touches `.lock` (only the flock decides ownership), never
+//! follows symlinks (`symlink_metadata` throughout), never removes
+//! anything that is not a directory directly under `root`, and ignores
+//! errors that merely mean "already gone" — two helpers sweeping
+//! concurrently is a normal race, not an incident.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -45,6 +49,7 @@ use std::path::PathBuf;
 use furus_core::error::CoreError;
 use furus_core::text::device_text;
 use furus_proto::Plan;
+use rustix::fs::FlockOperation;
 
 /// The default session root a real helper uses. [`Session::create`]
 /// deliberately takes the root as a parameter so the unit tests can
@@ -170,15 +175,27 @@ impl From<SessionError> for CoreError {
     }
 }
 
-/// One live session: id, directory and lock file, removed on drop.
+/// One live session: id, directory and the one fd holding the lock.
 #[derive(Debug)]
 pub struct Session {
     id: String,
-    /// The two paths [`Drop`] cleans up, stored as built (never
-    /// re-derived at drop time) so buggy re-derivation can never widen
-    /// the cleanup to the root.
+    /// The path [`Drop`] cleans up, stored as built (never re-derived
+    /// at drop time) so buggy re-derivation can never widen the
+    /// cleanup to the root.
     dir: PathBuf,
-    lock_path: PathBuf,
+    /// Declared last so the flock outlives every cleanup step: dropping
+    /// this file is what releases the lock. The `.lock` path itself is
+    /// deliberately left in place for the next run to reclaim in place.
+    _lock: SessionLock,
+}
+
+/// The single-session flock, held on the one fd opened for `.lock`.
+/// There is no `Drop` impl on purpose: closing the fd releases the
+/// kernel lock, and unlinking the path here would race a new claimant.
+#[derive(Debug)]
+struct SessionLock {
+    // Kept solely to hold the flock; closing it releases the lock.
+    _file: fs::File,
 }
 
 impl Session {
@@ -204,21 +221,20 @@ impl Session {
         sweep(root);
 
         let lock_path = root.join(LOCK_NAME);
-        claim_lock(&lock_path).into_error()?;
+        let lock = claim_lock(&lock_path).map_err(ClaimFailure::into_error)?;
 
         let dir = root.join(id.as_str());
         if let Err(err) = prepare_dir(&dir, plan) {
-            // Now the lock (and any partial directory) is ours alone,
-            // so releasing them cannot race a live run.
+            // The lock and any partial directory are ours alone;
+            // returning drops the flock, so no other run is wedged.
             let _ = fs::remove_dir_all(&dir);
-            let _ = fs::remove_file(&lock_path);
             return Err(err);
         }
 
         Ok(Session {
             id: id.into_inner(),
             dir,
-            lock_path,
+            _lock: lock,
         })
     }
 
@@ -245,32 +261,33 @@ impl Session {
 }
 
 impl Drop for Session {
-    /// Remove the session directory and the lock file, best effort.
+    /// Remove the session directory, best effort. The lock file stays:
+    /// its inode is the rendezvous, and dropping `_lock` releases the
+    /// flock. Unlinking the path here could remove a new owner's lock.
     ///
     /// Every error is ignored — cleanup runs on the way out of failed
     /// runs and must never mask an original error with a panic. Only
-    /// the two paths stored at creation are touched; the root itself is
-    /// never removed.
+    /// the directory path stored at creation is touched; the root and
+    /// the lock are never removed.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
-        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
-/// Outcome of a lock claim: `Ok` for our claim, a genuine lock holder
-/// (its pid when readable) or a filesystem failure.
+/// Why a claim could not be taken: a live holder (its pid when
+/// readable) or a filesystem failure. A successful claim carries its
+/// [`SessionLock`] so `Session::create` can keep the flock alive.
+#[derive(Debug)]
 enum ClaimFailure {
-    Ok,
     Busy(Option<u32>),
     Broken(SessionError),
 }
 
 impl ClaimFailure {
-    fn into_error(self) -> Result<(), SessionError> {
+    fn into_error(self) -> SessionError {
         match self {
-            Self::Ok => Ok(()),
-            Self::Busy(pid) => Err(SessionError::busy(pid)),
-            Self::Broken(err) => Err(err),
+            Self::Busy(pid) => SessionError::busy(pid),
+            Self::Broken(err) => err,
         }
     }
 
@@ -279,53 +296,50 @@ impl ClaimFailure {
     }
 }
 
-/// Take the lock for this run: create `lock` exclusively and store our
-/// pid in it (see the module docs for the protocol). At most one
-/// stale-retry happens behind an existing lock.
-fn claim_lock(lock: &Path) -> ClaimFailure {
-    match lock_write_new(lock) {
-        Ok(mut file) => store_claim(&mut file, lock),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            // The lock exists: busy unless its holder is provably dead
-            // (or the file proves nothing), in which case it is stale.
-            if let Some(pid) = read_pid_text(lock)
-                && pid_alive(pid)
-            {
-                return ClaimFailure::Busy(Some(pid));
-            }
-            let _ = fs::remove_file(lock);
-            // Retry exactly once; a claim that sneaks in between the
-            // removal and the retry is exactly the busy condition the
-            // protocol exists for.
-            match lock_write_new(lock) {
-                Ok(mut file) => store_claim(&mut file, lock),
-                Err(_reclaimed_ahead_of_us) => ClaimFailure::Busy(read_pid_text(lock)),
-            }
-        }
-        Err(source) => ClaimFailure::broken(lock, source),
+/// Take the lock for this run (see the module docs for the protocol).
+/// The path is opened once and the same fd holds the flock throughout;
+/// neither this function nor `sweep` ever unlinks it.
+fn claim_lock(lock: &Path) -> Result<SessionLock, ClaimFailure> {
+    let mut file = lock_open(lock).map_err(|source| ClaimFailure::broken(lock, source))?;
+    if let Err(source) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        return Err(if source.kind() == io::ErrorKind::WouldBlock {
+            // A live holder owns this inode; its pid text is only a
+            // hint for the message, never the authority to take over.
+            ClaimFailure::Busy(read_pid_text(lock))
+        } else {
+            ClaimFailure::broken(lock, source.into())
+        });
     }
+    // We own the inode now. Overwrite whatever a crashed holder left
+    // (including a partially written pid) in place; killing the lock
+    // file would let a dying holder and a new claimant both succeed.
+    if let Err(source) = write_claim(&mut file) {
+        return Err(ClaimFailure::broken(lock, source));
+    }
+    Ok(SessionLock { _file: file })
 }
 
-/// Write the pid claim into a freshly created lock file. A write
-/// failure releases the claim again — an ownerless lock would wedged
-/// every later run behind a pid that may not even exist.
-fn store_claim(file: &mut fs::File, lock: &Path) -> ClaimFailure {
-    let pid_text = format!("{}\n", std::process::id());
-    if let Err(source) = file.write_all(pid_text.as_bytes()) {
-        let _ = fs::remove_file(lock);
-        return ClaimFailure::broken(lock, source);
-    }
-    // The pid must be on disk before it can be honest about ownership.
-    let _ = file.flush();
-    ClaimFailure::Ok
+/// Replace the lock's pid with this run's, from offset zero, in place.
+fn write_claim(file: &mut fs::File) -> io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+    file.flush()
 }
 
-/// Create the lock file exclusively (fresh write handle).
-fn lock_write_new(lock: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(lock)
+/// Open the lock path exactly once, refusing a symlink plant at the
+/// kernel boundary: a root helper must never write its pid through a
+/// link planted by another user.
+fn lock_open(lock: &Path) -> io::Result<fs::File> {
+    let fd = rustix::fs::open(
+        lock,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )?;
+    Ok(fs::File::from(fd))
 }
 
 /// Make the session root owner-only, tolerating a directory that is
@@ -363,13 +377,13 @@ fn prepare_dir(dir: &Path, plan: &Plan) -> Result<(), SessionError> {
     Ok(())
 }
 
-/// Best-effort cleanup of dead-run leftovers: a stale `.lock` and every
-/// session directory whose `pid` names a dead process. Never follows
-/// symlinks, never touches anything that is not a directory directly
-/// under `root`, and ignores "already gone" errors (see the module
-/// docs).
+/// Best-effort cleanup of dead-run leftovers: every session directory
+/// whose `pid` names a dead process. The `.lock` file is deliberately
+/// left alone — only its flock owner may replace its contents, and
+/// unlinking it here would race a live claim (see the module docs).
+/// Never follows symlinks, never touches anything that is not a
+/// directory directly under `root`, and ignores "already gone" errors.
 pub fn sweep(root: &Path) {
-    clean_stale_lock(&root.join(LOCK_NAME));
     let Ok(entries) = fs::read_dir(root) else {
         return; // nothing to list (the root is yet to be created et al)
     };
@@ -416,25 +430,6 @@ fn read_pid_text(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Remove a lock whose holder is provably dead (or whose content
-/// proves nothing — see the module docs). A symlinked or otherwise
-/// non-regular lock is never touched.
-fn clean_stale_lock(lock: &Path) {
-    let Ok(meta) = fs::symlink_metadata(lock) else {
-        return; // no lock, nothing to clean
-    };
-    if !meta.is_file() {
-        return; // a symlink (or socket/fifo plant) is never our lock
-    }
-    if let Some(pid) = read_pid_text(lock)
-        && pid_alive(pid)
-    {
-        return; // a live run still owns the lock
-    }
-    // Dead holder, or content that cannot name one: stale.
-    let _ = fs::remove_file(lock);
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -451,9 +446,11 @@ mod tests {
     use furus_proto::Step;
     use furus_proto::Target;
 
+    use super::ClaimFailure;
     use super::SESSION_ROOT;
     use super::Session;
     use super::SessionId;
+    use super::claim_lock;
     use super::sweep;
 
     // The pin: the default root is the documented one.
@@ -606,18 +603,123 @@ mod tests {
     }
 
     #[test]
-    fn drop_removes_the_session_dir_and_the_lock_but_never_the_root() {
+    fn drop_removes_the_session_dir_but_keeps_the_lock_inode() {
         let scratch = tempfile::tempdir().expect("scratch dir");
         let root = scratch.path();
         let session = Session::create(root, &sample_plan()).expect("fresh session");
         let dir_path = session.dir().to_path_buf();
+        let lock = root.join(".lock");
         assert!(dir_path.exists());
-        assert!(root.join(".lock").exists());
+        assert!(lock.exists());
+        let inode = fs::metadata(&lock).expect("lock exists").ino();
 
         drop(session); // explicit: this is the contract under test
         assert!(!dir_path.exists(), "the session directory is gone");
-        assert!(!root.join(".lock").exists(), "the lock is gone");
+        assert!(lock.exists(), "the lock inode stays for in-place reclaim");
+        assert_eq!(fs::metadata(&lock).expect("lock remains").ino(), inode);
         assert!(root.exists(), "the root itself is never removed");
+        // The flock was released by dropping the session: the same
+        // path is claimable again without unlinking anything.
+        let reclaimed = claim_lock(&lock).expect("the dead holder's flock is gone");
+        assert_eq!(fs::metadata(&lock).expect("lock exists").ino(), inode);
+        drop(reclaimed);
+    }
+
+    // -- claim_lock (the single-session flock) ---------------------------
+
+    /// Two acquisitions on one path serialize deterministically: the
+    /// second non-blocking flock fails while the first fd is open, no
+    /// sleeps, processes or devices involved.
+    #[test]
+    fn claim_lock_serializes_two_acquisitions_on_one_inode() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let lock = scratch.path().join(".lock");
+
+        let first = claim_lock(&lock).expect("the first claim takes the flock");
+        let inode = fs::metadata(&lock).expect("lock exists").ino();
+        assert_eq!(
+            fs::read_to_string(&lock).expect("pid text").trim(),
+            process::id().to_string(),
+            "the holder writes its own pid"
+        );
+
+        match claim_lock(&lock).expect_err("a second flock cannot be taken") {
+            ClaimFailure::Busy(Some(pid)) => {
+                assert_eq!(pid, process::id(), "busy names the live holder");
+            }
+            other => panic!("expected Busy with the holder pid, got {other:?}"),
+        }
+        assert_eq!(
+            fs::metadata(&lock).expect("lock remains").ino(),
+            inode,
+            "no unlink/recreate while a live lock is held"
+        );
+
+        drop(first); // the kernel releases the flock on fd close
+        let again = claim_lock(&lock).expect("the same inode is claimable again");
+        assert_eq!(
+            fs::metadata(&lock).expect("lock exists").ino(),
+            inode,
+            "reclaim is in place, never a new inode"
+        );
+        drop(again);
+    }
+
+    /// Pid text is a diagnostic, not the lock: a stale (or tampered)
+    /// pid while a flock is held must not let a second claim through
+    /// or get the inode unlinked.
+    #[test]
+    fn a_held_lock_with_stale_pid_text_is_never_unlinked_or_reclaimed() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let lock = scratch.path().join(".lock");
+        let first = claim_lock(&lock).expect("first claim");
+        let inode = fs::metadata(&lock).expect("lock exists").ino();
+
+        fs::write(&lock, "4294967295\n").expect("simulate a stale pid record");
+        match claim_lock(&lock).expect_err("the flock, not the pid text, decides") {
+            ClaimFailure::Busy(Some(pid)) => assert_eq!(pid, 4294967295),
+            other => panic!("expected Busy naming the stale pid, got {other:?}"),
+        }
+        assert_eq!(fs::metadata(&lock).expect("lock remains").ino(), inode);
+        assert_eq!(
+            fs::read_to_string(&lock).expect("pid text remains"),
+            "4294967295\n"
+        );
+
+        drop(first);
+        let reclaimed = claim_lock(&lock).expect("a dead holder's flock is released");
+        assert_eq!(
+            fs::metadata(&lock).expect("lock exists").ino(),
+            inode,
+            "stale locks are reclaimed in place"
+        );
+        assert_eq!(
+            fs::read_to_string(&lock).expect("pid text").trim(),
+            process::id().to_string(),
+            "the new holder overwrote the stale pid"
+        );
+        drop(reclaimed);
+    }
+
+    #[test]
+    fn a_symlinked_lock_path_is_refused_without_touching_the_target() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let lock = scratch.path().join(".lock");
+        let target = scratch.path().join("victim");
+        fs::write(&target, "leave me alone").expect("seed target");
+        std::os::unix::fs::symlink(&target, &lock).expect("seed a planted lock symlink");
+
+        let err = claim_lock(&lock).expect_err("O_NOFOLLOW refuses the symlink");
+        assert!(matches!(err, ClaimFailure::Broken(_)));
+        assert_eq!(
+            fs::read_to_string(&target).expect("target unchanged"),
+            "leave me alone"
+        );
+        assert!(
+            fs::symlink_metadata(&lock)
+                .expect("link remains")
+                .is_symlink()
+        );
     }
 
     // -- sweep ------------------------------------------------------------
@@ -627,7 +729,7 @@ mod tests {
     const DEAD_PID: &str = "4294967295\n";
 
     #[test]
-    fn sweep_removes_dead_pid_sessions_and_stale_locks() {
+    fn sweep_removes_dead_pid_sessions_but_never_the_lock() {
         let scratch = tempfile::tempdir().expect("scratch dir");
         let root = scratch.path();
 
@@ -641,10 +743,11 @@ mod tests {
         fs::create_dir_all(&live).expect("seed live session");
         fs::write(live.join("pid"), format!("{}\n", process::id())).expect("seed live pid");
 
-        // A stale lock (dead pid) and junk that must survive: a regular
-        // file (dead pid inside) and a nested dead-pid dir behind a
-        // symlink (symlinks are skipped; nothing nested is "directly
-        // under root").
+        // A stale lock (dead pid) and junk that must survive: only the
+        // flock owner may reclaim the lock in place, so `sweep` never
+        // unlinks it. A nested dead-pid dir behind a symlink is also
+        // skipped (symlinks are never followed; nothing nested is
+        // "directly under root").
         fs::write(root.join(".lock"), DEAD_PID).expect("seed stale lock");
         fs::write(root.join("stranger.txt"), DEAD_PID).expect("seed junk file");
         let nested = root.join("nested");
@@ -656,7 +759,11 @@ mod tests {
 
         assert!(!dead.exists(), "a dead-pid session directory goes away");
         assert!(live.exists(), "a live-pid session directory stays");
-        assert!(!root.join(".lock").exists(), "a stale lock goes away");
+        assert_eq!(
+            fs::read_to_string(root.join(".lock")).expect("lock survives"),
+            DEAD_PID,
+            "a stale lock is reclaimed in place by its next claimant"
+        );
         assert!(
             root.join("stranger.txt").exists(),
             "non-directory entries are never removed"

@@ -32,13 +32,17 @@
 //! which are human sentences.
 
 use std::fs;
-use std::io::Read as _;
+use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
-use furus_core::hash::hash_file_cancellable;
+use furus_core::hash::Algo;
+use furus_core::hash::hash_reader;
 use furus_core::safety::SafetyVerdict;
 use furus_core::safety::Target;
 use furus_core::safety::judge_with_policy;
@@ -430,6 +434,26 @@ fn check_size(plan: &Plan, device: &Device) -> Result<(), Reject> {
     Ok(())
 }
 
+/// Open the image for reading with `O_NOFOLLOW`, so a symlink swap at
+/// the plan path fails at the kernel boundary instead of silently
+/// redirecting the read. Used by both the fast check and the digest
+/// phase: neither ever follows a link.
+fn open_image(path: &Path) -> Result<fs::File, Reject> {
+    let displayed = device_text(&path.display().to_string());
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|source| {
+        reject(
+            "image_unreadable",
+            format!("image {displayed} cannot be read ({source}) - rebuild the plan"),
+        )
+    })?;
+    Ok(file.into())
+}
+
 /// Rule 6's fast half: image existence, regularity, world-writable bit
 /// and recorded size — metadata only, so validation stays off the
 /// multi-gigabyte read path. The digest half lives in
@@ -438,20 +462,20 @@ fn check_size(plan: &Plan, device: &Device) -> Result<(), Reject> {
 ///
 /// # What this narrows, and what it does not
 ///
-/// [`fs::metadata`] follows symlinks (rule 6 is about the file the path
-/// resolves to), and the device node is equally re-checked by `lstat`
-/// rather than held. Both the image and the node are re-opened **by
-/// path** when S17 streams, so the bytes may still change between the
-/// checks and the write (PLAN §6's "image passed as an open fd" is not
-/// implemented). The S17 obligations close that gap: open with
-/// `O_NOFOLLOW`, re-verify the size (and ideally the digest) against
-/// the plan after the open, or take the image fd from the front end so
-/// the path is never resolved a second time. Until then the truth is:
-/// these checks narrow the window, they do not close it.
+/// The image is opened once with `O_NOFOLLOW` and every fast fact
+/// (regularity, mode, size) comes from that fd via `fstat`; a symlink
+/// planted between the plan and the check is refused by the kernel at
+/// open time, so the path can no longer be swapped for a link and
+/// pass the checks. The digest half opens with the same helper and
+/// hashes that fd, so neither phase follows a symlink. The bytes of a
+/// *regular* file can still change between the digest and S17's write
+/// (PLAN §6's "image passed as an open fd" is not implemented); the
+/// device node is likewise re-checked by `lstat`, not held.
 fn check_image(plan: &Plan) -> Result<(), Reject> {
     let path = Path::new(&plan.image.path);
     let displayed = device_text(&plan.image.path);
-    let meta = fs::metadata(path).map_err(|source| {
+    let file = open_image(path)?;
+    let meta = file.metadata().map_err(|source| {
         reject(
             "image_unreadable",
             format!("image {displayed} cannot be read ({source}) - rebuild the plan"),
@@ -498,6 +522,30 @@ fn check_image(plan: &Plan) -> Result<(), Reject> {
 /// the fixed tag `"verify_image"` and `step` is 0 because this phase
 /// precedes the plan's step loop. A cancellation or a rejection still
 /// leaves the caller to emit the run's single terminal `Done`.
+/// The `Read` seam that keeps `hash_reader` cancellable and chatty
+/// while hashing an already-open fd. A cancelled reader yields EOF;
+/// [`verify_image_digest`] checks the flag again and maps that to the
+/// same cancellation code as the old path-based helper.
+struct ProgressReader<'a> {
+    file: &'a fs::File,
+    cancelled: &'a AtomicBool,
+    done: u64,
+    total: u64,
+    progress: &'a mut dyn FnMut(u64, u64),
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let n = self.file.read(buf)?;
+        self.done += n as u64;
+        (self.progress)(self.done, self.total);
+        Ok(n)
+    }
+}
+
 pub fn verify_image_digest(
     plan: &Plan,
     sink: &mut dyn ProgressSink,
@@ -513,21 +561,42 @@ pub fn verify_image_digest(
 
     let path = Path::new(&plan.image.path);
     let displayed = device_text(&plan.image.path);
+    // The same O_NOFOLLOW open as the fast check: the digest hashes the
+    // fd, never a path that a symlink swap could redirect.
+    let file = open_image(path)?;
+    let total = file.metadata().map_err(|source| {
+        reject(
+            "image_unreadable",
+            format!("image {displayed} cannot be read ({source}) - rebuild the plan"),
+        )
+    })?;
+    let total = total.len();
     let mut last_percent: Option<u8> = None;
-    let hashed = hash_file_cancellable(path, cancel.flag(), |done, total| {
-        let progress = Progress::new(session, 0, "verify_image", done, Some(total));
-        if last_percent != progress.percent {
-            last_percent = progress.percent;
-            sink.event(&Event::Progress(progress));
-        }
-    });
+    let hashed = {
+        let mut reader = ProgressReader {
+            file: &file,
+            cancelled: cancel.flag(),
+            done: 0,
+            total,
+            progress: &mut |done, total| {
+                let progress = Progress::new(session, 0, "verify_image", done, Some(total));
+                if last_percent != progress.percent {
+                    last_percent = progress.percent;
+                    sink.event(&Event::Progress(progress));
+                }
+            },
+        };
+        hash_reader(Algo::Sha256, &mut reader)
+    };
 
-    match hashed {
-        Ok(None) => Err(reject(
+    if cancel.is_set() {
+        return Err(reject(
             CANCELLED_CODE,
             "image verification cancelled - no changes were made",
-        )),
-        Ok(Some(sha256)) => {
+        ));
+    }
+    match hashed {
+        Ok(sha256) => {
             if sha256 != plan.image.sha256 {
                 return Err(reject(
                     "image_changed",
@@ -556,6 +625,51 @@ pub fn verify_image_digest(
             format!("image {displayed} cannot be read ({source}) - rebuild the plan"),
         )),
     }
+}
+
+/// Check the user's MS-DOS directory before the bootloader may read
+/// from it. This extends the existing pairing rules in [`check_steps`]
+/// with the path shape the executor assumes: an absolute path (no
+/// dependence on the helper's working directory), no `..` component
+/// (no climbing out of the chosen tree), and no symlink anywhere in
+/// the existing ancestor chain (no redirecting the read behind the
+/// check). Every refusal is fail closed with the repo's `invalid_step`
+/// code; nothing is canonicalised, so nothing can be resolved through
+/// a link to look safe.
+fn check_msdos_dir(dir: &Path) -> Result<(), Reject> {
+    if !dir.is_absolute() {
+        return Err(reject(
+            "invalid_step",
+            "--msdos-dir must be an absolute path - rebuild the plan",
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => prefix.push(component.as_os_str()),
+            Component::CurDir => continue,
+            Component::Normal(name) => prefix.push(name),
+            Component::ParentDir => {
+                return Err(reject(
+                    "invalid_step",
+                    "--msdos-dir must not contain '..' - rebuild the plan",
+                ));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix)
+            && meta.file_type().is_symlink()
+        {
+            return Err(reject(
+                "invalid_step",
+                format!(
+                    "--msdos-dir {} passes through a symlink at {} - rebuild the plan",
+                    device_text(&dir.display().to_string()),
+                    prefix.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rule 7: step arguments must be legal for this plan's options and
@@ -614,6 +728,12 @@ fn check_steps(plan: &Plan) -> Result<(), Reject> {
             "invalid_step",
             "--msdos-dir only applies to --bootloader msdos",
         ));
+    }
+    // A hand-built plan can name any text it likes here; the executor
+    // will read system files from that path as root, so apply the same
+    // shape rules the CLI caller is expected to honour.
+    if let Some(dir) = msdos_dir {
+        check_msdos_dir(Path::new(dir))?;
     }
     // An `msdos` plan carries no transfer step by construction: the
     // installer must place `IO.SYS` as the first root entry of the
@@ -689,6 +809,20 @@ fn check_steps(plan: &Plan) -> Result<(), Reject> {
                 cluster_bytes,
                 ..
             } => {
+                // Defence in depth: the CLI pre-flight pairs these, but
+                // a hand-built plan must not be able to format a volume
+                // with a filesystem other than the one its options
+                // (and the rest of the step semantics) describe.
+                if *filesystem != plan.options.filesystem {
+                    return Err(reject(
+                        "invalid_step",
+                        format!(
+                            "step {number} formats a {filesystem:?} volume but the plan \
+                             selected {:?} - rebuild the plan",
+                            plan.options.filesystem
+                        ),
+                    ));
+                }
                 if let Some(label) = label.as_deref()
                     && let Err(err) =
                         furus_core::fs::label::validate_label(label, filesystem.clone())
@@ -1585,6 +1719,30 @@ mod tests {
         validate(&plan, &env).expect("owner-only writable image is fine");
     }
 
+    /// A symlink planted at the plan's image path must be refused at
+    /// the kernel boundary, not followed to whatever it points at —
+    /// both by the fast check and by the digest phase.
+    #[test]
+    fn symlinked_image_is_refused_at_open_by_both_phases() {
+        let fixture = Fixture::new();
+        let (mut plan, env, _device) = fixture.good(true);
+        let real = PathBuf::from(&plan.image.path);
+        let link = fixture.root.join("linked.iso");
+        std::os::unix::fs::symlink(&real, &link).expect("seed image symlink");
+        plan.image.path = link.display().to_string();
+        plan = signed(plan);
+
+        assert_eq!(refused_code(validate(&plan, &env)), "image_unreadable");
+        let mut sink = VecSink::new();
+        let rejected = verify_image_digest(&plan, &mut sink, "s-verify", &Cancel::new())
+            .expect_err("the digest refuses the symlink too");
+        assert_eq!(rejected.code, "image_unreadable");
+        assert!(
+            rejected.message.contains("linked.iso"),
+            "the refusal names the planted path: {rejected:?}"
+        );
+    }
+
     #[test]
     fn shrunken_image_is_refused_talking_about_the_change() {
         let fixture = Fixture::new();
@@ -1772,6 +1930,14 @@ mod tests {
                 *layout = furus_proto::Layout::UefiNtfs;
             }
             plan.options.filesystem = filesystem.clone();
+            // Keep the mkfs step consistent with the options: the
+            // mkfs/filesystem rule is tested on its own below.
+            if let Step::Mkfs {
+                filesystem: slot, ..
+            } = &mut plan.steps[3]
+            {
+                *slot = filesystem.clone();
+            }
             plan = signed(plan);
             validate(&plan, &env).expect("the pairing passes");
         }
@@ -1889,6 +2055,12 @@ mod tests {
                     .retain(|step| !matches!(step, Step::Write { .. }));
             }
             plan.options.filesystem = Filesystem::Ntfs;
+            if let Step::Mkfs {
+                filesystem: slot, ..
+            } = &mut plan.steps[3]
+            {
+                *slot = Filesystem::Ntfs;
+            }
             plan = signed(plan);
             let refused = validate(&plan, &env).expect_err("ntfs data refuses");
             assert_eq!(refused.code, "invalid_step");
@@ -2019,6 +2191,44 @@ mod tests {
             .retain(|step| !matches!(step, Step::Write { .. }));
         plan = signed(plan);
         validate(&plan, &env).expect("a directory passes");
+    }
+
+    /// The MS-DOS system files are read as root, so a hand-built plan
+    /// may not name a relative path, a `..` escape or a symlinked
+    /// ancestor. A plain absolute directory still passes.
+    #[test]
+    fn hostile_msdos_dir_paths_are_refused() {
+        let fixture = Fixture::new();
+        let (mut plan, env, _device) = fixture.good(true);
+        if let Step::Bootloader { mode: slot } = &mut plan.steps[5] {
+            *slot = BootloaderMode::MsDos;
+        }
+        plan.steps
+            .retain(|step| !matches!(step, Step::Write { .. }));
+        fixture.mkdir("dos-ok");
+        fixture.symlink(&fixture.root.join("dos-ok"), "dos-link");
+
+        let hostile = [
+            "dos-relative".to_string(),
+            format!("{}/../etc", fixture.root.display()),
+            format!("{}/../../etc", fixture.root.display()),
+            fixture
+                .root
+                .join("dos-link")
+                .join("sub")
+                .display()
+                .to_string(),
+        ];
+        for dir in hostile {
+            plan.options.msdos_dir = Some(dir.clone());
+            let refused = validate(&signed(plan.clone()), &env)
+                .expect_err("a hostile MS-DOS directory refuses");
+            assert_eq!(refused.code, "invalid_step", "dir {dir}: {refused:?}");
+            assert!(refused.message.is_ascii(), "the refusal stays ASCII");
+        }
+
+        plan.options.msdos_dir = Some(fixture.root.join("dos-ok").display().to_string());
+        validate(&signed(plan), &env).expect("a plain absolute directory passes");
     }
 
     #[test]
@@ -2156,6 +2366,33 @@ mod tests {
             let tested = validate(&plan, &env);
             assert_eq!(tested.is_ok(), accepted, "cluster {cluster}: {why}");
         }
+    }
+
+    /// A hand-built plan cannot format one filesystem while claiming
+    /// another in its options: the helper repeats the CLI pre-flight
+    /// pairing as defence in depth.
+    #[test]
+    fn mkfs_filesystem_must_match_plan_options() {
+        let fixture = Fixture::new();
+        let (mut plan, env, _device) = fixture.good(true);
+        let matching = plan.clone();
+        for step in &mut plan.steps {
+            if let Step::Mkfs { filesystem, .. } = step {
+                *filesystem = Filesystem::Ntfs;
+            }
+        }
+        let refused =
+            validate(&signed(plan.clone()), &env).expect_err("a mismatched mkfs step refuses");
+        assert_eq!(refused.code, "invalid_step");
+        assert!(
+            refused.message.contains("formats a Ntfs"),
+            "the refusal names the step's filesystem: {refused:?}"
+        );
+        assert!(
+            refused.message.contains("Fat32"),
+            "and the plan's choice: {refused:?}"
+        );
+        validate(&matching, &env).expect("the matching plan still passes");
     }
 
     #[test]

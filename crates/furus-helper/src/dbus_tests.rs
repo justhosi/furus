@@ -742,6 +742,73 @@ fn malformed_plan_json_refuses_and_leaves_the_service_idle() {
     );
 }
 
+/// The D-Bus object accepts a `String`, so the cap has to be enforced
+/// before parsing it into a `Plan`; a 1 MiB JSON blob must refuse with
+/// the same class as the CLI's oversized --plan file, without claiming
+/// the single slot.
+#[test]
+fn an_oversized_dbus_plan_is_refused_without_claiming_the_service() {
+    let fixture = Fixture::new();
+    let (_plan, env, _device) = fixture.good(true);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, _emitter) = registry_with(env, Arc::new(FixedAuthorizer(true)), &sessions);
+
+    let oversized = format!(
+        "{{\"padding\":\"{}\"}}",
+        "x".repeat(validate::MAX_PLAN_BYTES)
+    );
+    let refused = registry
+        .execute("com.example.gui", &oversized)
+        .expect_err("a plan over the cap refuses");
+    assert_eq!(refused.code(), ERROR_INVALID_PLAN);
+    assert!(
+        refused.to_string().contains("larger than 1 MiB"),
+        "the message names the cap: {refused}"
+    );
+    assert!(registry.is_idle(), "the oversized input took no claim");
+    assert_eq!(
+        fs::read_dir(sessions.path()).expect("root exists").count(),
+        0,
+        "no session state was created"
+    );
+}
+
+/// A worker whose session cannot open reports `Opening::Failed`.
+/// `execute` must release the claim before returning that error, or a
+/// second caller would see a transient (or permanent) `Busy` for a
+/// run that never started.
+#[test]
+fn a_failed_session_open_releases_the_claim_without_wedging() {
+    let fixture = Fixture::new();
+    let (plan, env, _device) = fixture.good(true);
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let blocked_root = scratch.path().join("not-a-directory");
+    fs::write(&blocked_root, "a file, not a sessions root").expect("blocked root");
+    let emitter = VecEmitter::new();
+    let registry = Registry::with_unmounter(
+        blocked_root,
+        env,
+        Arc::new(FixedAuthorizer(true)),
+        Arc::new(emitter.clone()),
+        Arc::new(StubRunner),
+        Arc::new(NoopUnmounter),
+    );
+
+    let first = registry
+        .execute("com.example.gui", &execute_json(&plan))
+        .expect_err("session creation fails against a file root");
+    assert_eq!(first.code(), "io");
+    assert!(registry.is_idle(), "the failed open released its claim");
+
+    // The second call cannot be Busy: the helper is not wedged. It
+    // fails on the same broken root, which is the expected behaviour.
+    let second = registry
+        .execute("com.example.gui", &execute_json(&plan))
+        .expect_err("the same broken root refuses again");
+    assert_ne!(second.code(), ERROR_BUSY, "the service is not wedged");
+    assert!(registry.is_idle(), "and it is idle again");
+}
+
 #[test]
 fn a_tampered_confirm_refuses_naming_the_validator_code() {
     let fixture = Fixture::new();
@@ -878,8 +945,9 @@ fn a_finalize_only_plan_runs_ok_and_cleans_the_session() {
     }
     assert!(progress && log, "the stream moved and spoke: {events:#?}");
 
-    // The session is gone, lock and directory, root itself left
-    // standing: nothing persists under the sessions root.
+    // The session directory is gone; the `.lock` inode persists by
+    // design (reclaimed in place by the next run, never unlinked) and
+    // its flock has been released.
     assert!(
         !sessions.path().join(&id).exists(),
         "the session directory is removed with the run"
@@ -888,8 +956,12 @@ fn a_finalize_only_plan_runs_ok_and_cleans_the_session() {
         fs::read_dir(sessions.path())
             .expect("the sessions root exists")
             .count(),
-        0,
-        "no .lock, no session directory, nothing but the root"
+        1,
+        "only the persistent .lock remains"
+    );
+    assert!(
+        sessions.path().join(".lock").exists(),
+        "the lock inode stays"
     );
 }
 
@@ -1052,14 +1124,16 @@ fn a_failing_unmount_ends_the_run_with_one_done_and_the_right_outcome() {
         assert_eq!(completions[0].version, EVENT_STREAM_VERSION, "{label}");
         assert_eq!(completions[0].outcome, expected, "{label}");
 
-        // The session is gone even though the plan never ran.
+        // The session directory is gone even though the plan never
+        // ran; only the persistent, now-unheld .lock inode remains.
         assert_eq!(
             fs::read_dir(sessions.path())
                 .expect("the sessions root exists")
                 .count(),
-            0,
+            1,
             "the refusal reclaimed the session: {label}"
         );
+        assert!(sessions.path().join(".lock").exists());
     }
 }
 
@@ -1127,9 +1201,10 @@ fn a_changed_image_fails_before_unmount_with_one_done_and_a_reclaimed_session() 
         fs::read_dir(sessions.path())
             .expect("the sessions root exists")
             .count(),
-        0,
-        "the failed verification reclaimed the session"
+        1,
+        "the failed verification reclaimed the session (.lock persists)"
     );
+    assert!(sessions.path().join(".lock").exists());
 }
 
 // -- the Handoff (the one-shot accept bridge) ----------------------------
