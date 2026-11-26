@@ -5,15 +5,18 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# S04 (PLAN §4): safe syscalls for the watcher (inotify, poll) — no libc,
-# no unsafe, no subprocesses.
+# S04 (PLAN §4): safe syscalls for the watcher (NETLINK_KOBJECT_UEVENT
+# socket + poll) — `net` was added in S40 slice 8 when inotify on sysfs was
+# replaced by the uevent multicast socket; rustix wraps socket/bind/recv so
+# no libc or unsafe is needed there.
 # S07 adds `libc` on top, but only `src/ioctl.rs` (the module doc there
 # is the policy: exactly four block ioctls rustix does not wrap) and
 # `src/signal.rs` (one SIGINT handler install, see that module charter)
 # may sit under its umbrella; everything else stays on rustix.
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
 libc = { workspace = true }
 serde = { workspace = true }
+uuid = { workspace = true }
 furus-core = { workspace = true }
 furus-proto = { workspace = true }
 
@@ -23,6 +26,7 @@ tempfile = { workspace = true }
 [lints]
 # Inherit the workspace-wide `unsafe_code = "deny"`; this crate's two
 # `#[allow(unsafe_code)]` sites live in src/ioctl.rs (the raw ioctl
-# shim) and src/signal.rs (the SIGINT install). The other two sites of
-# the tree live in wimlib-sys (see that crate's header).
+# shim) and src/signal.rs (the SIGINT install). The S40-slice-8 netlink
+# watcher deliberately adds none — rustix wraps socket/bind/recv. The
+# other two sites of the tree live in wimlib-sys (see its header).
 workspace = true

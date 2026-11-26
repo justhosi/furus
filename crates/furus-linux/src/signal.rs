@@ -122,6 +122,14 @@ impl Cancel {
     }
 }
 
+/// The process-global SIGINT bit alone, for seams that have no per-run
+/// [`Cancel`] instance to borrow (the adapter's bounded device-node
+/// wait, S40 slice 8). Pure atomic load; no handler installation here.
+#[must_use]
+pub fn sigint_cancelled() -> bool {
+    SIGINT_SEEN.load(Ordering::SeqCst)
+}
+
 impl Default for Cancel {
     /// [`Cancel::new`]: a fresh, un-cancelled flag.
     fn default() -> Self {

@@ -1,21 +1,20 @@
 //! Near-real-time device watching for the GUI hotplug list (S04; the GUI
 //! wiring itself arrives in S24a).
 //!
-//! A re-scan on every udev blip is wasteful and flickery; a completely
-//! event-driven design is fragile. [`DeviceWatcher`] sits in between:
+//! A `NETLINK_KOBJECT_UEVENT` datagram socket is the fast path: the kernel
+//! multicasts one netlink message per udev event (`add`/`remove`/`change`
+//! on `SUBSYSTEM=block`), so a hotplug wakes the watcher directly instead
+//! of guessing from filesystem churn. A 2 s snapshot poll is the fallback
+//! for hosts that deny the netlink socket (containers, unprivileged GUI
+//! sessions) — behaviour degrades to slow, not to absent (S40 slice 8).
 //!
-//! * inotify on `<sysfs-root>/class/block` (short) — the kernel's block
-//!   subsystem creates and destroys device directories there, so
-//!   add/remove/mount changes show up as CREATE/DELETE/ATTRIB events;
-//!   a 200 ms debounce coalesces the burst into one rescan;
-//! * a 2 s snapshot poll (long) for hosts and fixtures without inotify —
-//!   containers and many CI sandboxes deny it — so behaviour degrades to
-//!   slow instead of not working.
-//!
-//! inotify has no recursion: every device directory is watched in
-//! addition to the class directory (partition create/delete react inside
-//! it), and the watch set is re-attached before each rescan so
-//! freshly-seen device directories are covered on the next wakeup.
+//! Why netlink replaced inotify on `<sysfs-root>/class/block`: sysfs is a
+//! generated pseudo-filesystem, so inotify saw attribute *rewrites* as
+//! CREATE/ATTRIB/MODIFY noise and could not be made recursive; partition
+//! events needed a second watch per device directory that had to be
+//! re-attached on every scan. Udev's uevent multicast is the kernel's own
+//! "a block device changed" signal — one socket, no watch set to maintain,
+//! no sysfs-inotify semantics to second-guess.
 //!
 //! Both paths feed the same change filter: a cheap stable key per device
 //! (name, size, partition names/sizes, removable/read-only flags) is
@@ -24,12 +23,17 @@
 //!
 //! No threads and no subprocesses are involved — the caller polls
 //! [`DeviceWatcher::wait`] from *its* thread (the S24a GUI calls it on
-//! its dedicated worker and forwards results to the event loop), and a
-//! single CLI process has no need to watch at all.
+//! its dedicated worker and forwards results to the event loop). The wait
+//! is bounded by the caller's timeout, slices its blocking syscalls so
+//! cancellation is prompt, and fails closed: any unexpected poll/recv/
+//! discovery error is returned rather than reported as "no change".
+//!
+//! Netlink opens and binds entirely through rustix (`socket_with`, `bind`,
+//! `SocketAddrNetlink`): no new unsafe site is introduced. Every datagram
+//! is parsed by the pure [`parse_uevent`] seam, which is tested with
+//! injected bytes without a socket or privileges.
 
-use std::fs;
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::Duration;
@@ -39,23 +43,93 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::event::poll;
-use rustix::fs::inotify;
 use rustix::io::Errno;
+use rustix::net::AddressFamily;
+use rustix::net::RecvFlags;
+use rustix::net::SocketFlags;
+use rustix::net::SocketType;
+use rustix::net::bind;
+use rustix::net::netlink::KOBJECT_UEVENT;
+use rustix::net::netlink::SocketAddrNetlink;
+use rustix::net::recv;
+use rustix::net::socket_with;
 
 use furus_core::error::CoreError;
 use furus_core::error::Result;
 
 use crate::model::Device;
+use crate::signal::sigint_cancelled;
 use crate::sysfs::{self, Filter, SysfsRoot};
 
-/// 200 ms debounce between an inotify wakeup and the rescan — enough to
-/// swallow a kernel's CREATE/ATTRIB burst for one hotplug (PLAN §9-S04).
-const DEBOUNCE: Duration = Duration::from_millis(200);
-/// Fallback rescan cadence when the host offers no inotify.
+/// Fallback rescan cadence when the host offers no netlink socket.
 const FALLBACK_CADENCE: Duration = Duration::from_secs(2);
-/// Inotify read buffer bytes; a hotplug burst of events (16 bytes each
-/// plus names) still fits comfortably.
-const EVENT_BUFFER: usize = 4096;
+/// Longest single blocking poll. Keeps cancellation responsive (checked
+/// between slices) and makes the wait loop's bound exact.
+const POLL_SLICE: Duration = Duration::from_millis(100);
+/// Uevent datagram buffer. Kernel uevents are a few hundred bytes; this is
+/// generous, and a datagram that fills it is treated as possibly truncated.
+const UEVENT_BUFFER: usize = 16 * 1024;
+/// The kernel's `KOBJ_UEVENT` multicast group (udev binds group 1).
+const UEVENT_GROUP: u32 = 1;
+/// Log context for socket errors (no sysfs access — just a label).
+const UEVENT_PATH: &str = "/sys/class/block";
+/// Stop draining after this many datagrams in one readable burst; the rest
+/// stay queued for the next `wait`, so a flood cannot starve cancellation.
+const MAX_DATAGRAMS: usize = 256;
+
+/// The action a kernel uevent reports, reduced to what a device list cares
+/// about. Every other action/subsystem is deliberately uninteresting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Uevent {
+    Add,
+    Remove,
+    Change,
+}
+
+/// Parse one `NETLINK_KOBJECT_UEVENT` datagram into an actionable event.
+///
+/// A datagram is a run of NUL-terminated strings: the first is
+/// `"<action>@<devpath>"`, the rest are `"KEY=value"` environment pairs
+/// (notably `SUBSYSTEM=block`). The parse is pure and total: anything
+/// malformed, non-UTF-8, truncated or from another subsystem yields `None`,
+/// so a hostile or partial datagram can never drive a rescan.
+#[must_use]
+fn parse_uevent(datagram: &[u8]) -> Option<Uevent> {
+    // An empty or buffer-filling datagram is malformed/truncated; acting on
+    // a half message would be a fail-open, so refuse it.
+    if datagram.is_empty() || datagram.len() >= UEVENT_BUFFER {
+        return None;
+    }
+    let text = std::str::from_utf8(datagram).ok()?;
+    // Every kernel uevent ends in a NUL; missing terminators are malformed.
+    if !text.ends_with('\0') {
+        return None;
+    }
+    let mut fields = text.split('\0');
+    let header = fields.next()?;
+    let (action, devpath) = header.split_once('@')?;
+    if devpath.is_empty() {
+        return None;
+    }
+    // Only the kernel's three state-changing actions matter; `bind`,
+    // `unbind`, `move`, `online` and friends do not change the candidate
+    // facts and are ignored just like attribute noise.
+    let event = match action {
+        "add" => Uevent::Add,
+        "remove" => Uevent::Remove,
+        "change" => Uevent::Change,
+        _ => return None,
+    };
+    let is_block = fields.filter(|field| !field.is_empty()).any(|field| {
+        field
+            .strip_prefix("SUBSYSTEM=")
+            .is_some_and(|value| value == "block")
+    });
+    if !is_block {
+        return None;
+    }
+    Some(event)
+}
 
 /// Keeps a candidate device list current, reporting only real change.
 pub struct DeviceWatcher {
@@ -63,9 +137,8 @@ pub struct DeviceWatcher {
     sysfs: SysfsRoot,
     /// Candidate filter applied to every rescan.
     filter: Filter,
-    /// inotify kernel open watch on `<root>/class/block`; `None` when
-    /// inotify could not be created (see the module header).
-    watch: Option<OwnedFd>,
+    /// Netlink uevent socket; `None` when the host denied it (see header).
+    socket: Option<OwnedFd>,
     /// Most recent list *published* to the caller.
     snapshot: Vec<Device>,
     /// Stable key of `snapshot`; change detection needs no allocation on
@@ -79,26 +152,26 @@ impl DeviceWatcher {
     /// Build a watcher over `sysfs`, applying `filter` to every report.
     ///
     /// The first snapshot is taken synchronously and serves as the
-    /// baseline. A missing or non-functional inotify is **not** an error
+    /// baseline. A missing or denied netlink socket is **not** an error
     /// (the module header explains the poll fallback); only a broken
     /// discovery (e.g. no `class/block`) fails here — the same error the
     /// CLI maps to exit 2.
     pub fn new(sysfs: SysfsRoot, filter: Filter) -> Result<Self> {
         let initial = sysfs::filter(sysfs::enumerate(&sysfs)?, filter);
         let key = snapshot_key(&initial);
-        let watch = Self::open_watch(&sysfs).ok();
+        let socket = Self::open_uevent_socket().ok();
         Ok(DeviceWatcher {
             sysfs,
             filter,
-            watch,
+            socket,
             snapshot: initial,
             key,
             last_poll: Instant::now(),
         })
     }
 
-    /// Test-only watcher that skips inotify and always polls (the
-    /// `watch: None` production state when the host offers no inotify).
+    /// Test-only watcher that skips netlink and always polls (the
+    /// `socket: None` production state when the host denies a socket).
     #[cfg(test)]
     fn new_with_poll_fallback(sysfs: SysfsRoot, filter: Filter) -> Result<Self> {
         let initial = sysfs::filter(sysfs::enumerate(&sysfs)?, filter);
@@ -106,7 +179,7 @@ impl DeviceWatcher {
         Ok(DeviceWatcher {
             sysfs,
             filter,
-            watch: None,
+            socket: None,
             snapshot: initial,
             key,
             last_poll: Instant::now(),
@@ -119,123 +192,112 @@ impl DeviceWatcher {
         &self.snapshot
     }
 
-    /// `true` when this host forced the 2 s poll fallback (no working
-    /// inotify); a GUI may log the headline and it pins the watcher's
-    /// timing expectations in tests.
+    /// `true` when this host forced the 2 s poll fallback (no usable
+    /// netlink socket); a GUI may log the headline and it pins the
+    /// watcher's timing expectations in tests.
     pub fn uses_poll_fallback(&self) -> bool {
-        self.watch.is_none()
+        self.socket.is_none()
     }
 
     /// Block at most `timeout` for a device-list change.
     ///
     /// Returns the *new* list wrapped in `Some` when the stable key
-    /// changed; `None` on a quiet timeout. Calling again in a loop is
-    /// the intended pattern. Shutdown/unplugging races also emit falls
-    /// out of the ordinary path: a rescan that now fails reports its
-    /// error ([`CoreError::Io`]) instead of inventing empty data.
+    /// changed; `None` on a quiet timeout or a SIGINT cancellation.
+    /// Calling again in a loop is the intended pattern. Shutdown/unplugging
+    /// races also fall out of the ordinary path: a rescan that now fails
+    /// reports its error ([`CoreError::Io`]) instead of inventing empty
+    /// data.
     pub fn wait(&mut self, timeout: Duration) -> Result<Option<Vec<Device>>> {
+        self.wait_with(timeout, &sigint_cancelled)
+    }
+
+    /// The cancellable, bounded wait loop behind [`DeviceWatcher::wait`].
+    ///
+    /// `cancelled` is probed between slices so a shutdown signal is honoured
+    /// promptly; production passes the pure SIGINT bit, tests inject a
+    /// deterministic closure. Every syscall error other than `EINTR` and a
+    /// drained queue is returned to the caller (fail closed).
+    fn wait_with(
+        &mut self,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Device>>> {
         let deadline = match Instant::now().checked_add(timeout) {
             Some(deadline) => deadline,
-            // An unrepresentable timeout is treated as "now": silently
-            // degrading to an immediate rescan keeps the API total.
+            // An unrepresentable timeout is treated as "now": an immediate
+            // rescan keeps the API total and never over-waits.
             None => return self.rescan(),
         };
         loop {
+            if cancelled() {
+                return Ok(None);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(None);
             }
-            match self.watch.as_ref() {
-                Some(fd) => {
-                    if self.wakeup(fd, remaining)? {
-                        self.drain(fd)?;
-                        // Debounce: wait longest for the burst to settle,
-                        // then scan exactly once.
-                        let window = remaining.min(DEBOUNCE);
-                        if self.wakeup(fd, window)? {
-                            self.drain(fd)?;
-                        }
-                    }
-                    // A timed-out poll falls through as well: the sync
-                    // below keeps the watch set honest, the rescan
-                    // returns `None` for an unchanged tree and the
-                    // deadline check handles the report.
-                }
-                None => {
-                    // Fallback cadence: sleep in max-fallback-size
-                    // slices, never past the deadline.
-                    let slice = FALLBACK_CADENCE
-                        .saturating_sub(self.last_poll.elapsed())
-                        .min(remaining);
-                    // Not a thread — the caller's thread blocks here.
-                    std::thread::sleep(slice);
-                    self.last_poll = Instant::now();
-                }
+            let woke = if self.socket.is_some() {
+                self.poll_netlink(remaining)?
+            } else {
+                // Fallback cadence: sleep in at most one cadence slice,
+                // never past the deadline, then rescan once.
+                let slice = FALLBACK_CADENCE
+                    .saturating_sub(self.last_poll.elapsed())
+                    .min(remaining);
+                // Not a thread — the caller's thread blocks here.
+                std::thread::sleep(slice);
+                self.last_poll = Instant::now();
+                true
+            };
+            // The socket borrow inside `poll_netlink` is gone; facts may
+            // have changed while the caller's thread slept.
+            if cancelled() {
+                return Ok(None);
             }
-            // The fd borrow above ends here; the facts can change now.
-            // Sync the device watches before the comparison: a per-device
-            // attach failure downgrades the inotify path entirely (see
-            // `sync_watch_set`) rather than missing hotplug silently.
-            self.sync_watch_set();
-            if let Some(fresh) = self.rescan()? {
+            if woke && let Some(fresh) = self.rescan()? {
                 return Ok(Some(fresh));
             }
         }
     }
 
-    /// Open an inotify watch on `<root>/class/block` plus its current
-    /// device directories.
+    /// Poll the netlink socket for one slice and drain any interesting
+    /// datagrams. `true` means at least one block uevent arrived.
+    fn poll_netlink(&self, remaining: Duration) -> Result<bool> {
+        let Some(fd) = self.socket.as_ref() else {
+            return Ok(false);
+        };
+        if !self.wakeup(fd, remaining.min(POLL_SLICE))? {
+            return Ok(false);
+        }
+        self.drain(fd)
+    }
+
+    /// Open and bind a `NETLINK_KOBJECT_UEVENT` datagram socket.
     ///
-    /// Every attach here is fatal: a partial initial set is
-    /// untrustworthy, so `new` degrades the whole watcher to the poll
-    /// fallback instead.
-    fn open_watch(sysfs: &SysfsRoot) -> Result<OwnedFd> {
-        let class_block = sysfs.class_block();
-        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
-            .map_err(|errno| errno_to_core(&class_block, errno))?;
-        inotify::add_watch(&fd, &class_block, watch_flags())
-            .map_err(|errno| errno_to_core(&class_block, errno))?;
-        // Seed the device directories discovered so far; the set is
-        // re-attached before every rescan (inotify is not recursive).
-        child_watches(&fd, &class_block).map_err(|errno| errno_to_core(&class_block, errno))?;
+    /// `CLOEXEC` keeps it out of the privileged helper; `NONBLOCK` makes the
+    /// drain loop total. Binding with pid 0 asks the kernel to assign a port
+    /// id; group 1 subscribes to the uevent multicast stream. rustix wraps
+    /// both calls, so no `libc` shim or unsafe block is needed.
+    fn open_uevent_socket() -> Result<OwnedFd> {
+        let path = Path::new(UEVENT_PATH);
+        let fd = socket_with(
+            AddressFamily::NETLINK,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            Some(KOBJECT_UEVENT),
+        )
+        .map_err(|errno| errno_to_core(path, errno))?;
+        bind(&fd, &SocketAddrNetlink::new(0, UEVENT_GROUP))
+            .map_err(|errno| errno_to_core(path, errno))?;
         Ok(fd)
     }
 
-    /// Keep the device watch set in step with the current `class/block`
-    /// children (no-op on the poll-fallback path).
-    ///
-    /// A per-device attach failure is never swallowed: ENOSPC (watch
-    /// budget) and other real errors would leave the inotify set blind
-    /// to later hotplug, so the watcher drops the whole inotify path and
-    /// the 2 s poll takes over — observable via `uses_poll_fallback`.
-    /// Transient child races (ENOENT/ENOTDIR) are handled inside
-    /// [`attach_child_watch`] as plain skips, so they never reach this
-    /// downgrade path.
-    fn sync_watch_set(&mut self) {
-        let Some(fd) = self.watch.as_ref() else {
-            return;
-        };
-        let class_block = self.sysfs.class_block();
-        if child_watches(fd, &class_block).is_err() {
-            self.watch = None;
-            // Poll from now on, consistent with the cadence contract: a
-            // tree that races the attach is rescan'd on the next slice.
-            self.last_poll = Instant::now();
-        }
-    }
-
-    /// Block up to `at_most` waiting for the watch to become readable.
-    /// `true` when the kernel reported readiness (events pending).
+    /// Block up to `at_most` waiting for the socket to become readable.
+    /// `true` when the kernel reported readiness (datagrams pending).
     ///
     /// The `poll` timeout is recomputed inside the retry loop, so an
-    /// `EINTR` (or a stream of them) can only ever consume the caller's
-    /// budget, never *add* to it — the deadline genuinely holds. The
-    /// retry path itself is left untested on purpose: driving it needs a
-    /// signal handler, and installing one requires `unsafe`, which this
-    /// crate only opens for its kernel ioctl shim.
+    /// `EINTR` can only ever consume the caller's budget, never add to it.
     fn wakeup(&self, fd: &OwnedFd, at_most: Duration) -> Result<bool> {
-        // An unrepresentable budget behaves like "no wait possible",
-        // matching a poll timeout's immediate answer.
         let deadline = match Instant::now().checked_add(at_most) {
             Some(deadline) => deadline,
             None => return Ok(false),
@@ -248,36 +310,45 @@ impl DeviceWatcher {
             }
             match poll(&mut fds, Some(&timespec(remaining))) {
                 Ok(ready) => return Ok(ready > 0),
-                // Interrupted before the kernel reported anything: retry
-                // with the rest of the budget, never a fresh slice.
                 Err(Errno::INTR) => continue,
                 Err(errno) => return Err(errno_to_core(&self.sysfs.class_block(), errno)),
             }
         }
     }
 
-    /// Consume every queued inotify event; their *contents* are not
-    /// inspected because rescan reads the full tree — any waking event
-    /// in the watch set justifies one scan.
-    fn drain(&self, fd: &OwnedFd) -> Result<()> {
-        let mut buffer = [MaybeUninit::<u8>::uninit(); EVENT_BUFFER];
-        let mut reader = inotify::Reader::new(fd, &mut buffer);
-        loop {
-            match reader.next() {
-                // The queue is empty again; on Linux AGAIN and
-                // WOULDBLOCK are the same number, and rustix raises it
-                // for a drained NONBLOCK read.
-                Err(Errno::WOULDBLOCK) => break,
-                // A signal interrupted the read: the queue is still
-                // there, so retry instead of failing the watch.
-                Err(Errno::INTR) => continue,
-                Err(errno) => {
-                    return Err(errno_to_core(&self.sysfs.class_block(), errno));
+    /// Consume one readable burst, returning `true` if any datagram was an
+    /// interesting block uevent. `parse_uevent` keeps untrusted kernel bytes
+    /// out of the decision; malformed datagrams are ignored, and a burst is
+    /// capped so a flood cannot starve the caller's cancellation.
+    fn drain(&self, fd: &OwnedFd) -> Result<bool> {
+        let mut buffer = [0u8; UEVENT_BUFFER];
+        let mut interesting = false;
+        for _ in 0..MAX_DATAGRAMS {
+            match recv(fd, &mut buffer[..], RecvFlags::TRUNC) {
+                Ok((received, wire_len)) => {
+                    // With `TRUNC`, rustix returns `(bytes copied into
+                    // the buffer, real datagram length)`. Only a
+                    // datagram longer than the buffer sets
+                    // `received < wire_len`; such a message was clipped
+                    // and must not drive a rescan. Without `TRUNC` both
+                    // values are always equal, so this check used to
+                    // skip every well-formed uevent.
+                    if received < wire_len || received >= buffer.len() {
+                        continue;
+                    }
+                    if parse_uevent(&buffer[..received]).is_some() {
+                        interesting = true;
+                    }
                 }
-                Ok(_event) => {}
+                // The queue is empty again; on Linux AGAIN and WOULDBLOCK
+                // are the same number, and rustix raises it for a drained
+                // NONBLOCK read.
+                Err(Errno::WOULDBLOCK) => break,
+                Err(Errno::INTR) => continue,
+                Err(errno) => return Err(errno_to_core(&self.sysfs.class_block(), errno)),
             }
         }
-        Ok(())
+        Ok(interesting)
     }
 
     /// Re-enumerate through the filter and report only real change.
@@ -299,8 +370,8 @@ impl DeviceWatcher {
 /// Parse at most `i64` seconds of a duration into a poll timeout.
 ///
 /// A caller passing `u64::MAX` seconds simply waits until the kernel's
-/// limit — the deadline math in [`DeviceWatcher::wait`] still bounds the
-/// total wait.
+/// limit — the deadline math in [`DeviceWatcher::wait_with`] still bounds
+/// the total wait.
 fn timespec(duration: Duration) -> Timespec {
     Timespec {
         tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
@@ -310,73 +381,8 @@ fn timespec(duration: Duration) -> Timespec {
 
 /// Error conversion for the watcher's fd operations; the class
 /// directory is the most useful `path` context a log line can carry.
-fn errno_to_core(path: &std::path::Path, errno: Errno) -> CoreError {
+fn errno_to_core(path: &Path, errno: Errno) -> CoreError {
     CoreError::io(path, io::Error::from_raw_os_error(errno.raw_os_error()))
-}
-
-/// The event mask for the class directory and its device children:
-/// creation/renaming/removal, attribute rewrites and in-place writes to
-/// attribute files (the kernel rewrites them with truncate+write).
-/// Onlydir simples a mis-pointed root away from watching stray files;
-/// the stable change key filters the noise out on the reporting side.
-fn watch_flags() -> inotify::WatchFlags {
-    inotify::WatchFlags::CREATE
-        | inotify::WatchFlags::DELETE
-        | inotify::WatchFlags::MOVED_TO
-        | inotify::WatchFlags::MOVED_FROM
-        | inotify::WatchFlags::ATTRIB
-        | inotify::WatchFlags::MODIFY
-        | inotify::WatchFlags::DELETE_SELF
-        | inotify::WatchFlags::ONLYDIR
-}
-
-/// (Re-)attach watches to every device directory currently under
-/// `class_block`, stopping at the first failure.
-///
-/// inotify has no recursion, so partition create/delete inside a device
-/// directory needs a watch on that directory itself. The call is
-/// repeated before every rescan: re-adding a watched path just updates
-/// the existing watch descriptor. Every returned errno is deliberate —
-/// the callers degrade to the poll fallback rather than trusting a
-/// partial watch set (see [`DeviceWatcher::sync_watch_set`]).
-fn child_watches(fd: &OwnedFd, class_block: &Path) -> std::result::Result<(), Errno> {
-    let Ok(entries) = fs::read_dir(class_block) else {
-        // The tree vanished under us (or the inode changed); the class
-        // watch's own delete-self event covers it on real systems, and
-        // the rescan reports the missing directory as an error anyway.
-        return Ok(());
-    };
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        // Follow the class-entry symlinks a live sysfs presents.
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_dir() => {}
-            _ => continue,
-        }
-        attach_child_watch(fd, &path)?;
-    }
-    Ok(())
-}
-
-/// Attach the device-directory watch for one child.
-///
-/// A child that vanished between the listing and this call (ENOENT) or
-/// that stopped being a directory (ENOTDIR) is *skipped*, not fatal: the
-/// class-directory watch still reports future arrivals, so the next sync
-/// simply re-lists it. Real breakage — ENOSPC (the user's inotify watch
-/// budget) and any other errno — is returned and downgrades the whole
-/// watcher (see [`DeviceWatcher::sync_watch_set`]).
-fn attach_child_watch(fd: &OwnedFd, path: &Path) -> std::result::Result<(), Errno> {
-    match inotify::add_watch(fd, path, watch_flags()) {
-        Ok(_) => Ok(()),
-        Err(Errno::NOENT) | Err(Errno::NOTDIR) => {
-            // Transient: the child is no longer there. Skip it and let
-            // the class-dir watch re-report it if it returns.
-            Ok(())
-        }
-        Err(errno) => Err(errno),
-    }
 }
 
 /// Cheap change key over one device: the facts that matter to a device
@@ -409,13 +415,21 @@ fn snapshot_key(devices: &[Device]) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
 
     use super::DeviceWatcher;
     use super::Filter;
     use super::SysfsRoot;
+    use super::UEVENT_BUFFER;
+    use super::Uevent;
+    use super::parse_uevent;
 
     /// A scratch sysfs tree with plain class directories (no device
     /// links): watchers key on facts, not transport classification.
@@ -444,7 +458,7 @@ mod tests {
         }
 
         /// Add a partition directory `part` under the existing disk
-        /// `name` (a hotplug-style CREATE inside the watch set).
+        /// `name` (a hotplug-style appearance in the tree).
         fn stick_partition(&self, name: &str, part: &str, units: &str, dev: &str) {
             let dir = format!("class/block/{name}/{part}");
             fs::create_dir_all(self.root.join(&dir)).expect("class/block partition");
@@ -452,8 +466,10 @@ mod tests {
             fs::write(self.root.join(&dir).join("dev"), dev).expect("seed partition dev");
         }
 
-        fn watcher(&self, show_all: bool) -> DeviceWatcher {
-            DeviceWatcher::new(SysfsRoot::new(&self.root), Filter { show_all })
+        /// A watcher forced onto the poll fallback: no real socket, no
+        /// privileges, deterministic timing.
+        fn poll_watcher(&self, show_all: bool) -> DeviceWatcher {
+            DeviceWatcher::new_with_poll_fallback(SysfsRoot::new(&self.root), Filter { show_all })
                 .expect("watcher over a fixture root")
         }
 
@@ -463,45 +479,187 @@ mod tests {
         }
     }
 
+    /// A minimal, well-formed uevent datagram for `action`/`subsystem`.
+    fn datagram(action: &str, subsystem: &str) -> Vec<u8> {
+        format!(
+            "{action}@/devices/pci0000:00/0000:00:14.0/block/sdb\0ACTION={action}\0SUBSYSTEM={subsystem}\0DEVNAME=/dev/sdb\0DEVTYPE=disk\0\0"
+        )
+        .into_bytes()
+    }
+
+    // -- pure uevent parse (no socket, no root) --------------------------
+
     #[test]
-    fn inotify_is_available_in_this_environment() {
-        let fixture = Fixture::new();
-        fixture.stick("sdb", "1234", "1");
-        let watcher = fixture.watcher(false);
-        // On a normal Linux box inotify works; the test *pins* that
-        // assumption so the timing contract earlier in this module is
-        // honest (the fallback path would be cornered instead).
-        assert!(
-            !watcher.uses_poll_fallback(),
-            "this environment must offer inotify (or the timing tests are void)"
+    fn uevent_datagrams_yield_add_remove_and_change() {
+        assert_eq!(parse_uevent(&datagram("add", "block")), Some(Uevent::Add));
+        assert_eq!(
+            parse_uevent(&datagram("remove", "block")),
+            Some(Uevent::Remove)
+        );
+        assert_eq!(
+            parse_uevent(&datagram("change", "block")),
+            Some(Uevent::Change)
         );
     }
+
+    #[test]
+    fn uevents_from_other_subsystems_are_ignored() {
+        for subsystem in ["usb", "pci", "scsi", "blockd", ""] {
+            assert_eq!(
+                parse_uevent(&datagram("add", subsystem)),
+                None,
+                "subsystem {subsystem:?} must not wake the watcher"
+            );
+        }
+        // Known state-changing actions outside the three are ignored too.
+        for action in ["bind", "unbind", "move", "online", "offline"] {
+            assert_eq!(parse_uevent(&datagram(action, "block")), None);
+        }
+    }
+
+    #[test]
+    fn malformed_uevent_datagrams_fail_closed() {
+        assert_eq!(parse_uevent(b""), None, "empty datagram");
+        assert_eq!(
+            parse_uevent(b"add@/devices/sdb"),
+            None,
+            "missing NUL terminator"
+        );
+        assert_eq!(
+            parse_uevent(b"no-at-sign\0SUBSYSTEM=block\0"),
+            None,
+            "header without @"
+        );
+        assert_eq!(
+            parse_uevent(b"add@\0SUBSYSTEM=block\0"),
+            None,
+            "empty devpath"
+        );
+        assert_eq!(
+            parse_uevent(b"add@/devices/sdb\0SUBSYSTEM=block"),
+            None,
+            "unterminated environment"
+        );
+        assert_eq!(
+            parse_uevent(b"add@/devices/sdb\0SUBSYSTEM=block\0\xff\0"),
+            None,
+            "non-UTF-8 bytes"
+        );
+        // A datagram that fills the receive buffer may have been clipped.
+        let mut huge = vec![b'a'; UEVENT_BUFFER];
+        huge.extend_from_slice(b"\0SUBSYSTEM=block\0");
+        assert_eq!(parse_uevent(&huge), None, "buffer-filling datagram");
+    }
+
+    // -- datagram drain through recv ------------------------------------
+
+    /// Regression for the `received >= wire_len` bug: it is true for
+    /// *every* datagram unless `RecvFlags::TRUNC` makes `wire_len` the
+    /// real length, so the uevent fast path never fired. A pure
+    /// `parse_uevent` test cannot see that; this one sends real bytes
+    /// through a datagram socket and calls `drain`.
+    #[test]
+    fn drain_reports_uevents_received_from_a_datagram_socket() {
+        let fixture = Fixture::new();
+        fixture.stick("sdb", "1234", "1");
+        let mut watcher = fixture.poll_watcher(false);
+        let (sender, receiver) = UnixDatagram::pair().expect("datagram socket pair");
+        // Production opens the netlink socket NONBLOCK and `drain` ends a
+        // burst on WOULDBLOCK; a default blocking pair would hang here.
+        receiver
+            .set_nonblocking(true)
+            .expect("nonblocking receiver");
+        watcher.socket = Some(receiver.into());
+
+        // A full-sized uevent datagram (34 bytes in a 16 KiB buffer)
+        // must be observed, not discarded as "possibly truncated".
+        sender
+            .send(&datagram("add", "block"))
+            .expect("send block uevent datagram");
+        let fd = watcher.socket.as_ref().expect("injected socket");
+        assert!(
+            watcher.drain(fd).expect("drain block uevent"),
+            "an interesting uevent through recv must wake the watcher"
+        );
+
+        // An uninteresting datagram still drains, but reports no change.
+        sender
+            .send(&datagram("add", "usb"))
+            .expect("send usb uevent datagram");
+        let fd = watcher.socket.as_ref().expect("injected socket");
+        assert!(
+            !watcher.drain(fd).expect("drain usb uevent"),
+            "another subsystem must not wake the watcher"
+        );
+    }
+
+    // -- cancellable bounded wait (no real socket) ----------------------
+
+    #[test]
+    fn wait_cancels_before_and_during_a_block() {
+        let fixture = Fixture::new();
+        fixture.stick("sdb", "1234", "1");
+        let mut watcher = fixture.poll_watcher(false);
+
+        // A probe already true returns without waiting at all.
+        let already = || true;
+        let started = Instant::now();
+        assert_eq!(
+            watcher
+                .wait_with(Duration::from_secs(2), &already)
+                .expect("cancelled wait is not an error"),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "pre-cancelled wait blocked for {:?}",
+            started.elapsed()
+        );
+
+        // Cancellation mid-block: a silent socket stand-in makes the
+        // netlink path poll; POLL_SLICE bounds how late the probe lands.
+        let (alibi, _peer) = UnixStream::pair().expect("socket pair");
+        watcher.socket = Some(alibi.into());
+        let flag = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&flag);
+        let probe = move || probe_flag.load(Ordering::SeqCst);
+        let setter = Arc::clone(&flag);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert_eq!(
+            watcher
+                .wait_with(Duration::from_secs(3), &probe)
+                .expect("cancelled wait is not an error"),
+            None
+        );
+        flipper.join().expect("flipper thread");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation was not prompt: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // -- snapshot change filter ------------------------------------------
 
     #[test]
     fn poll_fallback_reports_hotplug_add_and_remove() {
         let fixture = Fixture::new();
         fixture.stick("sdb", "1234", "1");
-        let mut watcher = DeviceWatcher::new_with_poll_fallback(
-            SysfsRoot::new(&fixture.root),
-            Filter { show_all: false },
-        )
-        .expect("poll-fallback watcher over a fixture root");
-        assert!(watcher.uses_poll_fallback(), "the seam forces watch: None");
+        let mut watcher = fixture.poll_watcher(false);
+        assert!(watcher.uses_poll_fallback(), "the seam forces socket: None");
         assert_eq!(Fixture::names(&watcher), vec!["sdb".to_string()]);
 
-        // Plug in a stick: the 2 s poll reports it (loosely — CI load
-        // must not flake the suite, so the budget is generous).
+        // Plug in a stick: the 2 s poll reports it (generously bounded —
+        // CI load must not flake the suite).
         fixture.stick("sdz", "4096", "1");
-        let started = Instant::now();
         let change = watcher
-            .wait(Duration::from_secs(5))
+            .wait(Duration::from_secs(6))
             .expect("wait succeeds")
             .expect("the add is reported by the fallback");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "fallback add seen too slowly: {:?}",
-            started.elapsed()
-        );
         assert_eq!(
             change.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             vec!["sdb", "sdz"],
@@ -509,16 +667,10 @@ mod tests {
 
         // Unplug it again: the next poll reports the removal too.
         fs::remove_dir_all(fixture.root.join("class/block/sdz")).expect("remove sdz");
-        let started = Instant::now();
         let change = watcher
-            .wait(Duration::from_secs(5))
+            .wait(Duration::from_secs(6))
             .expect("wait succeeds")
             .expect("the removal is reported by the fallback");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "fallback removal seen too slowly: {:?}",
-            started.elapsed()
-        );
         assert_eq!(
             change.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             vec!["sdb"],
@@ -530,173 +682,38 @@ mod tests {
     }
 
     #[test]
-    fn per_device_watch_failure_degrades_to_the_poll_fallback() {
-        let fixture = Fixture::new();
-        fixture.stick("sdb", "1234", "1");
-        let mut watcher = fixture.watcher(false);
-        assert!(
-            !watcher.uses_poll_fallback(),
-            "starts healthy on the inotify path"
-        );
-
-        // Swap the live inotify fd for a connected socket: every child
-        // `inotify_add_watch` fails (EINVAL — the fd is not an inotify
-        // object), which stands in for a watch-budget failure (ENOSPC)
-        // without needing sysctl access. The socket is never written, so
-        // the final watchdog blocks until it expires instead of waking.
-        let (alibi, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-        watcher.watch = Some(alibi.into());
-
-        // A hotplug *and* the failure must surface together: the sync in
-        // `wait` refuses to keep a broken inotify set, degrades to the
-        // poll fallback, and the watcher keeps reporting. No `last_poll`
-        // ageing here — the first poll on the silent socket simply times
-        // out, sync then downgrades, and the same iteration's rescan
-        // still sees the change.
-        fixture.stick("sdz", "4096", "1");
-        let change = watcher
-            .wait(Duration::from_millis(900))
-            .expect("wait succeeds")
-            .expect("the degraded watcher still reports the hotplug");
-        assert!(
-            watcher.uses_poll_fallback(),
-            "the per-device watch failure must be observable"
-        );
-        assert_eq!(
-            change.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            vec!["sdb", "sdz"],
-            "the rescan after the inotify poll timed out and sync had \
-             degraded the watcher reports the change",
-        );
-    }
-
-    #[test]
-    fn vanished_child_watches_are_skipped_and_never_downgrade() {
-        let fixture = Fixture::new();
-        fixture.stick("sdb", "1234", "1");
-        let mut watcher = fixture.watcher(false);
-        assert!(
-            !watcher.uses_poll_fallback(),
-            "healthy on the inotify path while the child exists"
-        );
-
-        // A child vanishing after the watch attached must not look like
-        // breakage: re-syncing leaves the watcher on the inotify path.
-        std::fs::remove_dir_all(fixture.root.join("class/block/sdb")).expect("vanish child");
-        watcher.sync_watch_set();
-        assert!(
-            !watcher.uses_poll_fallback(),
-            "a vanished child must not permanently downgrade the watcher"
-        );
-
-        // The skip is a real kernel ENOENT (nothing ever existed at the
-        // path), and ENOTDIR through a plain file behaves the same.
-        std::fs::write(fixture.root.join("class/block/why.txt"), "plain file")
-            .expect("seed plain file");
-        let fd =
-            DeviceWatcher::open_watch(&SysfsRoot::new(&fixture.root)).expect("healthy inotify");
-        assert!(
-            super::attach_child_watch(&fd, &fixture.root.join("class/block/gone-disk")).is_ok(),
-            "ENOENT on a vanished path must be a skip, not a downgrade"
-        );
-        assert!(
-            super::attach_child_watch(&fd, &fixture.root.join("class/block/why.txt/sub")).is_ok(),
-            "ENOTDIR through a file must be a skip, not a downgrade"
-        );
-    }
-
-    #[test]
-    fn hotplug_add_and_remove_are_seen_within_300_ms() {
-        let fixture = Fixture::new();
-        fixture.stick("sdb", "1234", "1");
-        let mut watcher = fixture.watcher(false);
-        assert_eq!(Fixture::names(&watcher), vec!["sdb".to_string()]);
-
-        // A quiet stretch reports no change and honestly waited.
-        let started = Instant::now();
-        assert_eq!(
-            watcher
-                .wait(Duration::from_millis(150))
-                .expect("quiet wait"),
-            None,
-        );
-        assert!(
-            started.elapsed() >= Duration::from_millis(100),
-            "wait must actually wait (took {:?})",
-            started.elapsed()
-        );
-
-        // Plug in a stick: reported within the 200 ms debounce + ε,
-        // never later than the 300 ms hotplug budget (PLAN §9-S04).
-        fixture.stick("sdz", "4096", "1");
-        let started = Instant::now();
-        let change = watcher
-            .wait(Duration::from_secs(2))
-            .expect("wait succeeds")
-            .expect("the add is a change");
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "hotplug seen too slowly: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            change.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            vec!["sdb", "sdz"],
-        );
-
-        // Unplug it again.
-        fs::remove_dir_all(fixture.root.join("class/block/sdz")).expect("remove sdz");
-        let started = Instant::now();
-        let change = watcher
-            .wait(Duration::from_secs(2))
-            .expect("wait succeeds")
-            .expect("the removal is a change");
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "unplug seen too slowly: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            change.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            vec!["sdb"],
-        );
-    }
-
-    #[test]
     fn attribute_noise_and_show_all_do_not_emit_twice() {
         let fixture = Fixture::new();
         fixture.stick("sdb", "1234", "1");
         // An internal disk that the default filter must hide.
         fixture.stick("sdt", "8192", "0");
 
-        let mut watcher = fixture.watcher(false);
+        let mut watcher = fixture.poll_watcher(false);
         assert_eq!(Fixture::names(&watcher), vec!["sdb".to_string()]);
 
-        // Rewriting an attribute *in place* raises MODIFY/ATTRIB, which
-        // are in the watch set, so an event arrives and triggers a
-        // rescan — but the stable change key is unchanged with the same
-        // bytes, so the rescan reports nothing.
+        // Rewriting an attribute with the same bytes changes no stable
+        // key: the next fallback rescan reports nothing.
         fs::write(fixture.root.join("class/block/sdb/removable"), "1").expect("rewrite same value");
         assert_eq!(
-            watcher.wait(Duration::from_millis(250)).expect("wait"),
+            watcher.wait(Duration::from_secs(6)).expect("wait"),
             None,
             "attribute churn must not be reported"
         );
 
-        // The show-all watcher is a *separate* wrapper over the same
-        // tree: its snapshot alone already carries the fixed disk.
-        let all_view = fixture.watcher(true);
+        // The show-all watcher is a *separate* wrapper over the same tree:
+        // its snapshot alone already carries the fixed disk.
+        let all_view = fixture.poll_watcher(true);
         assert_eq!(
             Fixture::names(&all_view),
             vec!["sdb".to_string(), "sdt".to_string()],
             "show-all reveals internal disks in the baseline snapshot"
         );
 
-        // A partition appearing in the watch set (CREATE) *and* in the
-        // stable key is one report, with the fresh numbers.
+        // A partition appearing in the tree *and* in the stable key is one
+        // report, with the fresh numbers.
         fixture.stick_partition("sdb", "sdb2", "50", "9:2");
         let change = watcher
-            .wait(Duration::from_secs(1))
+            .wait(Duration::from_secs(6))
             .expect("wait succeeds")
             .expect("the partition add is a change");
         assert_eq!(

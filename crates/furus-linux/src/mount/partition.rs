@@ -22,6 +22,7 @@
 //! for the fallible teardown.
 
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -30,7 +31,9 @@ use std::sync::atomic::Ordering;
 use furus_core::error::CoreError;
 use furus_core::error::Result;
 use furus_core::pipeline::MountedPartition;
+use furus_core::text::device_text;
 use furus_proto::Filesystem;
+use uuid::Uuid;
 
 use super::LiveOps;
 use super::MountOps;
@@ -38,6 +41,7 @@ use super::MountRecord;
 use super::Recorder;
 use super::unmount_with_fallback;
 use crate::mounts::MountTable;
+use crate::mounts::unmount_order;
 
 /// How many fresh mount-point names to try before refusing: the pid
 /// plus a process-wide counter collide only with a leftover directory
@@ -77,19 +81,35 @@ fn fstype_of(filesystem: &Filesystem) -> Result<&'static str> {
 }
 
 /// A fresh single-level mount-point directory under
-/// [`std::env::temp_dir`]: `furus-mount-<pid>-<counter>`, created with
-/// [`std::fs::create_dir`] (never `create_dir_all`, so a missing temp
-/// root fails instead of being rebuilt) and retried on `AlreadyExists`
-/// up to [`MAX_MOUNT_DIR_ATTEMPTS`]. The single level keeps teardown to
-/// one [`std::fs::remove_dir`]; the pid keeps runs apart, the counter
-/// keeps threads apart.
+/// [`std::env::temp_dir`]: `furus-mount-<pid>-<uuid>-<counter>`, mode
+/// `0o700`, created with [`std::fs::DirBuilder`] (never
+/// `create_dir_all`, so a missing temp root fails instead of being
+/// rebuilt) and retried on `AlreadyExists` up to
+/// [`MAX_MOUNT_DIR_ATTEMPTS`].
+///
+/// The uuid is the security boundary (S40 slice 8): a purely sequential
+/// name lets a local attacker plant a symlink or a world-writable
+/// directory at the *next* name, and `mount` would then land on the
+/// attacker's directory. A fresh v4 uuid is unpredictable, and `0o700`
+/// keeps other users out even if a directory is left behind by a
+/// crashed run. The pid/counter remain as human-readable diagnostics;
+/// the single level keeps teardown to one [`std::fs::remove_dir`].
 fn fresh_mount_dir() -> Result<PathBuf> {
-    let base = std::env::temp_dir();
+    fresh_mount_dir_in(&std::env::temp_dir(), || {
+        let id = MOUNT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{}-{}", Uuid::new_v4().simple(), id)
+    })
+}
+
+/// The test seam for [`fresh_mount_dir`]: an injected base directory and
+/// suffix source. `create` (not `create_dir_all`) plus mode `0o700`
+/// applies here too, so a fixture proves the real directory's
+/// permissions and collision behaviour without touching the host temp.
+fn fresh_mount_dir_in(base: &Path, mut suffix: impl FnMut() -> String) -> Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..MAX_MOUNT_DIR_ATTEMPTS {
-        let id = MOUNT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("furus-mount-{pid}-{id}"));
-        match std::fs::create_dir(&dir) {
+        let dir = base.join(format!("furus-mount-{pid}-{}", suffix()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(CoreError::io(&dir, error)),
@@ -248,40 +268,75 @@ impl<M: MountOps> Drop for Mounted<M> {
 /// soon as the kernel announces it, and ntfs3 refuses a second mount
 /// of the same node with EBUSY — so mounting without releasing first
 /// fails on a desktop session. Each table entry whose source names
-/// `source` is unmounted once, in table order, through
+/// `source` is unmounted once through
 /// [`unmount_with_fallback`](super::unmount_with_fallback) (busy
 /// targets get the detach fallback there); entries for other devices
-/// are untouched. A failed release reports the mount point it could
-/// not free.
+/// are untouched. The syscall target is the entry's **raw** mountpoint
+/// ([`MountEntry::unmount_path`](crate::mounts::MountEntry::unmount_path)),
+/// never the report-sanitised one — a bind/stacked mount's real path
+/// can contain characters the sanitiser rewrites, and unmounting the
+/// sanitised spelling would target the wrong inode (S40 slice 8).
+/// Targets go through [`unmount_order`] so a stacked mount is released
+/// deepest-first with one attempt per distinct path. A failed release
+/// reports a sanitised mount point it could not free.
 fn release_existing_mounts(
     table: &MountTable,
     source: &Path,
     ops: &mut dyn MountOps,
 ) -> Result<()> {
     let wanted = source.display().to_string();
-    for entry in table.entries() {
-        if entry.source != wanted {
-            continue;
-        }
-        let mountpoint = Path::new(&entry.mountpoint);
-        unmount_with_fallback(ops, mountpoint).map_err(|error| CoreError::io(mountpoint, error))?;
+    let targets = unmount_order(
+        table
+            .entries()
+            .iter()
+            .filter(|entry| entry.source == wanted)
+            .map(|entry| entry.mountpoint_raw.clone()),
+    );
+    for mountpoint in targets {
+        let target = Path::new(&mountpoint);
+        unmount_with_fallback(ops, target).map_err(|error| {
+            // The raw path is the syscall identity, but a report string
+            // must be sanitised before it reaches a log line.
+            CoreError::io(PathBuf::from(device_text(&mountpoint)), error)
+        })?;
     }
     Ok(())
 }
 
 /// Mount `source` (a partition node) for `filesystem` on a fresh
-/// mount-point directory and return the owning guard. Refusals (an
-/// unwired filesystem) happen before the mount table is read, before
-/// any directory is created and before any mount is attempted; then
-/// any existing mount of the same node is released (a desktop
-/// automounter mount would make the pipeline mount fail with EBUSY),
-/// and only then is the fresh directory created and mounted. A failed
-/// release reports the mount point it could not free; a failed mount
-/// removes the directory it just created, so no empty mount point is
-/// left behind.
+/// mount-point directory and return the owning guard.
+///
+/// The mount table comes from
+/// [`MountTable::read_thread_mountinfo`], not `/proc/self/mountinfo`:
+/// the helper runs its worker on a thread that may have unshared its
+/// mount namespace, and the leader's table would then list mounts from
+/// the wrong namespace. `thread_path`/`fallback_path` are the fixture
+/// seam; production passes `None`/`None` for the kernel paths (S40
+/// slice 8).
+///
+/// Refusals (an unwired filesystem) happen before the mount table is
+/// read, before any directory is created and before any mount is
+/// attempted; then any existing mount of the same node is released (a
+/// desktop automounter mount would make the pipeline mount fail with
+/// EBUSY), and only then is the fresh directory created and mounted. A
+/// failed release reports the mount point it could not free; a failed
+/// mount removes the directory it just created, so no empty mount point
+/// is left behind.
 pub fn mount(source: &Path, filesystem: &Filesystem) -> Result<Mounted<LiveOps>> {
+    mount_with_mountinfo(source, filesystem, None, None)
+}
+
+/// The fixture seam for [`mount`]: injectable mountinfo paths so a test
+/// can prove thread-self precedence without touching the host's mount
+/// table or requiring privilege for the mount itself.
+fn mount_with_mountinfo(
+    source: &Path,
+    filesystem: &Filesystem,
+    thread_path: Option<&Path>,
+    fallback_path: Option<&Path>,
+) -> Result<Mounted<LiveOps>> {
     let fstype = fstype_of(filesystem)?;
-    let table = MountTable::read(None)?;
+    let table = MountTable::read_thread_mountinfo(thread_path, fallback_path)?;
     {
         let mut live = LiveOps;
         release_existing_mounts(&table, source, &mut live)?;
@@ -299,6 +354,7 @@ pub fn mount(source: &Path, filesystem: &Filesystem) -> Result<Mounted<LiveOps>>
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -774,5 +830,145 @@ mod tests {
         }
         std::fs::remove_dir(&first).expect("cleanup removes");
         std::fs::remove_dir(&second).expect("cleanup removes");
+    }
+
+    #[test]
+    fn pre_mount_release_uses_the_raw_mountpoint_and_deepest_first_order() {
+        let temp = tempfile::tempdir().expect("scratch fits");
+        let base = temp.path().join("media");
+        let deep = base.join("my\tstick"); // a literal tab, as in a bind mount
+        std::fs::create_dir_all(&deep).expect("raw mountpoint dirs create");
+        let node = "/dev/furus-test-part";
+        // The kernel spells a literal tab in a field as `\011`.
+        let escaped = deep.display().to_string().replace('\t', "\\011");
+        let text = format!(
+            "1 0 8:1 / {} rw - vfat {node} rw\n\
+             2 0 8:2 / {} rw - vfat {node} rw\n",
+            escaped,
+            base.display()
+        );
+        let table = crate::mounts::MountTable::parse(&text).expect("fixture parses");
+        let mut fake = FakeOps::new();
+        release_existing_mounts(&table, Path::new(node), &mut fake).expect("releases land");
+        assert_eq!(
+            fake.unmounts(),
+            vec![
+                (deep.display().to_string(), false),
+                (base.display().to_string(), false),
+            ],
+            "the decoded raw path is the syscall target, children before parents"
+        );
+    }
+
+    #[test]
+    fn mount_uses_the_thread_table_and_falls_back_only_when_it_is_absent() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let thread = scratch.path().join("thread");
+        let fallback = scratch.path().join("fallback");
+        let node = "/dev/furus-test-part";
+        // The authoritative (thread) table carries a stale mount of the
+        // node at a directory that is not really mounted: the release
+        // fails there, before any real mount/dir creation. That proves
+        // the thread table was used without needing privilege.
+        let thread_mp = scratch.path().join("from-thread");
+        std::fs::write(
+            &thread,
+            format!("1 0 8:1 / {} rw - vfat {node} rw\n", thread_mp.display()),
+        )
+        .expect("thread fixture");
+        std::fs::write(&fallback, "1 0 8:2 / / rw - vfat /dev/other rw\n")
+            .expect("fallback fixture");
+        let error = mount_with_mountinfo(
+            Path::new(node),
+            &Filesystem::Fat32,
+            Some(&thread),
+            Some(&fallback),
+        )
+        .expect_err("the stale mount surfaces from the thread table");
+        assert!(
+            error.to_string().contains(&thread_mp.display().to_string()),
+            "the thread mountpoint is named: {error}"
+        );
+
+        // A corrupt authoritative table is never hidden by a valid
+        // fallback: that could release mounts from the wrong namespace.
+        std::fs::write(&thread, "not mountinfo").expect("corrupt thread fixture");
+        let error = mount_with_mountinfo(
+            Path::new(node),
+            &Filesystem::Fat32,
+            Some(&thread),
+            Some(&fallback),
+        )
+        .expect_err("a corrupt thread table refuses");
+        assert!(error.to_string().contains("malformed"), "{error}");
+
+        // With the thread path absent the fallback is authoritative.
+        std::fs::remove_file(&thread).expect("simulate no thread-self");
+        let fallback_mp = scratch.path().join("from-fallback");
+        std::fs::write(
+            &fallback,
+            format!("1 0 8:2 / {} rw - vfat {node} rw\n", fallback_mp.display()),
+        )
+        .expect("fallback fixture with a stale mount");
+        let error = mount_with_mountinfo(
+            Path::new(node),
+            &Filesystem::Fat32,
+            Some(&thread),
+            Some(&fallback),
+        )
+        .expect_err("the fallback's stale mount surfaces");
+        assert!(
+            error
+                .to_string()
+                .contains(&fallback_mp.display().to_string()),
+            "the fallback mountpoint is named: {error}"
+        );
+    }
+
+    #[test]
+    fn fresh_mount_dir_in_retries_a_collision_and_sets_0700() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let pid = std::process::id();
+        let planted = scratch.path().join(format!("furus-mount-{pid}-taken"));
+        std::fs::create_dir(&planted).expect("plant the collision");
+        let mut suffixes = ["taken".to_owned(), "fresh".to_owned()].into_iter();
+        let made = fresh_mount_dir_in(scratch.path(), || {
+            suffixes.next().expect("the test supplies two suffixes")
+        })
+        .expect("the second name is free");
+        assert_eq!(
+            made,
+            scratch.path().join(format!("furus-mount-{pid}-fresh")),
+            "the collision was retried with the next suffix"
+        );
+        let mode = std::fs::metadata(&made).expect("metadata").mode() & 0o777;
+        assert_eq!(mode, 0o700, "only the owner may enter a mount directory");
+    }
+
+    #[test]
+    fn fresh_mount_dir_in_gives_up_after_the_attempt_budget() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let pid = std::process::id();
+        // Every name the suffix source produces is already occupied.
+        for attempt in 0..MAX_MOUNT_DIR_ATTEMPTS {
+            std::fs::create_dir(
+                scratch
+                    .path()
+                    .join(format!("furus-mount-{pid}-occupied-{attempt}")),
+            )
+            .expect("plant a collision");
+        }
+        let mut used = 0;
+        let error = fresh_mount_dir_in(scratch.path(), || {
+            let suffix = format!("occupied-{used}");
+            used += 1;
+            suffix
+        })
+        .expect_err("every attempt collides");
+        assert_eq!(used, MAX_MOUNT_DIR_ATTEMPTS, "one attempt per name");
+        assert!(
+            error.to_string().contains("stale furus-mount"),
+            "the refusal names the stuck temp directory: {error}"
+        );
     }
 }

@@ -66,6 +66,7 @@ use furus_core::pipeline::Opener;
 use furus_core::pipeline::Target;
 use furus_core::planner::DeviceFacts;
 use furus_core::planner::DeviceProbe;
+use furus_core::text::device_text;
 use furus_proto::DeviceRef;
 use furus_proto::Filesystem;
 
@@ -74,10 +75,13 @@ use crate::block::BlockDevice;
 use crate::block::Sink;
 use crate::inspect::partition_name;
 use crate::model::Device;
+use crate::mounts::DevNum;
 use crate::mounts::MountTable;
+use crate::mounts::unmount_order;
 use crate::sysfs::SysfsRoot;
 use crate::wipe::PARTITION_POLL_INTERVAL;
 use crate::wipe::PARTITION_POLL_TIMEOUT;
+use crate::wipe::wait_for_partition_device;
 use crate::wipe::wait_for_partitions;
 
 /// Probe one target path for the shared plan builder: `std::fs::metadata`
@@ -668,6 +672,10 @@ enum Backend {
         logical: u32,
         physical: u32,
         sysfs: SysfsRoot,
+        /// The `/dev` root the partition node wait and stale-mount
+        /// source resolution read. Production uses `/dev`; tests inject
+        /// a scratch tree (S40 slice 8).
+        dev_root: PathBuf,
         usb: bool,
     },
     /// The `--device-file` seam: a regular file, no kernel table, no
@@ -689,25 +697,41 @@ impl Backend {
                 logical,
                 physical,
                 disk_name,
+                dev_root,
+                sysfs,
                 ..
             } => retry_busy_open(
                 || BlockDevice::open_with(path, *size, *logical, *physical),
                 || {
+                    // btrfs reports an anonymous `(0, N)` devnum in the
+                    // mount table; that cannot name a `/dev/block` alias.
+                    // The disk's real `(major, minor)` comes from its
+                    // sysfs `dev` attribute. `None` keeps resolution
+                    // fail-closed instead of guessing a device number.
+                    let disk_devnum = crate::mounts::dev_number(sysfs, disk_name).ok().flatten();
                     // Reading the table must never mask the busy verdict:
                     // a table that cannot be read leaves the mounts in
                     // place and the retry below returns the busy error,
                     // not the table error.
-                    let table = match MountTable::read(None) {
+                    let table = match stale_mount_table(None, None) {
                         Ok(table) => table,
                         Err(_) => return Ok(()),
                     };
                     let mut live = crate::mount::LiveOps;
-                    release_stale_mounts(&table, disk_name, &mut live)
+                    release_stale_mounts(&table, disk_name, dev_root, disk_devnum, &mut live)
                 },
             ),
             Backend::File { path } => BlockDevice::open(path),
         }
     }
+}
+
+/// Read the mount table used for stale-mount release from the calling
+/// thread's own namespace, with the documented leader-namespace fallback
+/// (see [`MountTable::read_thread_mountinfo`]). Both paths are injectable
+/// so the precedence is testable without touching the host's mounts.
+fn stale_mount_table(thread: Option<&Path>, fallback: Option<&Path>) -> Result<MountTable> {
+    MountTable::read_thread_mountinfo(thread, fallback)
 }
 
 /// Whether `error` is the exclusive-open busy verdict: [`BlockDevice`]
@@ -725,57 +749,136 @@ fn is_busy_error(error: &CoreError) -> bool {
     }
 }
 
+/// One plain kernel device name component, or `None` for anything that
+/// could name a different inode: nested paths, `.`/`..`, backslashes,
+/// whitespace, control bytes and punctuation. Device nodes created by
+/// the kernel and by udev use ASCII letters, digits and `-`, `_`, `.`,
+/// `+` only; refusing everything else keeps a hostile mount source from
+/// steering an unmount at an unrelated path.
+fn plain_device_name(name: &str) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// The kernel device name a mount `source` names, or `None` when the
+/// spelling cannot be proven to name a block device:
+///
+/// * `/dev/<plain>` → that component (`sdb1`, `nvme0n1p1`, `loop0p1`);
+/// * `/dev/disk/by-*` → canonicalised under `dev_root` (the usual
+///   `../../sdb1` symlink then resolves to `<dev_root>/sdb1`), and the
+///   result must be exactly one component under that root;
+/// * `0:N` → btrfs' anonymous-superblock spelling: resolve through the
+///   `/dev/block/<major>:N` alias, using the *real* major supplied by
+///   the caller (from the target disk's sysfs `dev`) and the minor `N`
+///   in the source. The mount's own `(0, N)` devnum cannot name an
+///   alias; a source that resolves outside `dev_root` or to several
+///   components is refused;
+/// * `LABEL=…`, `tmpfs`, nested paths and every other spelling →
+///   `None`. Failing closed here matters: this function decides which
+///   live mounts are unmounted.
+fn kernel_device_name(source: &str, devnum: DevNum, dev_root: &Path) -> Option<String> {
+    if let Some(rest) = source.strip_prefix("/dev/") {
+        if rest.starts_with("disk/by-") {
+            let resolved = std::fs::canonicalize(dev_root.join(rest)).ok()?;
+            let name = resolved.strip_prefix(dev_root).ok()?;
+            return plain_device_name(name.to_str()?);
+        }
+        return plain_device_name(rest);
+    }
+    if let Some(minor) = source.strip_prefix("0:") {
+        if minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let alias = format!("block/{}:{minor}", devnum.0);
+        let resolved = std::fs::canonicalize(dev_root.join(alias)).ok()?;
+        let name = resolved.strip_prefix(dev_root).ok()?;
+        return plain_device_name(name.to_str()?);
+    }
+    None
+}
+
 /// Whether mount `source` names the disk node itself or a partition
-/// node of `disk_name`: exactly `/dev/<disk>`, or `/dev/<disk>` plus a
-/// decimal suffix (`/dev/sdb1`), or plus a `p` decimal suffix
-/// (`/dev/nvme0n1p1`, `/dev/furus-testp1`). Both partition spellings
-/// match regardless of the digit rule so one check covers plain and
-/// digit-ending disks; any other name (another disk whose name merely
-/// shares the prefix) does not match.
-fn source_belongs_to_disk(source: &str, disk_name: &str) -> bool {
-    let prefix = format!("/dev/{disk_name}");
-    if source == prefix {
+/// node of `disk_name`, after resolving it to a kernel device name (see
+/// [`kernel_device_name`]). A decimal or trailing `p<N>` suffix names
+/// a partition of that disk; both spellings match regardless of
+/// whether the disk name itself ends in a digit. Other prefixes do
+/// not match.
+fn source_belongs_to_disk(source: &str, devnum: DevNum, disk_name: &str, dev_root: &Path) -> bool {
+    let Some(name) = kernel_device_name(source, devnum, dev_root) else {
+        return false;
+    };
+    if name == disk_name {
         return true;
     }
-    let Some(rest) = source.strip_prefix(prefix.as_str()) else {
+    let Some(rest) = name.strip_prefix(disk_name) else {
         return false;
     };
     if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
-    if let Some(digits) = rest.strip_prefix('p') {
-        return !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
-    }
-    false
+    rest.strip_prefix('p').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
-/// Mountpoints in `table` (in table order) whose source is the disk
-/// node itself or a partition node of `disk_name` (see
-/// [`source_belongs_to_disk`)). The pure seam the tests drive
-/// directly: no syscalls, no unmounts, just the match.
-fn stale_mounts_for(table: &MountTable, disk_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in table.entries() {
-        if source_belongs_to_disk(entry.source.as_str(), disk_name) {
-            out.push(entry.mountpoint.clone());
-        }
-    }
-    out
+/// Raw mountpoints in `table` whose source belongs to `disk_name`
+/// (see [`source_belongs_to_disk`]), deduplicated and ordered
+/// children-before-parents by [`unmount_order`]. The pure seam the
+/// tests drive: no syscalls, no unmounts, just the match and the
+/// order. `mountpoint_raw` is the identity an unmount must use — the
+/// sanitised `mountpoint` would name a different inode.
+///
+/// `disk_devnum` is the disk's real `(major, minor)` from sysfs, when
+/// known. It replaces the mount's own devnum for source spellings that
+/// need a `/dev/block` alias (btrfs `0:N`): an anonymous superblock
+/// reports `0:N`, which names no alias and would otherwise be left in
+/// place. `None` keeps the mount's devnum, so an unresolvable source
+/// fails closed. Other source spellings ignore the devnum.
+fn stale_mounts_for(
+    table: &MountTable,
+    disk_name: &str,
+    dev_root: &Path,
+    disk_devnum: Option<DevNum>,
+) -> Vec<String> {
+    unmount_order(
+        table
+            .entries()
+            .iter()
+            .filter(|entry| {
+                let devnum = disk_devnum.unwrap_or_else(|| entry.devnum());
+                source_belongs_to_disk(entry.source.as_str(), devnum, disk_name, dev_root)
+            })
+            .map(|entry| entry.mountpoint_raw.clone()),
+    )
 }
 
-/// Release every stale mount of `disk_name` in `table` (in table
-/// order) through [`unmount_with_fallback`](crate::mount::unmount_with_fallback)
-/// so busy targets get the detach fallback there. A failed release
-/// reports the mountpoint it could not free and aborts with no retry.
+/// Release every stale mount of `disk_name` in `table` (deepest first,
+/// see [`stale_mounts_for`]) through
+/// [`unmount_with_fallback`](crate::mount::unmount_with_fallback) so
+/// busy targets get the detach fallback there. The syscall uses the
+/// raw mountpoint; only the error path is neutralised through
+/// [`device_text`], so hostile kernel bytes never reach a log. A
+/// failed release reports the mountpoint and aborts with no retry.
 fn release_stale_mounts(
     table: &MountTable,
     disk_name: &str,
+    dev_root: &Path,
+    disk_devnum: Option<DevNum>,
     ops: &mut dyn crate::mount::MountOps,
 ) -> Result<()> {
-    for mountpoint in stale_mounts_for(table, disk_name) {
+    for mountpoint in stale_mounts_for(table, disk_name, dev_root, disk_devnum) {
         let target = Path::new(mountpoint.as_str());
+        let reported = device_text(mountpoint.as_str());
         crate::mount::unmount_with_fallback(ops, target)
-            .map_err(|error| CoreError::io(target, error))?;
+            .map_err(|error| CoreError::io(Path::new(&reported), error))?;
     }
     Ok(())
 }
@@ -910,6 +1013,19 @@ impl DeviceOpener {
         layout: LayoutKind,
         sysfs: SysfsRoot,
     ) -> Result<Self> {
+        Self::new_in(PathBuf::from("/dev"), device, table, layout, sysfs)
+    }
+
+    /// The injectable root variant of [`new`](Self::new): production
+    /// passes `/dev`, tests a scratch tree so the bounded device wait
+    /// never touches a real node (S40 slice 8).
+    fn new_in(
+        dev_root: PathBuf,
+        device: &Device,
+        table: TableKind,
+        layout: LayoutKind,
+        sysfs: SysfsRoot,
+    ) -> Result<Self> {
         let part_index =
             data_partition_number(layout, table, device.sector_size, device.size_bytes)?;
         let esp_name = match esp_window(layout, table, device.sector_size, device.size_bytes) {
@@ -926,6 +1042,7 @@ impl DeviceOpener {
             logical: device.sector_size,
             physical: device.physical_sector_size,
             sysfs,
+            dev_root,
             usb: device.usb,
         };
         Ok(Self(Arc::new(Shared {
@@ -952,6 +1069,7 @@ impl Opener for DeviceOpener {
             disk_name,
             part_name,
             sysfs,
+            dev_root,
             ..
         } = &self.0.backend
         else {
@@ -969,7 +1087,18 @@ impl Opener for DeviceOpener {
             PARTITION_POLL_TIMEOUT,
             PARTITION_POLL_INTERVAL,
         )?;
-        Ok(PathBuf::from(format!("/dev/{part_name}")))
+        // Sysfs can advertise a partition before udev has created the
+        // node. Wait for `/dev/<name>` too, with the same bound and a
+        // cancellable loop, so an external formatter never races a
+        // missing device node (S40 slice 8).
+        wait_for_partition_device(
+            dev_root,
+            part_name,
+            PARTITION_POLL_TIMEOUT,
+            PARTITION_POLL_INTERVAL,
+            &crate::signal::sigint_cancelled,
+        )?;
+        Ok(dev_root.join(part_name))
     }
 
     fn release(&self) -> Result<()> {
@@ -1001,6 +1130,7 @@ impl Opener for DeviceOpener {
             disk_name,
             esp_name,
             sysfs,
+            dev_root,
             ..
         } = &self.0.backend
         else {
@@ -1026,7 +1156,14 @@ impl Opener for DeviceOpener {
             PARTITION_POLL_TIMEOUT,
             PARTITION_POLL_INTERVAL,
         )?;
-        Ok(PathBuf::from(format!("/dev/{esp_name}")))
+        wait_for_partition_device(
+            dev_root,
+            esp_name,
+            PARTITION_POLL_TIMEOUT,
+            PARTITION_POLL_INTERVAL,
+            &crate::signal::sigint_cancelled,
+        )?;
+        Ok(dev_root.join(esp_name))
     }
 
     /// Mount the ESP node (resolved through
@@ -1711,7 +1848,8 @@ mod tests {
             port_path: None,
             partitions: Vec::new(),
         };
-        let opener = DeviceOpener::new(
+        let opener = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Mbr,
             LayoutKind::Single,
@@ -1791,6 +1929,7 @@ mod tests {
             std::fs::create_dir_all(sysfs.join("class/block/sdb").join(node))
                 .expect("node dir creates");
         }
+        seed_dev_nodes(&dir.path().join("dev"), &["sdb1", "sdb2"]);
         let device = Device {
             sysfs: sysfs.join("class/block/sdb").display().to_string(),
             name: "sdb".to_string(),
@@ -1823,7 +1962,8 @@ mod tests {
                 },
             ],
         };
-        let uefi = DeviceOpener::new(
+        let uefi = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Mbr,
             LayoutKind::UefiNtfs,
@@ -1832,9 +1972,10 @@ mod tests {
         .expect("a plannable geometry opens");
         assert_eq!(
             uefi.partition_path().expect("the second node waits"),
-            PathBuf::from("/dev/sdb2")
+            dir.path().join("dev").join("sdb2")
         );
-        let single = DeviceOpener::new(
+        let single = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Mbr,
             LayoutKind::Single,
@@ -1843,7 +1984,7 @@ mod tests {
         .expect("a plannable geometry opens");
         assert_eq!(
             single.partition_path().expect("the first node waits"),
-            PathBuf::from("/dev/sdb1")
+            dir.path().join("dev").join("sdb1")
         );
     }
 
@@ -1865,6 +2006,7 @@ mod tests {
             std::fs::create_dir_all(sysfs.join("class/block/sdb").join(node))
                 .expect("node dir creates");
         }
+        seed_dev_nodes(&dir.path().join("dev"), &["sdb1", "sdb3"]);
         let device = Device {
             sysfs: sysfs.join("class/block/sdb").display().to_string(),
             name: "sdb".to_string(),
@@ -1884,7 +2026,8 @@ mod tests {
             port_path: None,
             partitions: Vec::new(),
         };
-        let opener = DeviceOpener::new(
+        let opener = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Gpt,
             LayoutKind::WindowsToGo,
@@ -1893,13 +2036,13 @@ mod tests {
         .expect("a plannable windows-to-go geometry opens");
         assert_eq!(
             opener.esp_path().expect("the ESP node waits"),
-            PathBuf::from("/dev/sdb1")
+            dir.path().join("dev").join("sdb1")
         );
         // The data partition is third on this layout, not first: the
         // ESP node never collides with it.
         assert_eq!(
             opener.partition_path().expect("the data node waits"),
-            PathBuf::from("/dev/sdb3")
+            dir.path().join("dev").join("sdb3")
         );
     }
 
@@ -1933,7 +2076,8 @@ mod tests {
             port_path: None,
             partitions: Vec::new(),
         };
-        let error = DeviceOpener::new(
+        let error = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Mbr,
             LayoutKind::WindowsToGo,
@@ -1978,6 +2122,7 @@ mod tests {
             // the data wait answers on its first check.
             std::fs::create_dir_all(sysfs.join("class/block/sdb").join("sdb1"))
                 .expect("node dir creates");
+            seed_dev_nodes(&dir.path().join("dev"), &["sdb1"]);
             let device = Device {
                 sysfs: sysfs.join("class/block/sdb").display().to_string(),
                 name: "sdb".to_string(),
@@ -2002,9 +2147,14 @@ mod tests {
                     fstype: None,
                 }],
             };
-            let opener =
-                DeviceOpener::new(&device, table, LayoutKind::Single, SysfsRoot::new(sysfs))
-                    .expect("a plannable single geometry opens");
+            let opener = DeviceOpener::new_in(
+                dir.path().join("dev"),
+                &device,
+                table,
+                LayoutKind::Single,
+                SysfsRoot::new(sysfs),
+            )
+            .expect("a plannable single geometry opens");
             let error = opener
                 .esp_path()
                 .expect_err("a layout without an ESP names no node");
@@ -2025,7 +2175,7 @@ mod tests {
             // The data node is unaffected: still the first partition.
             assert_eq!(
                 opener.partition_path().expect("the data node waits"),
-                PathBuf::from("/dev/sdb1")
+                dir.path().join("dev").join("sdb1")
             );
         }
     }
@@ -2196,7 +2346,8 @@ mod tests {
             port_path: None,
             partitions: Vec::new(),
         };
-        let opener = DeviceOpener::new(
+        let opener = DeviceOpener::new_in(
+            dir.path().join("dev"),
             &device,
             TableKind::Mbr,
             LayoutKind::Single,
@@ -2231,6 +2382,16 @@ mod tests {
         let error = FileOpener::open(&dangling, TableKind::Mbr, LayoutKind::Single)
             .expect_err("dangling refuses");
         assert!(error.to_string().contains("symlink"), "{error:?}");
+    }
+
+    /// Seed a scratch `/dev` root with empty node files so the bounded
+    /// device wait answers on its first check.
+    fn seed_dev_nodes(dev_root: &Path, names: &[&str]) {
+        std::fs::create_dir_all(dev_root).expect("dev root creates");
+        for name in names {
+            std::fs::write(dev_root.join(name), [])
+                .unwrap_or_else(|error| panic!("device node {name}: {error}"));
+        }
     }
 
     /// A recording [`MountOps`](crate::mount::MountOps) for the stale
@@ -2282,7 +2443,7 @@ mod tests {
              4 0 8:33 / /run/media/u/d rw - vfat /dev/other1 rw\n";
         let table = MountTable::parse(text).expect("fixture table parses");
         assert_eq!(
-            stale_mounts_for(&table, "furus-test"),
+            stale_mounts_for(&table, "furus-test", Path::new("/dev"), None),
             vec![
                 "/run/media/u/a".to_string(),
                 "/run/media/u/b".to_string(),
@@ -2291,7 +2452,8 @@ mod tests {
             "disk plus both partition spellings match in table order"
         );
         let mut fake = StaleFakeOps::new();
-        release_stale_mounts(&table, "furus-test", &mut fake).expect("releases land");
+        release_stale_mounts(&table, "furus-test", Path::new("/dev"), None, &mut fake)
+            .expect("releases land");
         assert_eq!(
             fake.calls,
             vec![
@@ -2308,11 +2470,12 @@ mod tests {
         let text = "1 0 8:33 / /run/media/u/d rw - vfat /dev/other1 rw\n";
         let table = MountTable::parse(text).expect("fixture table parses");
         assert!(
-            stale_mounts_for(&table, "furus-test").is_empty(),
+            stale_mounts_for(&table, "furus-test", Path::new("/dev"), None).is_empty(),
             "no entry for the disk means no stale mounts"
         );
         let mut fake = StaleFakeOps::new();
-        release_stale_mounts(&table, "furus-test", &mut fake).expect("no match is ok");
+        release_stale_mounts(&table, "furus-test", Path::new("/dev"), None, &mut fake)
+            .expect("no match is ok");
         assert!(
             fake.calls.is_empty(),
             "no match releases nothing: {:?}",
@@ -2398,5 +2561,212 @@ mod tests {
         assert!(!is_busy_error(&error), "a plain failure is not busy");
         assert_eq!(opens.get(), 1, "plain failure means one open");
         assert_eq!(releases.get(), 0, "plain failure means no release");
+    }
+
+    #[test]
+    fn btrfs_anonymous_superblock_resolves_through_the_block_alias() {
+        // Pure resolver seam: a btrfs subvolume is mounted under an
+        // anonymous `0:N` superblock (here 0:37). The real major from
+        // the caller (8) and the source's minor (37) name the
+        // `/dev/block/8:37` alias, which resolves to `sdb1`. A wrong
+        // major or an alias that does not exist must not match.
+        // Production's wiring of that real major is pinned by the next
+        // test through `stale_mounts_for` — this one tests the seam.
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let dev_root = dir.path().join("dev");
+        seed_dev_nodes(&dev_root, &["sdb1"]);
+        std::fs::create_dir_all(dev_root.join("block")).expect("block dir creates");
+        std::os::unix::fs::symlink("../sdb1", dev_root.join("block/8:37"))
+            .expect("block alias creates");
+        assert_eq!(
+            kernel_device_name("0:37", (8, 16), &dev_root),
+            Some("sdb1".to_string())
+        );
+        assert!(source_belongs_to_disk("0:37", (8, 16), "sdb", &dev_root));
+        assert!(
+            !source_belongs_to_disk("0:37", (9, 16), "sdb", &dev_root),
+            "a different real major resolves elsewhere"
+        );
+        assert!(
+            !source_belongs_to_disk("0:38", (8, 16), "sdb", &dev_root),
+            "a source minor without a block alias resolves nowhere"
+        );
+        assert_eq!(kernel_device_name("0:p37", (8, 16), &dev_root), None);
+    }
+
+    #[test]
+    fn btrfs_mount_uses_the_disks_real_devnum_in_production() {
+        // btrfs reports `(0, N)` both as the mount's device number and
+        // in its `0:N` source. Passing that devnum to `kernel_device_name`
+        // resolves `block/0:N`, which does not exist — the mount used to
+        // stay behind and the exclusive open kept failing EBUSY. The
+        // production caller reads the disk's real devnum from sysfs and
+        // passes it through `stale_mounts_for`; its major plus the
+        // source's minor must reach the `/dev/block/<major>:N` alias.
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let sysfs_root = dir.path().join("sys");
+        std::fs::create_dir_all(sysfs_root.join("class/block/sdb")).expect("block dir creates");
+        std::fs::write(sysfs_root.join("class/block/sdb/dev"), "8:16\n").expect("dev attribute");
+        let sysfs = SysfsRoot::new(&sysfs_root);
+        let disk_devnum = crate::mounts::dev_number(&sysfs, "sdb")
+            .expect("dev attribute reads")
+            .expect("dev attribute parses");
+        assert_eq!(disk_devnum, (8, 16));
+
+        let dev_root = dir.path().join("dev");
+        seed_dev_nodes(&dev_root, &["sdb1"]);
+        std::fs::create_dir_all(dev_root.join("block")).expect("block dir creates");
+        std::os::unix::fs::symlink("../sdb1", dev_root.join("block/8:33"))
+            .expect("block alias creates");
+
+        // The mount's own devnum is `(0, 33)` — previously that resolved
+        // `block/0:33`, which does not exist. A second anonymous mount
+        // with no matching alias must stay untouched.
+        let text = "1 0 0:33 / /run/media/u/btrfs rw - btrfs 0:33 rw\n\
+                    2 0 0:38 / /run/media/u/other rw - btrfs 0:38 rw\n";
+        let table = MountTable::parse(text).expect("fixture table parses");
+        assert_eq!(
+            stale_mounts_for(&table, "sdb", &dev_root, Some(disk_devnum)),
+            vec!["/run/media/u/btrfs".to_string()],
+            "the real major plus the source minor resolves the backing device"
+        );
+        // Without a real devnum nothing is guessed and nothing unmounts.
+        assert!(
+            stale_mounts_for(&table, "sdb", &dev_root, None).is_empty(),
+            "no real devnum means no guessed unmount"
+        );
+        let mut fake = StaleFakeOps::new();
+        release_stale_mounts(&table, "sdb", &dev_root, Some(disk_devnum), &mut fake)
+            .expect("releases land");
+        assert_eq!(
+            fake.calls,
+            vec![("/run/media/u/btrfs".to_string(), false)],
+            "the busy mount releases through the real alias"
+        );
+    }
+
+    #[test]
+    fn by_uuid_symlinks_resolve_to_one_component_under_dev() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let dev_root = dir.path().join("dev");
+        seed_dev_nodes(&dev_root, &["nvme0n1p2"]);
+        std::fs::create_dir_all(dev_root.join("disk/by-uuid")).expect("by-uuid dir creates");
+        std::os::unix::fs::symlink("../../nvme0n1p2", dev_root.join("disk/by-uuid/1234-ABCD"))
+            .expect("by-uuid link creates");
+        let source = "/dev/disk/by-uuid/1234-ABCD";
+        assert_eq!(
+            kernel_device_name(source, (0, 0), &dev_root),
+            Some("nvme0n1p2".to_string())
+        );
+        assert!(source_belongs_to_disk(source, (0, 0), "nvme0n1", &dev_root));
+
+        // A link that escapes `dev_root` resolves outside the tree and
+        // is refused even though canonicalisation succeeds.
+        std::fs::create_dir_all(dev_root.join("disk/by-id")).expect("by-id dir creates");
+        std::fs::create_dir_all(dir.path().join("etc")).expect("outside dir creates");
+        std::fs::write(dir.path().join("etc/passwd"), []).expect("outside file creates");
+        std::os::unix::fs::symlink("../../../../etc/passwd", dev_root.join("disk/by-id/escape"))
+            .expect("escaping link creates");
+        assert_eq!(
+            kernel_device_name("/dev/disk/by-id/escape", (0, 0), &dev_root),
+            None,
+            "an escaping symlink names no device under /dev"
+        );
+    }
+
+    #[test]
+    fn unknown_mount_source_spellings_fail_closed() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let dev_root = dir.path().join("dev");
+        for source in [
+            "LABEL=System",
+            "UUID=1234",
+            "tmpfs",
+            "/dev/mapper/foo",
+            "/dev/foo/bar",
+            "/dev/../sdb1",
+            "/dev/sdb1 extra",
+            "/dev",
+            "//dev/sdb1",
+            "0:",
+            "0:p37",
+        ] {
+            assert_eq!(
+                kernel_device_name(source, (8, 17), &dev_root),
+                None,
+                "{source} names no kernel device"
+            );
+            assert!(
+                !source_belongs_to_disk(source, (8, 17), "sdb", &dev_root),
+                "{source} must never select a stale mount"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_mounts_unmount_the_raw_path_deepest_first() {
+        // Stacked mounts at one raw path collapse to one attempt, and a
+        // child mount releases before its parent. The tab in the path
+        // is kernel-escaped: `mountpoint_raw` decodes it while the
+        // report-safe `mountpoint` would replace it with `?`.
+        let text = "1 0 8:49 / /run/media/u/st\\011ack rw - vfat /dev/sdb1 rw\n\
+              2 0 8:49 / /run/media/u/st\\011ack rw - vfat /dev/sdb1 rw\n\
+              3 0 8:50 / /run/media/u/st\\011ack/inner rw - vfat /dev/sdb2 rw\n\
+              4 0 8:51 / /run/media/u/other rw - vfat /dev/sdc1 rw\n";
+        let table = MountTable::parse(text).expect("fixture table parses");
+        assert_eq!(
+            stale_mounts_for(&table, "sdb", Path::new("/dev"), None),
+            vec![
+                "/run/media/u/st\tack/inner".to_string(),
+                "/run/media/u/st\tack".to_string(),
+            ],
+            "deepest first, one attempt per raw path"
+        );
+        let mut fake = StaleFakeOps::new();
+        release_stale_mounts(&table, "sdb", Path::new("/dev"), None, &mut fake)
+            .expect("releases land");
+        assert_eq!(
+            fake.calls,
+            vec![
+                ("/run/media/u/st\tack/inner".to_string(), false),
+                ("/run/media/u/st\tack".to_string(), false),
+            ],
+            "the syscall target is the decoded kernel path"
+        );
+    }
+
+    #[test]
+    fn stale_mount_table_prefers_the_thread_namespace() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let thread = dir.path().join("thread");
+        let fallback = dir.path().join("leader");
+        std::fs::write(
+            &thread,
+            "1 0 8:49 / /run/media/u/thread rw - vfat /dev/sdb1 rw\n",
+        )
+        .expect("thread table writes");
+        std::fs::write(
+            &fallback,
+            "2 0 8:49 / /run/media/u/leader rw - vfat /dev/sdb1 rw\n",
+        )
+        .expect("leader table writes");
+        let table = stale_mount_table(Some(&thread), Some(&fallback)).expect("thread table reads");
+        assert_eq!(
+            table.entries()[0].mountpoint_raw,
+            "/run/media/u/thread",
+            "the thread's own namespace wins"
+        );
+        std::fs::remove_file(&thread).expect("thread table vanishes");
+        let table = stale_mount_table(Some(&thread), Some(&fallback)).expect("leader table reads");
+        assert_eq!(
+            table.entries()[0].mountpoint_raw,
+            "/run/media/u/leader",
+            "only an absent thread table falls back"
+        );
+        std::fs::write(&thread, "not a mountinfo line\n").expect("malformed table writes");
+        assert!(
+            stale_mount_table(Some(&thread), Some(&fallback)).is_err(),
+            "a present but unreadable thread table is never hidden"
+        );
     }
 }

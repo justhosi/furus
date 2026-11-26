@@ -1,12 +1,12 @@
-//! Mount state without /bin/mount: `/proc/self/mountinfo`, `/proc/swaps`
-//! and sysfs holders (S05).
+//! Mount state without /bin/mount: `/proc/thread-self/mountinfo`,
+//! `/proc/swaps` and sysfs holders (S05).
 //!
 //! Furus on Windows learns what a device is *in use for* from the
 //! Win32 API (volumes in use, pagefile, active swap); on Linux the same
 //! questions are file parsing plus one sysfs walk. This module owns
 //! them all:
 //!
-//! * [`MountTable`] — the mount table from `/proc/self/mountinfo`
+//! * [`MountTable`] — the mount table from `/proc/thread-self/mountinfo`
 //!   (device number → mountpoint), from which
 //!   [`protected_devices`](MountTable::protected_devices) derives the
 //!   device numbers backing the running system;
@@ -22,8 +22,8 @@
 //!
 //! # Parsing contracts
 //!
-//! `/proc/self/mountinfo` is one line per mount with six mandatory
-//! fields before a `-` separator and three after it:
+//! `/proc/thread-self/mountinfo` is one line per mount with six
+//! mandatory fields before a `-` separator and three after it:
 //!
 //! ```text
 //! id parent major:minor root mountpoint options [optional...] - fstype source superopts
@@ -53,7 +53,13 @@ use furus_core::text::device_text;
 
 use crate::sysfs::SysfsRoot;
 
-/// Where the mount table lives when the caller does not supply a file.
+/// The calling thread's mount table: unlike `/proc/self/mountinfo`, which
+/// resolves to the thread-group *leader*, this is correct even when a
+/// non-leader thread unshared its mount namespace (S40 slice 8).
+const THREAD_SELF_MOUNTINFO_PATH: &str = "/proc/thread-self/mountinfo";
+/// Where the mount table lives when the caller does not supply a file, or
+/// when `thread-self` is unavailable (see
+/// [`read_thread_mountinfo`]).
 const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 /// Where the swap table lives when the caller does not supply a file.
 const SWAPS_PATH: &str = "/proc/swaps";
@@ -76,10 +82,19 @@ pub struct MountEntry {
     pub major: u32,
     /// Device `minor` number.
     pub minor: u32,
-    /// Mount point. Already octal-unescaped *and* sanitised through
-    /// [`device_text`] — the two steps every kernel-supplied string that
-    /// reaches a report needs, done once here.
+    /// Mount point for *reports*: octal-unescaped **and** sanitised
+    /// through [`device_text`], so hostile kernel bytes cannot reach a
+    /// one-line log. Never use this as a syscall target — the sanitiser
+    /// deliberately rewrites characters that are legal in a path.
     pub mountpoint: String,
+    /// Mount point as the kernel spelled it (only the four documented
+    /// octal escapes decoded, no [`device_text`] rewriting). This is the
+    /// identity used for unmounts: sanitising a path turns bind mounts
+    /// and stacked mounts into a string that names a *different* (or no)
+    /// directory, so `umount2` would target the wrong inode or fail. It
+    /// is untrusted data and must never be logged directly; log
+    /// [`mountpoint`](Self::mountpoint) instead.
+    pub mountpoint_raw: String,
     /// Filesystem type of the mount.
     pub fstype: String,
     /// Mount source as the kernel reports it (device path or virtual
@@ -96,6 +111,12 @@ impl MountEntry {
     #[must_use]
     pub fn devnum(&self) -> DevNum {
         (self.major, self.minor)
+    }
+
+    /// The exact kernel path to pass to an unmount syscall.
+    #[must_use]
+    pub fn unmount_path(&self) -> &Path {
+        Path::new(&self.mountpoint_raw)
     }
 }
 
@@ -132,6 +153,44 @@ impl MountTable {
         Self::parse(&text)
     }
 
+    /// Read the calling thread's mount table, with a documented fallback.
+    ///
+    /// `/proc/self/mountinfo` is a symlink to the mount namespace of the
+    /// thread-group *leader*. The privileged helper runs watchers and
+    /// workers on their own threads, and a thread that unshared its
+    /// namespace can see a different table from the leader; reading the
+    /// leader's table in that state would release the wrong mounts (or
+    /// none at all). `/proc/thread-self/mountinfo` always names the
+    /// current thread's namespace and is tried first.
+    ///
+    /// `Ok` from the thread-specific path is authoritative. It is
+    /// replaced by `/proc/self/mountinfo` **only** when that path is not
+    /// available at all — the pseudo-file is absent (`NotFound`) or the
+    /// `thread-self` link itself cannot be resolved (`NotADirectory`).
+    /// A file that exists but cannot be read or parsed is never hidden by
+    /// the fallback: falling back there could hide a real namespace
+    /// mismatch and unmount mounts in the wrong namespace. Both paths
+    /// are injectable so tests never depend on the host's mount table.
+    pub fn read_thread_mountinfo(
+        thread_path: Option<&Path>,
+        fallback_path: Option<&Path>,
+    ) -> Result<Self> {
+        let thread_path = thread_path.unwrap_or_else(|| Path::new(THREAD_SELF_MOUNTINFO_PATH));
+        let fallback_path = fallback_path.unwrap_or_else(|| Path::new(MOUNTINFO_PATH));
+        match Self::read(Some(thread_path)) {
+            Ok(table) => Ok(table),
+            Err(CoreError::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Self::read(Some(fallback_path))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The parsed entries, in file order.
     #[must_use]
     pub fn entries(&self) -> &[MountEntry] {
@@ -163,6 +222,37 @@ impl MountTable {
         }
         devices
     }
+}
+
+/// Deduplicate and order unmount targets children-before-parents.
+///
+/// A mount table can list the same path twice (stacked mounts) and can
+/// list a parent mount after a child. Unmounting in file order would
+/// either try the same path twice or leave a nested mount holding the
+/// parent busy. The order is: depth (component count) descending, then
+/// byte length descending, then lexicographic — deterministic and
+/// boundary aware (`/media/a/b` is deeper than `/media/ab`), with one
+/// attempt per distinct path. It is shared by every host unmount path
+/// so the policy cannot drift between them (S40 slice 8).
+pub fn unmount_order<I>(paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let unique: std::collections::BTreeSet<String> = paths.into_iter().collect();
+    let mut ordered: Vec<String> = unique.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        path_depth(b)
+            .cmp(&path_depth(a))
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| a.cmp(b))
+    });
+    ordered
+}
+
+/// Boundary-aware component count of a mountpoint: `/media/usb` is 2
+/// deep, `/media/usb/stick` is 3.
+fn path_depth(path: &str) -> usize {
+    path.split('/').filter(|part| !part.is_empty()).count()
 }
 
 /// Whether a (already sanitised, kernel-reported) mountpoint is the
@@ -272,6 +362,10 @@ fn parse_mountinfo_line(line_number: usize, line: &str) -> Result<MountEntry> {
         major,
         minor,
         mountpoint: device_text(&tokens[4]),
+        // The syscall identity is the decoded kernel path, not its
+        // report-safe twin: a bind mount of `/media/my\040stick` must
+        // unmount that exact directory (S40 slice 8).
+        mountpoint_raw: tokens[4].clone(),
         fstype: device_text(&tokens[separator + 1]),
         source: device_text(&tokens[separator + 2]),
         options: device_text(&options),
@@ -428,6 +522,7 @@ fn is_safe_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::path::PathBuf;
 
     use super::CoreError;
@@ -465,6 +560,7 @@ mod tests {
                 major: 8,
                 minor: 17,
                 mountpoint: "/media/my stick".to_owned(),
+                mountpoint_raw: "/media/my stick".to_owned(),
                 fstype: "vfat".to_owned(),
                 source: "/dev/sdb1".to_owned(),
                 options: "rw,relatime".to_owned(),
@@ -478,6 +574,9 @@ mod tests {
         // The decoded tab/newline are real whitespace now — the output
         // sanitiser turns them into `?` before anyone reports them.
         assert_eq!(parsed.entries()[0].mountpoint, "/m?n?x\\y");
+        // The syscall identity keeps the *decoded* control characters:
+        // the sanitiser is for reports, never for a path handed to umount.
+        assert_eq!(parsed.entries()[0].mountpoint_raw, "/m\tn\nx\\y");
         // \134 decodes to a literal backslash that is NOT re-expanded:
         // `\134040` is backslash followed by the digits "040".
         let parsed = table("1 0 8:1 / /a\\134040b rw - t /dev/x rw");
@@ -561,6 +660,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn thread_self_mountinfo_is_preferred_and_falls_back_only_when_absent() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let thread = scratch.path().join("thread-self");
+        let fallback = scratch.path().join("self");
+        fs::write(&thread, line("8:16", "/from-thread")).expect("thread fixture");
+        fs::write(&fallback, line("8:16", "/from-fallback")).expect("fallback fixture");
+        let parsed = MountTable::read_thread_mountinfo(Some(&thread), Some(&fallback))
+            .expect("thread fixture read");
+        assert_eq!(parsed.entries()[0].mountpoint, "/from-thread");
+
+        // A missing `thread-self` pseudo-file is the documented fallback
+        // (containers and older kernels), and tests inject that path.
+        fs::remove_file(&thread).expect("simulate no thread-self");
+        let parsed = MountTable::read_thread_mountinfo(Some(&thread), Some(&fallback))
+            .expect("fallback fixture read");
+        assert_eq!(parsed.entries()[0].mountpoint, "/from-fallback");
+
+        // A path that exists but is *malformed* must not be hidden by the
+        // fallback: that would unmount mounts from the wrong namespace.
+        fs::write(&thread, "this is not mountinfo").expect("corrupt thread fixture");
+        let err = MountTable::read_thread_mountinfo(Some(&thread), Some(&fallback))
+            .expect_err("a corrupt authoritative table refuses");
+        assert!(
+            err.to_string().contains("malformed"),
+            "the thread path's error survives: {err}"
+        );
+
+        // Both paths missing: the fallback's Io error, not a silent empty
+        // table.
+        let err = MountTable::read_thread_mountinfo(
+            Some(&scratch.path().join("no-thread")),
+            Some(&scratch.path().join("no-fallback")),
+        )
+        .expect_err("no table anywhere");
+        assert!(matches!(err, CoreError::Io { .. }), "{err}");
+    }
+
+    #[test]
+    fn unmount_order_deduplicates_and_orders_children_before_parents() {
+        // A stacked mount at one path and a parent that appears first in
+        // the table: one unmount per path, deepest path first.
+        let ordered = super::unmount_order([
+            "/media/usb".to_owned(),
+            "/media/usb/stick/deep".to_owned(),
+            "/media/usb".to_owned(),
+            "/media/usb/stick".to_owned(),
+            "/media/ab".to_owned(),
+            "/media/a/b".to_owned(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "/media/usb/stick/deep",
+                "/media/usb/stick",
+                "/media/a/b",
+                "/media/usb",
+                "/media/ab",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+            "depth then byte length then lexicographic, one attempt per path"
+        );
+    }
+
     /// The canary against real kernel output, run only where Linux
     /// itself printed the table this machine boots with.
     #[test]
@@ -609,6 +774,12 @@ mod tests {
         // one-line report: control/non-ASCII mapped to `?`.
         let parsed = table("1 0 8:1 / /mnt/\u{1b}bad\\012name rw - t /dev/x rw");
         assert_eq!(parsed.entries()[0].mountpoint, "/mnt/?bad?name");
+        // Raw identity keeps the original byte (decoded `\012` newline),
+        // because only that string names the real directory.
+        assert_eq!(
+            parsed.entries()[0].unmount_path(),
+            Path::new("/mnt/\u{1b}bad\nname")
+        );
     }
 
     // ------------------------------------------------------------------

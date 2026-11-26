@@ -3539,3 +3539,115 @@ filesystem at measure time; correcting the meter would need a second
 pass or a filesystem-capability input the copier does not have. No
 real FAT32/exFAT mount was used — the errnos are injected through the
 seam. Full details in `docs/handoffs/HANDOFF-S40-slice-7.md`.
+
+### Slice 8/12 — Linux mount/watch/wipe correctness fixes
+
+This slice repaired eight related platform bugs found in the S40 audit.
+They share one theme: a syscall identity must be the *kernel's* value,
+never a display-sanitised copy, a different thread's view, or a guessed
+spelling — and every wait must be bounded and cancellable.
+
+1. **Raw mountpoint identity.** `MountEntry` gained `mountpoint_raw`, the
+   kernel path with only the four documented octal escapes (`\040`,
+   `\011`, `\012`, `\134`) decoded and no `device_text` rewriting. The
+   old single field was sanitised for display and then used as the
+   `umount2` target, so a bind/stacked/escaped mount could be unmounted
+   at a *different inode* or not at all. `mountpoint` (sanitised) remains
+   the only field logged; `unmount_path()` returns `mountpoint_raw` for
+   syscalls. A pure test proves a `\011` tab is decoded into the target
+   while the log carries `?`.
+2. **The calling thread's mount table.** `MountTable::read_thread_mountinfo`
+   reads `/proc/thread-self/mountinfo` first and falls back to
+   `/proc/self/mountinfo` *only* when the thread-specific file is absent
+   (`NotFound`/`NotADirectory`). `/proc/self` names the thread-group
+   leader; a helper worker that unshared its namespace could otherwise
+   release mounts in the wrong namespace. An existing-but-corrupt
+   thread table is never hidden by the fallback. Both paths are
+   injectable. The adapter's busy-open stale-mount release and the
+   copy-mount pre-release both use this reader.
+3. **One deepest-first unmount order, including stacked mounts.**
+   `unmount_order` is the shared policy: deduplicate by exact kernel
+   path, then sort by boundary-aware component depth descending, byte
+   length descending, lexicographic. Every host-unmount path — the
+   D-Bus helper (`furus-helper::unmount`), the adapter's stale-mount
+   release, and the copy-mount pre-release — now calls it, so a path
+   mounted twice is released once and a child is always released before
+   its parent. The helper's protection check and logs use the sanitised
+   twin while the syscall still names the raw path.
+4. **Btrfs subvolume / alternate mount-source matching.** The adapter's
+   stale-mount sweep used to trust the mount source string. A new
+   fail-closed `kernel_device_name` resolves `/dev/<plain>`,
+   `/dev/disk/by-*` (canonicalised and confined under an injectable
+   `/dev` root), and btrfs' anonymous-superblock `0:N` spelling through
+   the `/dev/block/<major>:N` alias to one plain device name. For `0:N`
+   the mount's own `(0, N)` device number cannot name an alias, so the
+   busy-open path reads the target disk's real devnum from its sysfs
+   `dev` attribute and passes it into the resolver; its real major plus
+   the source's minor select the alias. When sysfs has no devnum the
+   mount is left alone. `LABEL=…`, nested paths, escaping symlinks and
+   unparseable forms resolve to `None` and are left alone — a wrong
+   guess here would unmount an unrelated filesystem. A multi-device
+   btrfs whose backing device is not on this disk cannot be proven from
+   the mount table; only a matching `/dev/block` alias is acted on. A
+`0:N` whose minor is an anonymous superblock number is therefore left
+in place only when no `/dev/block/<real major>:N` alias exists: if that
+number coincides with a real partition minor on the target disk the
+alias resolves and the mount is unmounted — a coincidental collision,
+not a proven match.
+5. **Unpredictable, private mount directories.** `fresh_mount_dir_in`
+   creates the copy-mount directory with a fresh v4 uuid suffix and
+   `DirBuilder::mode(0o700)` (`create`, never `create_dir_all`),
+   retrying collisions within a bounded attempt budget. A predictable
+   shared directory could be pre-created or watched by another user;
+   `0o700` keeps other users out even if the name is known.
+6. **Wait for the kernel device node after a partition table rewrite.**
+   `wait_for_partition_device` polls for `/dev/<part>` with a bounded
+   timeout and an injected cancellation probe, reporting a clear error
+   naming the missing node. The adapter uses it for the target partition
+   and ESP before formatting. Its cancellation probe is the new pure
+   `signal::sigint_cancelled` atomic bit (no handler install), so a
+   Ctrl-C during the wait is honoured.
+7. **`p<N>` partition numbers.** `sysfs::partition_number` now parses
+   both legacy (`sdb1`) and `p`-suffixed (`nvme0n1p1`, `mmcblk0p1`,
+   `loop0p1`) kernel spellings, and sibling enumeration assigns the
+   number to those partitions too. Previously they were reported
+   without a number, breaking partition targeting on NVMe/mmc/loop
+   devices.
+8. **`NETLINK_KOBJECT_UEVENT` replaces sysfs inotify.** The old watcher
+   attached inotify watches to `<sysfs>/class/block` and every device
+   directory. sysfs is generated, so inotify reported attribute
+   rewrites as CREATE/ATTRIB/MODIFY noise and could not be recursive;
+   keeping the watch set in sync needed a re-attach on every scan. The
+   new watcher subscribes to the kernel's own uevent multicast stream
+   with one `NETLINK_KOBJECT_UEVENT` datagram socket (rustix `socket_with`
+   + `bind` + `SocketAddrNetlink`; no `libc` shim, no unsafe site).
+   `parse_uevent` is a pure seam that maps one datagram to `Add`/`Remove`/
+   `Change` only for `SUBSYSTEM=block`, returning `None` for other
+   subsystems, bad UTF-8, missing terminators or a truncated buffer.
+   `drain` calls rustix `recv` with `RecvFlags::TRUNC` so the second
+   return value is the real wire length; a datagram with fewer bytes
+   copied than wire bytes was clipped and is ignored. Without `TRUNC`
+   both values are always equal and the original truncation guard
+   discarded every well-formed uevent, so the fast path never fired.
+   A regression test sends real bytes through a datagram socket into
+   `drain` rather than calling `parse_uevent` directly.
+   `wait` is bounded by the caller's timeout, slices its poll so a
+   cancellation probe is prompt, and fails closed on unexpected
+   poll/recv/discovery errors. Hosts that deny the socket degrade to the
+   existing 2 s snapshot poll.
+
+Honest limits: no real block devices, root privileges or netlink socket
+were used in tests — datagrams, mount tables, sysfs trees and `/dev`
+fixtures are injected. A `UnixDatagram` pair now drives real bytes
+through `recv` into `drain`, but the netlink socket open/bind and live
+multicast reception are **not** exercised; `RecvFlags::TRUNC` is
+verified only on that datagram socket. On a host where
+`NETLINK_KOBJECT_UEVENT` needs privileges, the watcher silently uses
+the slow poll fallback (`uses_poll_fallback()` reports it). The btrfs
+`0:N` wiring is verified through a fixture sysfs `dev` attribute and a
+scratch `/dev/block` alias, not against real btrfs hardware; an
+anonymous source whose `N` does not name a real block alias remains
+unmatched, but if `N` coincides with a real partition minor on the
+target disk the alias does exist and the mount is unmounted — a
+coincidental collision, not a proven identification. Full record:
+`docs/handoffs/HANDOFF-S40-slice-8.md`.

@@ -25,7 +25,6 @@
 //! streamed digest verification that must precede any device write is a
 //! later slice (S35.3); this step only releases mounts.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -38,6 +37,7 @@ use furus_linux::mount::LiveOps;
 use furus_linux::mount::MountOps;
 use furus_linux::mounts::DevNum;
 use furus_linux::mounts::dev_number;
+use furus_linux::mounts::unmount_order;
 use furus_proto::Event;
 use furus_proto::LogLevel;
 use furus_proto::LogLine;
@@ -128,34 +128,23 @@ fn collect_devnums(sysfs: &SysfsRoot, device: &Device) -> Result<Vec<DevNum>, Un
     Ok(devnums)
 }
 
-/// Boundary-aware component count of a mountpoint. `/media/usb` is 2 deep,
-/// `/media/usb/stick` is 3: a nested mount must come off before its parent.
-fn path_depth(path: &str) -> usize {
-    path.split('/').filter(|part| !part.is_empty()).count()
-}
-
 /// Every mountpoint in `table` whose device number belongs to the disk or
-/// one of its partitions, deduplicated and sorted **deepest first**.
+/// one of its partitions, deduplicated and ordered deepest-first by the
+/// shared [`unmount_order`] policy.
 ///
 /// All entries are scanned (not just the first per devnum — `mount_of`
 /// would hide a second mount), so a device mounted twice is fully swept.
-/// The sort is deterministic: depth descending, then length descending,
-/// then lexicographic (the `BTreeSet` order) for ties.
+/// `mountpoint_raw` is used because it is the kernel path an unmount must
+/// name; the report-safe twin would target a different inode for a
+/// stacked or escaped mount (S40 slice 8).
 fn collect_mountpoints(table: &MountTable, devnums: &[DevNum]) -> Vec<String> {
-    let mut unique = BTreeSet::new();
-    for entry in table.entries() {
-        if devnums.contains(&entry.devnum()) {
-            unique.insert(entry.mountpoint.clone());
-        }
-    }
-    let mut paths: Vec<String> = unique.into_iter().collect();
-    paths.sort_by(|a, b| {
-        path_depth(b)
-            .cmp(&path_depth(a))
-            .then_with(|| b.len().cmp(&a.len()))
-            .then_with(|| a.cmp(b))
-    });
-    paths
+    unmount_order(
+        table
+            .entries()
+            .iter()
+            .filter(|entry| devnums.contains(&entry.devnum()))
+            .map(|entry| entry.mountpoint_raw.clone()),
+    )
 }
 
 /// `EBUSY` is `io::ErrorKind::ResourceBusy` through std, but a stub (or a
@@ -184,11 +173,12 @@ pub fn unmount_device_mounts(
     // twice with the protected one second — check every path here, and
     // refuse the whole step if any of them is a system path.
     for path in &mountpoints {
-        if is_protected_mountpoint(path) {
+        let reported = device_text(path);
+        if is_protected_mountpoint(path) || is_protected_mountpoint(&reported) {
             return Err(UnmountRefusal {
                 code: "protected_mount".to_string(),
                 message: device_text(&format!(
-                    "refusing to unmount {path}: it is a protected system path - unmount it manually and rebuild the plan"
+                    "refusing to unmount {reported}: it is a protected system path - unmount it manually and rebuild the plan"
                 )),
                 protected_path: true,
             });
@@ -197,20 +187,21 @@ pub fn unmount_device_mounts(
 
     for path in &mountpoints {
         let target = Path::new(path);
+        let reported = device_text(path);
         match ops.unmount(target, false) {
             Ok(()) => sink.event(&Event::Log(LogLine {
                 session: session.to_string(),
                 level: LogLevel::Info,
-                message: device_text(&format!("Unmounted {path}")),
+                message: device_text(&format!("Unmounted {reported}")),
             })),
             Err(err) => {
                 let busy = is_busy(&err);
                 let message = if busy {
                     format!(
-                        "cannot unmount {path}: device is busy - close open files or terminals using this drive and try again"
+                        "cannot unmount {reported}: device is busy - close open files or terminals using this drive and try again"
                     )
                 } else {
-                    format!("cannot unmount {path}: {err}")
+                    format!("cannot unmount {reported}: {err}")
                 };
                 return Err(UnmountRefusal {
                     code: if busy { "busy" } else { "unmount_io" }.to_string(),
@@ -242,7 +233,6 @@ mod tests {
     use crate::progress::VecSink;
 
     use super::UnmountRefusal;
-    use super::path_depth;
     use super::unmount_device_mounts;
 
     /// The stub syscall boundary: records every call and can be told to
@@ -358,11 +348,75 @@ mod tests {
     // -- selection and ordering -----------------------------------------
 
     #[test]
-    fn path_depth_counts_boundary_aware_components() {
-        assert_eq!(path_depth("/"), 0);
-        assert_eq!(path_depth("/media"), 1);
-        assert_eq!(path_depth("/media/usb"), 2);
-        assert_eq!(path_depth("/media/usb/stick"), 3);
+    fn shared_ordering_decodes_octal_path_dedupes_stacks_and_sanitises_logs() {
+        let sysfs = seeded_sysfs();
+        // The tab is spelled `\011` in mountinfo (raw whitespace cannot
+        // split a field) and decoded to a real tab in the raw kernel path
+        // that names the syscall target. The same path appears twice (a
+        // stack) plus one child: the shared `unmount_order` must decode,
+        // dedupe and put the child before its parent.
+        let escaped = "/media/my\\011stick";
+        let child = "/media/my\\011stick/deep";
+        let table = table(&format!(
+            "{}\n{}\n{}\n",
+            line(escaped, "8:16"), // parent, listed first
+            line(child, "8:17"),   // child, listed after the parent
+            line(escaped, "8:17"), // stacked duplicate of the parent
+        ));
+        let mut ops = FakeOps::default();
+        let mut sink = VecSink::new();
+        unmount_device_mounts(
+            &mut ops,
+            &device(),
+            &sysfs.sysfs(),
+            &table,
+            &mut sink,
+            "sess",
+        )
+        .expect("ordinary mounts unmount cleanly");
+
+        // Syscall targets carry the *decoded* raw path (a real tab), child
+        // first, with the stacked parent unmounted exactly once.
+        assert_eq!(
+            ops.calls
+                .iter()
+                .map(|(p, detach)| (p.as_str(), *detach))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/media/my\tstick/deep", false),
+                ("/media/my\tstick", false),
+            ],
+            "raw kernel path (tab decoded), child before parent, stack deduped"
+        );
+
+        // Logs go through device_text: the tab becomes `?`, no control
+        // byte reaches the human-readable line, and order is preserved.
+        let logs: Vec<(String, String)> = sink
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log(line) => Some((line.level.as_str().to_string(), line.message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            logs,
+            vec![
+                (
+                    LogLevel::Info.as_str().to_string(),
+                    "Unmounted /media/my?stick/deep".to_string()
+                ),
+                (
+                    LogLevel::Info.as_str().to_string(),
+                    "Unmounted /media/my?stick".to_string()
+                ),
+            ],
+            "one sanitised info log per unmount, in unmount order"
+        );
+        assert!(
+            logs.iter().all(|(_, msg)| msg.is_ascii()),
+            "no raw control bytes reach the log"
+        );
     }
 
     #[test]

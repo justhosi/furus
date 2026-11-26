@@ -35,8 +35,10 @@
 //!   both. Never fails: an unreadable device is a verdict, not an error.
 //! * [`udev_db`] — [`read_record`](udev_db::read_record): the flat
 //!   `/run/udev/data/b<major>:<minor>` records without libudev.
-//! * [`watch`] — [`DeviceWatcher`](watch::DeviceWatcher): inotify fast
-//!   path with debounce, 2 s poll fallback, reports only real change.
+//! * [`watch`] — [`DeviceWatcher`](watch::DeviceWatcher):
+//!   `NETLINK_KOBJECT_UEVENT` uevent fast path with a pure datagram-parse
+//!   seam, 2 s poll fallback when the socket is denied, cancellable bounded
+//!   wait, reports only real change.
 //! * [`block`] — S07 block I/O: [`Sink`](block::Sink) (the write
 //!   surface), [`BlockDevice`](block::BlockDevice) (a device node or a
 //!   stand-in file), the [`AlignedBuf`](block::AlignedBuf) direct
@@ -69,14 +71,17 @@
 //! subprocesses — see PLAN §4/§5. The single exception is `libc`, and
 //! only for the S07 ioctl shim above (rustix wraps nothing else the
 //! block layer needs) plus the S17 SIGINT install (one `signal` call).
+//! The S40-slice-8 netlink watcher needs no `libc`: rustix's `net`
+//! feature wraps `socket`/`bind`/`recv` for uevents.
 
-// Unsafe policy (S07, extended S17): the workspace lint is `deny` and
-// this crate inherits it. This crate carries two documented
-// `#[allow(unsafe_code)]` sites: the `ioctl_raw` shim in `ioctl.rs`
-// (see that module header for what is allowed and why) and the SIGINT
-// install in `signal.rs` (see that module charter). The other two
-// sites of the tree live in `wimlib-sys` (see that crate's own
-// header). Every other crate root keeps `#![forbid(unsafe_code)]`.
+// Unsafe policy (S07, extended S17; unchanged by S40 slice 8): the
+// workspace lint is `deny` and this crate inherits it. This crate carries
+// two documented `#[allow(unsafe_code)]` sites: the `ioctl_raw` shim in
+// `ioctl.rs` (see that module header for what is allowed and why) and the
+// SIGINT install in `signal.rs` (see that module charter). The netlink
+// watcher adds none — rustix wraps socket/bind/recv. The other two sites
+// of the tree live in `wimlib-sys` (see that crate's own header). Every
+// other crate root keeps `#![forbid(unsafe_code)]`.
 
 pub mod adapter;
 pub mod block;

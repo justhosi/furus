@@ -5,7 +5,20 @@
 
 ## 0. CURRENT STATUS — S40 audit remediation (2026-11-25)
 
-**Current: Slice 7/12** — graceful symlink fallback on FAT32/exFAT:
+**Current: Slice 8/12** — Linux mount/watch/wipe correctness fixes
+(eight related bugs): raw mountpoint identity for unmount syscalls,
+`/proc/thread-self/mountinfo` with a narrow fallback, one shared
+deepest-first `unmount_order` for every host-unmount path (stacked mounts
+deduped), fail-closed Btrfs/by-uuid mount-source resolution, unpredictable
+`0o700` copy-mount directories, a bounded cancellable wait for
+`/dev/<part>`, `p<N>` partition numbers on NVMe/mmc/loop, and
+`NETLINK_KOBJECT_UEVENT` uevents replacing inotify on sysfs with a pure
+parse seam and a 2 s poll fallback. Implemented and gate-verified (all
+six gates green: 2101 passed / 0 failed / 29 ignored); awaiting reviewer
+audit and commit (coder does not commit). Authoritative record:
+`docs/handoffs/HANDOFF-S40-slice-8.md`.
+
+**Previous: Slice 7/12** — graceful symlink fallback on FAT32/exFAT:
 `EPERM`, `EOPNOTSUPP`/`ENOTSUP` and `ENOSYS` from `symlink(2)` are
 classified by raw errno in `copy::dest`, and the copy walk falls back
 to the existing dereference-and-copy-as-regular-file path with an
@@ -13,11 +26,10 @@ honest warning that names the link. An inside link that cannot be
 recreated now copies the resolved target's bytes under the link's own
 name with the link's own metadata, leaving exactly one regular file;
 every other failure still fails closed with its original error.
-Implemented and gate-verified; awaiting reviewer audit and commit
-(coder does not commit). Authoritative record:
+Reviewed and committed as `9fc7445` (`(slice 7/12)`). Record:
 `docs/handoffs/HANDOFF-S40-slice-7.md`.
 
-**Previous: Slice 6/12** — Windows path hardening: a shared
+**Before that: Slice 6/12** — Windows path hardening: a shared
 symlink-free ancestor-chain helper now guards the BCD template, SYSTEM
 hive, Panther/unattend, WUE and `_EX` loader destinations; an
 oversized FAT32 `sources/install.wim` is split with wimlib before the
@@ -27,7 +39,7 @@ and `wue::validate_username` rejects the numbered COM/LPT devices plus
 the console aliases. Reviewed and committed as `610059d` (`(slice
 6/12)`). Record: `docs/handoffs/HANDOFF-S40-slice-6.md`.
 
-**Before that: Slice 5/12** — Windows `regf.rs`: multi-level `ri` index
+**Earlier: Slice 5/12** — Windows `regf.rs`: multi-level `ri` index
 lists are flattened on read and on write, `lh` lists carry their own
 multiply-by-37 hash instead of the `lf` first-four-bytes word, and name
 lookup/sorting share one case-insensitive comparator. Hostile lists
@@ -50,23 +62,21 @@ semantic checks, image digest, live device identity and safety verdict),
 committed as `fbde481`. Record: `docs/handoffs/HANDOFF-S40-slice-2.md`.
 **Slice 1/12** — whole-disk release before copy mount and FreeDOS
 short-circuit, committed as `34f73ea`; record
-`docs/handoffs/HANDOFF-S40-slice-1.md`. All seven slices are summarised
+`docs/handoffs/HANDOFF-S40-slice-1.md`. All eight slices are summarised
 in `TECHNICAL.md` under
 `## S40 — Security & Correctness Audit Remediation`.
 
-**Next: Slice 8/12** — Linux mount/watch/wipe fixes: raw mountpoint
-and `/proc/thread-self/mountinfo`, Btrfs subvolume matching and
-deepest-first unmount, stacked mountpoints, `NETLINK_KOBJECT_UEVENT`
-instead of sysfs inotify, unpredictable `0o700` mount dir, waiting for
-`/dev/<part>`, and `partition_number` for nvme/mmc/loop. Wait for the
-main session's diagnosis and hand it through coder → reviewer one
-command at a time. Do not push, tag or invoke `publisher`: the user has
-not authorized publication of any S40 slice.
+**Next: Slice 9/12** — helper `flock` race, image TOCTOU / `msdos_dir`,
+mkfs/filesystem mismatch, D-Bus plan cap + claim release, and unused
+`RunArgs`. Wait for the main session's diagnosis and hand it through
+coder → reviewer one command at a time. Do not push, tag or invoke
+`publisher`: the user has not authorized publication of any S40 slice.
 
-Gates at slice 7: see `docs/handoffs/HANDOFF-S40-slice-7.md` for the
-exact results of `cargo fmt --all -- --check`,
+Gates at slice 8: see `docs/handoffs/HANDOFF-S40-slice-8.md` for the
+exact results of `cargo check -p furus-linux --all-targets`,
+`cargo check -p furus-helper`, `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (2085 passed / 0 failed / 29 ignored) and
+`cargo test --workspace` (2101 passed / 0 failed / 29 ignored) and
 `git diff --check`. The rest of this file is the older Windows To Go
 image-rebuild context kept for continuity; it is not the current task.
 

@@ -33,6 +33,7 @@
 //! sink / sysfs root as parameters, so every mutation and every poll
 //! is testable against in-memory doubles and fixture trees.
 
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -147,6 +148,49 @@ fn node_present(sysfs: &SysfsRoot, disk_name: &str, node: &str) -> bool {
     class_block.join(disk_name).join(node).exists() || class_block.join(node).exists()
 }
 
+/// Wait for the kernel's `/dev/<name>` node after a partition-table
+/// re-read, bounded by `timeout` and stoppable through `cancelled`.
+///
+/// Sysfs knowing a partition is not the same as udev having created its
+/// device node: an external formatter or a mount can only claim the
+/// node once it exists, so the adapter waits for the node as well as
+/// the sysfs entry (S40 slice 8). `dev_root` is the injected `/dev`
+/// directory — production passes `/dev`, tests a scratch tree — and
+/// `name` must be one plain path component, so a hostile kernel name
+/// cannot steer the lookup outside that root. The first check happens
+/// before any sleep; a cancellation is observed before each check and
+/// returns [`CoreError::Cancelled`]; a timeout returns a clear
+/// [`CoreError::InvalidInput`] naming the node and the budget.
+pub fn wait_for_partition_device(
+    dev_root: &Path,
+    name: &str,
+    timeout: Duration,
+    interval: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(CoreError::invalid(format!(
+            "'{name}' is not a plain partition device name"
+        )));
+    }
+    let node = dev_root.join(name);
+    let started = Instant::now();
+    loop {
+        if cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if node.exists() {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(CoreError::invalid(format!(
+                "partition device /dev/{name} did not appear within {timeout:?}"
+            )));
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: the sequence against memory doubles, and the poll against a
 // fixture sysfs tree.
@@ -164,6 +208,7 @@ mod tests {
     use furus_core::error::Result;
 
     use super::WIPE_WINDOW_BYTES;
+    use super::wait_for_partition_device;
     use super::wait_for_partitions;
     use super::wipe_device;
     use crate::block::MemorySink;
@@ -603,5 +648,86 @@ mod tests {
             "the fast path never sleeps ({:?})",
             started.elapsed()
         );
+    }
+
+    // -- /dev/<part> node wait -------------------------------------------
+
+    #[test]
+    fn a_preseeded_device_node_answers_without_sleeping() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        fs::write(scratch.path().join("sdb1"), b"").expect("seed the node");
+        let started = Instant::now();
+        wait_for_partition_device(
+            scratch.path(),
+            "sdb1",
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+            &|| false,
+        )
+        .unwrap_or_else(|error| panic!("seeded node: {error}"));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the first check runs before any sleep ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_missing_device_node_times_out_with_a_clear_error() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let started = Instant::now();
+        let error = wait_for_partition_device(
+            scratch.path(),
+            "nvme0n1p3",
+            Duration::ZERO,
+            Duration::from_millis(50),
+            &|| false,
+        )
+        .expect_err("the node never appeared");
+        let text = error.to_string();
+        assert!(text.contains("/dev/nvme0n1p3"), "{text}");
+        assert!(text.contains("did not appear"), "{text}");
+        assert!(text.is_ascii(), "{text}");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a zero budget never sleeps ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn device_node_wait_honours_cancellation_without_sleeping() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let started = Instant::now();
+        let error = wait_for_partition_device(
+            scratch.path(),
+            "sdb1",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            &|| true,
+        )
+        .expect_err("cancellation stops the wait");
+        assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "cancellation is observed before the first sleep ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn device_node_wait_refuses_names_that_escape_the_dev_root() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        for name in ["", ".", "..", "../etc/passwd", "disk/by-uuid/x"] {
+            let error = wait_for_partition_device(
+                scratch.path(),
+                name,
+                Duration::ZERO,
+                Duration::ZERO,
+                &|| false,
+            )
+            .expect_err("a non-plain name is refused");
+            assert!(matches!(error, CoreError::InvalidInput { .. }), "{error:?}");
+        }
     }
 }

@@ -193,29 +193,24 @@ fn lookup(record: &Option<udev_db::UdevRecord>, key: &str) -> Option<String> {
 
 /// The partition suffix of `child` under the disk named `base`.
 ///
-/// `sdb1`-style suffixes (plain digits) yield the partition number;
-/// `nvme0n1p1`/`mmcblk0p2`-style suffixes (`p` + digits) are listed with
-/// number `None`, because the base/partition split is genuinely
-/// ambiguous — S05 reads the real table anyway, so a missing number is
-/// fine while silently inventing one would not be. Anything else
-/// (`sdbextra`, the disk itself, `queue`, `holders`, ...) is not a
-/// partition.
+/// Both kernel spellings carry a real number: plain digits (`sda1`) and
+/// the `p`-prefixed form used when the disk name already ends in a digit
+/// (`nvme0n1p1`, `mmcblk0p1`, `loop0p1`). The `p` is a separator here,
+/// not part of the number — S40 slice 8. A suffix that is empty, has no
+/// digits after an optional `p`, or overflows `u32` is not a partition
+/// (`sdbextra`, `sdap`, the disk itself, `queue`, `holders`, ...).
 fn partition_number(child: &str, base: &str) -> Option<Option<u32>> {
     let suffix = child.strip_prefix(base)?;
     if suffix.is_empty() {
         return None;
     }
-    if suffix.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = suffix.strip_prefix('p').unwrap_or(suffix);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         // A suffix that parse-fails (more than u32 digits) is treated
         // like any other junk entry: not a partition.
-        return suffix.parse::<u32>().ok().map(Some);
+        return digits.parse::<u32>().ok().map(Some);
     }
-    match suffix.strip_prefix('p') {
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(None)
-        }
-        _ => None,
-    }
+    None
 }
 
 /// Partition subdirectories of the disk directory `dir` (named `name`),
@@ -439,6 +434,7 @@ mod tests {
     use super::Transport;
     use super::enumerate;
     use super::filter;
+    use super::partition_number;
 
     use crate::model::Device;
     use crate::model::Partition;
@@ -819,7 +815,30 @@ mod tests {
     }
 
     #[test]
-    fn p_suffixed_partitions_are_listed_without_numbers() {
+    fn partition_number_parses_both_kernel_spellings() {
+        // Table-driven: plain digits and `p`-prefixed digits both carry
+        // their number; malformed names carry none (S40 slice 8).
+        for (child, base, want) in [
+            ("sda1", "sda", Some(Some(1))),
+            ("sda12", "sda", Some(Some(12))),
+            ("nvme0n1p1", "nvme0n1", Some(Some(1))),
+            ("mmcblk0p2", "mmcblk0", Some(Some(2))),
+            ("loop0p3", "loop0", Some(Some(3))),
+            ("sda", "sda", None),
+            ("sdbextra", "sdb", None),
+            ("sdap", "sda", None),
+            ("sdapx", "sda", None),
+            ("sda-1", "sda", None),
+            ("sda999999999999999999999", "sda", None),
+            ("nvme0n1", "nvme0n1p1", None),
+            ("", "", None),
+        ] {
+            assert_eq!(partition_number(child, base), want, "{child} under {base}");
+        }
+    }
+
+    #[test]
+    fn p_suffixed_partitions_are_listed_with_numbers() {
         let fixture = Fixture::new();
         fixture.seed("class/block/mmcblk0/device/placeholder", "");
         fixture.seed("class/block/mmcblk0/size", "100");
@@ -838,18 +857,18 @@ mod tests {
             vec![
                 Partition {
                     name: "mmcblk0p1".to_string(),
-                    number: None,
+                    number: Some(1),
                     size_bytes: 10_240,
                     fstype: None,
                 },
                 Partition {
                     name: "mmcblk0p2".to_string(),
-                    number: None,
+                    number: Some(2),
                     size_bytes: 20_480,
                     fstype: None,
                 },
             ],
-            "p-suffix partitions keep None numbers but real sizes"
+            "p-suffix partitions carry their real numbers and sizes"
         );
     }
 
