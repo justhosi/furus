@@ -745,6 +745,7 @@ fn plan_windows_customization_round_trips_into_the_plan() {
                 use_ca_2023_bootloaders: true,
                 ..furus_proto::WindowsCustomization::default()
             }),
+            wim_image_index: None,
         },
         "only the four requested WUE fields are set; the rest stay default"
     );
@@ -835,6 +836,60 @@ fn plan_win_locale_alone_suffices_and_wins_over_match_locale() {
         .as_ref()
         .expect("wue in plan");
     assert_eq!(wue.regional_locale.as_deref(), Some("de-DE"));
+}
+
+/// S40: `--win-image-index` seals the 1-based WIM edition index into a
+/// `windows` plan's last (optionally serialized) options field and is
+/// refused on a plan whose bootloader step is not Windows (`auto` over
+/// a dd-mode ISO resolves to no installer). A plan built without the
+/// flag serialises no key at all, so the pre-S40 bytes keep their
+/// confirm hash.
+#[test]
+fn plan_win_image_index_seals_into_windows_plans_and_refuses_otherwise() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    // A `windows` plan carries the index.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--bootloader", "windows", "--win-image-index", "3"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let raw: serde_json::Value = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        raw["options"]["wim_image_index"], 3,
+        "the sealed index round-trips: {raw}"
+    );
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(parsed.options.wim_image_index, Some(3));
+    assert!(
+        parsed.steps.iter().any(
+            |step| matches!(step, Step::Bootloader { mode } if *mode == furus_proto::BootloaderMode::Windows)
+        ),
+        "the plan is a windows plan"
+    );
+
+    // The flag on a plan whose bootloader step resolved to anything
+    // else is a usage refusal (exit 1), before any plan is emitted.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-image-index", "3"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 1, "{:?}", out);
+    let err: serde_json::Value = serde_json::from_str(&out.stdout).expect("error json");
+    assert_eq!(err["error"], "usage");
+    assert_eq!(
+        err["message"].as_str().expect("msg"),
+        "--win-image-index only applies to --bootloader windows",
+    );
+
+    // A plan built without the flag omits the key entirely: the
+    // optionally-serialized rule keeps the pre-S40 confirm bytes.
+    let plain = plan_run(&iso, "/dev/null", true);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(
+        !plain.stdout.contains("wim_image_index"),
+        "no flag means no key: {}",
+        plain.stdout
+    );
 }
 
 #[test]
@@ -3431,6 +3486,107 @@ fn write_refuses_invalid_wue_a_mismatched_mkfs_and_bad_finalize_steps() {
             .expect("msg")
             .contains("exactly one finalize"),
         "{error}"
+    );
+}
+
+/// S40: `write --win-image-index` overrides a saved plan's WIM edition
+/// index after the file's own confirm hash was verified, sealing it the
+/// same way `plan` does. `0` is a parse-time refusal (never device
+/// work), a non-Windows plan is refused before the pre-flight gates,
+/// and an accepted override leaves the plan file untouched and runs the
+/// pipeline unchanged.
+#[test]
+fn write_win_image_index_overrides_a_saved_plan() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    // `0` is refused by the value parser, before the plan file is even
+    // opened (a missing file proves nothing else ran): the clap message
+    // lands on stderr and stdout stays empty.
+    let out = run(&[
+        "write",
+        "--json",
+        "--plan",
+        dir.path().join("missing.json").to_str().expect("path"),
+        "--win-image-index",
+        "0",
+    ]);
+    assert_eq!(out.code, 1, "{:?}", out);
+    assert!(out.stdout.is_empty(), "no device work: {:?}", out);
+    assert!(
+        out.stderr.contains("image indices start at 1"),
+        "{}",
+        out.stderr
+    );
+
+    // A non-Windows plan (a dd-mode ISO resolves to no installer step)
+    // refuses before any device work, with the preflight's own class.
+    let plan_out = plan_run(&iso, "/dev/null", true);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    let file = dir.path().join("plain.json");
+    std::fs::write(&file, plan_out.stdout.as_bytes()).expect("save plan");
+    let seam_path = sparse_seam(&dir.path().join("stick.img"), 64 * 1024 * 1024);
+    let out = run(&[
+        "write",
+        "--json",
+        "--plan",
+        file.to_str().expect("path"),
+        "--win-image-index",
+        "3",
+        "--device-file",
+        seam_path.to_str().expect("path"),
+    ]);
+    assert_eq!(out.code, 1, "{:?}", out);
+    let error = write_error(&out);
+    assert_eq!(error["error"], "invalid_plan");
+    assert_eq!(
+        error["message"].as_str().expect("msg"),
+        "--win-image-index only applies to --bootloader windows",
+    );
+
+    // A valid override on a saved windows plan (built without the
+    // index) is accepted: the pipeline runs unchanged — the gpt
+    // WindowsToGo layout needs a partition node, so the seam run stops
+    // at the mkfs step, a pipeline failure, not a preflight refusal —
+    // and the plan file's bytes stay untouched (the override is sealed
+    // in memory only).
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--scheme", "gpt", "--bootloader", "windows"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let windows_file = dir.path().join("windows.json");
+    std::fs::write(&windows_file, out.stdout.as_bytes()).expect("save plan");
+    let before = std::fs::read(&windows_file).expect("plan bytes");
+    let big_seam = sparse_seam(&dir.path().join("big.img"), 2 * 1024 * 1024 * 1024);
+    let out = run(&[
+        "write",
+        "--json",
+        "--plan",
+        windows_file.to_str().expect("path"),
+        "--win-image-index",
+        "3",
+        "--device-file",
+        big_seam.to_str().expect("path"),
+    ]);
+    assert_eq!(out.code, 1, "{:?}", out);
+    assert!(
+        !out.stdout.is_empty(),
+        "the overridden plan reached the pipeline: {:?}",
+        out.stdout
+    );
+    let error: serde_json::Value =
+        serde_json::from_str(out.stderr.trim()).expect("stderr error parses");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("msg")
+            .contains("no partition node"),
+        "the run stopped at the pipeline's mkfs step, not at a gate: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&windows_file).expect("plan bytes"),
+        before,
+        "the override does not rewrite the saved plan"
     );
 }
 

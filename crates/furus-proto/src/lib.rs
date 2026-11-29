@@ -56,7 +56,8 @@
 //!   backward-compatible without a bump — an old plan deserializes the
 //!   missing key as `None` and re-serializes to exactly the same bytes, so
 //!   its confirm hash is unchanged. S37 appends
-//!   [`Options::windows_customization`] under this rule.
+//!   [`Options::windows_customization`] under this rule, and S40 appends
+//!   [`Options::wim_image_index`] the same way.
 //! * Structs deliberately keep serde's default of *ignoring* unknown
 //!   fields (there is no `deny_unknown_fields` anywhere): a newer writer
 //!   may add fields and an older reader will still load the plan. The
@@ -336,6 +337,14 @@ pub struct Options {
     /// the crate documentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_customization: Option<WindowsCustomization>,
+    /// 1-based edition index inside the image's install WIM for a
+    /// `windows` (Windows To Go) plan, appended in S40 as the last
+    /// field. `None` (the value on every pre-S40 plan) serializes to
+    /// nothing, so old plans keep their confirm hash — see the
+    /// versioning contract in the crate documentation — and the
+    /// executor keeps its old fallback (the WIM's boot index, then 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wim_image_index: Option<u32>,
 }
 
 /// Partition table scheme.
@@ -539,6 +548,8 @@ fn hex(bytes: &[u8]) -> String {
 // is appended (the user-supplied MS-DOS directory). S21 bumps it to
 // v6: the `windows` `BootloaderMode` variant is added (the Windows To
 // Go installer, whose WIM apply and BCD stores land in slice 10).
+// S40 appends `Options.wim_image_index` under the optionally-serialized
+// rule (absent on old plans, confirm hash unchanged, no version bump).
 // Bumping the version must be a
 // deliberate commit that also regenerates every golden file (see the
 // crate documentation about field order and confirm hashes).
@@ -582,6 +593,7 @@ mod tests {
                 confirmed_serial: Some("ABC123".to_string()),
                 msdos_dir: None,
                 windows_customization: None,
+                wim_image_index: None,
             },
             steps: vec![
                 Step::Wipe,
@@ -654,6 +666,40 @@ mod tests {
                 .expect("sample round-trips");
         assert_eq!(plan, round);
         assert_eq!(round.options.msdos_dir.as_deref(), Some("/tmp/dos"));
+    }
+
+    #[test]
+    fn wim_image_index_absent_keeps_the_pre_s40_bytes() {
+        // S40 appended `Options.wim_image_index` under the
+        // optionally-serialized rule: `None` serializes to nothing, so a
+        // pre-S40 plan's canonical JSON (and therefore its confirm hash)
+        // is byte-for-byte what it was before the field existed. The
+        // observable half of that here: the key is absent from the
+        // serialization, the plan round-trips, and setting a value
+        // changes the hash (the field is covered by `confirm` when set).
+        let mut plan = sample();
+        plan.confirm = plan.confirm().expect("sample serialises to canonical JSON");
+        let text = serde_json::to_string(&plan).expect("sample serialises");
+        assert!(
+            !text.contains("wim_image_index"),
+            "None must serialize to nothing: {text}"
+        );
+        let round: Plan = serde_json::from_str(&text).expect("sample round-trips");
+        assert_eq!(round, plan);
+        assert_eq!(round.options.wim_image_index, None);
+
+        let mut with_index = plan.clone();
+        with_index.options.wim_image_index = Some(2);
+        let fresh = with_index.confirm().expect("mutant serialises");
+        assert_ne!(
+            fresh, plan.confirm,
+            "Some(_)/None must not hash the same (confirm covers the field when set)"
+        );
+        let with_text = serde_json::to_string(&with_index).expect("mutant serialises");
+        assert!(
+            with_text.contains(r#""wim_image_index":2"#),
+            "the 1-based index rides in options: {with_text}"
+        );
     }
 
     #[test]

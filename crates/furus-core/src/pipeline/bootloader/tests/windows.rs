@@ -22,6 +22,7 @@ fn run_windows_refuses_a_non_gpt_table() {
         &furus_proto::Filesystem::Ntfs,
         None,
         None,
+        None,
     )
     .expect_err("a non-GPT table refuses");
     assert!(
@@ -52,6 +53,7 @@ fn run_windows_refuses_an_unparsable_stamped_gpt() {
         &BootloaderMode::Windows,
         &image_ref("missing.wim", furus_proto::ImageKind::Wim),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
         None,
     )
@@ -464,6 +466,7 @@ fn windows_install_failure_releases_both_mounts_once() {
         &furus_proto::Filesystem::Ntfs,
         None,
         None,
+        None,
     )
     .expect_err("a WIM without a BCD template refuses");
     assert!(
@@ -536,6 +539,7 @@ fn windows_esp_mount_failure_releases_the_data_mount_once() {
             &furus_proto::Filesystem::Ntfs,
             None,
             None,
+            None,
         )
         .expect_err("a failing ESP mount refuses");
         let text = error.to_string();
@@ -605,6 +609,7 @@ fn windows_releases_the_disk_before_mounting_the_partitions() {
         &BootloaderMode::Windows,
         &image_ref("missing.wim", furus_proto::ImageKind::Wim),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
         None,
     )
@@ -1038,6 +1043,7 @@ fn windows_success_releases_both_mounts_once() {
         &BootloaderMode::Windows,
         &image_ref(&wim.display().to_string(), furus_proto::ImageKind::Wim),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
         None,
     )

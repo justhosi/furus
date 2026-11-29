@@ -546,9 +546,10 @@ pub(super) fn filesystem_name(filesystem: &Filesystem) -> &'static str {
 /// `msdos_dir` is the plan's user-supplied MS-DOS directory, read by
 /// the `MsDos` arm only (see [`install_tree`]); every other arm
 /// ignores it, so callers pass `None` there. `windows_customization`
-/// is the plan's Windows User Experience choices, read by the
-/// `Windows` arm only (see [`run_windows`]); every other arm ignores
-/// it, so callers pass `None` there too.
+/// is the plan's Windows User Experience choices and `wim_image_index`
+/// the plan's 1-based edition index, read by the `Windows` arm only
+/// (see [`run_windows`]); every other arm ignores both, so callers
+/// pass `None` there too.
 pub(crate) fn run(
     ctx: &mut RunContext<'_>,
     mode: &BootloaderMode,
@@ -556,6 +557,7 @@ pub(crate) fn run(
     filesystem: &Filesystem,
     msdos_dir: Option<&Path>,
     windows_customization: Option<&furus_proto::WindowsCustomization>,
+    wim_image_index: Option<u32>,
 ) -> Result<()> {
     if *mode == BootloaderMode::None {
         ctx.reporter.event(Event::Message {
@@ -578,7 +580,7 @@ pub(crate) fn run(
         // partitions, so neither the tree nor the FAT32 data volume is
         // opened here. Every other mode keeps today's path
         // byte-for-byte.
-        return run_windows(ctx, image, windows_customization);
+        return run_windows(ctx, image, windows_customization, wim_image_index);
     }
     // Unwired installers never reach the image or the device: same
     // table as `install_tree` (see `check_mode`).

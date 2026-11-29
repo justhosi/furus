@@ -295,6 +295,7 @@ mod tests {
                 confirmed_serial: None,
                 msdos_dir: None,
                 windows_customization: None,
+                wim_image_index: None,
             },
             steps: vec![Step::Wipe],
             confirm: String::new(),

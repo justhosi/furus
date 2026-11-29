@@ -471,6 +471,7 @@ pub(crate) fn cmd_plan(
     device_path: &Path,
     sysfs: &SysfsRoot,
     options: &planner::Options,
+    win_image_index: Option<u32>,
 ) -> Result<Exit, Fail> {
     // Safety first: grade the device (exit 2/3 without --dry-run), then the
     // image (exit 4/1), then assemble and seal the plan. The S04 facts
@@ -485,7 +486,14 @@ pub(crate) fn cmd_plan(
         sha256: inspected.sha256,
         kind: inspected.kind,
     };
-    let built = planner::build(device, image, options).map_err(fail_from_plan)?;
+    let mut built = planner::build(device, image, options).map_err(fail_from_plan)?;
+    // S40: `--win-image-index` re-seals the built plan after `build` (the
+    // flag is not a planner option; the GUI builds its plans without it).
+    // The call refuses a non-Windows plan here, where the bootloader step
+    // has already resolved (`auto` included).
+    if let Some(index) = win_image_index {
+        planner::set_wim_image_index(&mut built, index).map_err(fail_from_plan)?;
+    }
     if json {
         // `println!` keeps `plan --json` output line-oriented: scripts
         // and `jq` always see one complete line, never a cut-off value.
@@ -501,10 +509,23 @@ pub(crate) fn cmd_write(
     plan_path: &Path,
     paths: &HostPaths,
     reset_usb: bool,
+    win_image_index: Option<u32>,
 ) -> Result<Exit, Fail> {
     // Bounded read, schema version and confirm hash first: a hostile
     // plan file is refused before anything is inspected or opened.
-    let parsed = crate::preflight::load_plan(plan_path)?;
+    let mut parsed = crate::preflight::load_plan(plan_path)?;
+    // S40: `--win-image-index` overrides the saved plan's edition index
+    // after the file's own confirm hash was verified, sealing it the
+    // same way `plan` does. The refusal below is a pre-flight one, so
+    // it keeps the `invalid_plan` class of this stage (not the planner's
+    // `usage` exit mapping).
+    if let Some(index) = win_image_index {
+        planner::set_wim_image_index(&mut parsed, index).map_err(|err| Fail {
+            exit: Exit::Usage,
+            kind: "invalid_plan",
+            message: err.to_string(),
+        })?;
+    }
     // The opener's partition window and node spelling are derived from
     // the plan steps, not from `options.scheme`: `Mklabel`/`Mkpart` are
     // what `Mkpart` stamps, so a plan whose options disagree with its

@@ -18,6 +18,7 @@ fn run_none_reports_and_writes_nothing() {
         &furus_proto::Filesystem::Fat32,
         None,
         None,
+        None,
     )
     .expect("none always runs");
     assert_eq!(partitions.get(), 0, "the partition never opens");
@@ -44,6 +45,7 @@ fn run_wired_modes_reach_the_image() {
         &mode,
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Fat32,
+        None,
         None,
         None,
     )
@@ -76,6 +78,7 @@ fn run_uefi_ntfs_writes_the_image_and_reports_both_lines() {
         &BootloaderMode::UefiNtfs,
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
         None,
     )
@@ -140,6 +143,7 @@ fn run_uefi_ntfs_refuses_fat32_before_any_write() {
         &furus_proto::Filesystem::Fat32,
         None,
         None,
+        None,
     )
     .expect_err("a fat32 plan refuses");
     let text = error.to_string();
@@ -172,6 +176,7 @@ fn run_uefi_ntfs_without_a_table_refuses() {
         &BootloaderMode::UefiNtfs,
         &image_ref("missing.iso", furus_proto::ImageKind::Iso),
         &furus_proto::Filesystem::Ntfs,
+        None,
         None,
         None,
     )
@@ -243,6 +248,7 @@ fn run_freedos_succeeds_without_a_readable_image_tree() {
         &BootloaderMode::Freedos,
         &image_ref("not-an-iso.bin", furus_proto::ImageKind::Raw),
         &furus_proto::Filesystem::Fat32,
+        None,
         None,
         None,
     )

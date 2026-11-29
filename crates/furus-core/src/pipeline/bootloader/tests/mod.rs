@@ -384,6 +384,7 @@ fn run_refuses_a_non_fat32_filesystem_before_opening() {
         &furus_proto::Filesystem::Exfat,
         None,
         None,
+        None,
     )
     .expect_err("a non-fat32 plan refuses");
     let text = error.to_string();

@@ -496,19 +496,22 @@ const INSTALL_SWM: &str = "/sources/install.swm";
 /// WIM-family paths in preference order: root, x64, x86. Every entry is
 /// used both as an `is_windows` marker and as a WIM-open candidate, so
 /// the classification and the version/edition metadata always agree on
-/// which payload won.
-const BOOT_WIM_PATHS: &[&str] = &[BOOT_WIM, "/x64/sources/boot.wim", "/x86/sources/boot.wim"];
-const INSTALL_WIM_PATHS: &[&str] = &[
+/// which payload won. The Windows To Go source resolver
+/// ([`install_source`](crate::windows::install_source)) reuses the
+/// install lists so its payload search and the classification agree.
+pub(crate) const BOOT_WIM_PATHS: &[&str] =
+    &[BOOT_WIM, "/x64/sources/boot.wim", "/x86/sources/boot.wim"];
+pub(crate) const INSTALL_WIM_PATHS: &[&str] = &[
     INSTALL_WIM,
     "/x64/sources/install.wim",
     "/x86/sources/install.wim",
 ];
-const INSTALL_SWM_PATHS: &[&str] = &[
+pub(crate) const INSTALL_SWM_PATHS: &[&str] = &[
     INSTALL_SWM,
     "/x64/sources/install.swm",
     "/x86/sources/install.swm",
 ];
-const INSTALL_ESD_PATHS: &[&str] = &[
+pub(crate) const INSTALL_ESD_PATHS: &[&str] = &[
     INSTALL_ESD,
     "/x64/sources/install.esd",
     "/x86/sources/install.esd",

@@ -282,6 +282,12 @@ pub(crate) enum Command {
         /// of the standard ones (Windows User Experience).
         #[arg(long)]
         win_ca_2023: bool,
+        /// 1-based edition index inside the image's install WIM for a
+        /// `--bootloader windows` plan (Windows To Go). Refused with any
+        /// other bootloader; `0` is refused because image indices start
+        /// at 1 (see `furus analyze`).
+        #[arg(long, value_name = "N", value_parser = parse_wim_image_index)]
+        win_image_index: Option<u32>,
     },
 
     /// Execute a previously saved plan file.
@@ -307,6 +313,14 @@ pub(crate) enum Command {
         /// write error stands.
         #[arg(long)]
         reset_usb: bool,
+        /// Override the saved plan's 1-based edition index inside the
+        /// image's install WIM (`plan --win-image-index` without
+        /// re-planning; Windows To Go plans only). The plan file's own
+        /// confirm hash is still verified first; the override is then
+        /// sealed the same way `plan` does. `0` is refused because image
+        /// indices start at 1 (see `furus analyze`).
+        #[arg(long, value_name = "N", value_parser = parse_wim_image_index)]
+        win_image_index: Option<u32>,
     },
 
     /// Print the log file location and the last N log lines.
@@ -339,6 +353,18 @@ fn parse_target(text: &str) -> Result<Target, String> {
             "invalid target '{other}' (expected bios, uefi or dual)"
         )),
     }
+}
+
+/// A 1-based WIM edition index (`--win-image-index`): `0` is refused,
+/// because WIM image indices start at 1 (see `furus analyze`).
+fn parse_wim_image_index(text: &str) -> Result<u32, String> {
+    let index: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid image index '{text}' (expected a positive integer)"))?;
+    if index == 0 {
+        return Err("image indices start at 1 (see `furus analyze`)".to_owned());
+    }
+    Ok(index)
 }
 
 /// `fat32|exfat|ntfs|ext2|ext3|ext4|udf` (ASCII, case-insensitive) →

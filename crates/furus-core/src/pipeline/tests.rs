@@ -220,6 +220,7 @@ fn test_plan(steps: Vec<Step>) -> Plan {
             confirmed_serial: None,
             msdos_dir: None,
             windows_customization: None,
+            wim_image_index: None,
         },
         steps,
         confirm: String::new(),

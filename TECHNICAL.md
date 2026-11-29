@@ -2198,7 +2198,9 @@ BitLocker untouched), and `is_empty()` returns true only when all five
 bools are false and both `Option`s are `None`.
 
 `Options.windows_customization` is the **last** field and carries
-`#[serde(default, skip_serializing_if = "Option::is_none")]`. This is the
+`#[serde(default, skip_serializing_if = "Option::is_none")]`. (One-line
+historical note: as of S37 this was literally the final field of
+`Options`; slice S40 later appends `wim_image_index` after it.) This is the
 one documented exception to the usual "any field change bumps
 `PLAN_VERSION`" rule. The confirm hash is SHA-256 over the canonical JSON
 bytes of the plan, and serde_json writes struct fields in declaration
@@ -4079,3 +4081,44 @@ lib suite, integration suites green); `cargo xtask assets --check`
 (86 entries, 86 files verified). No new crates, no `unsafe`, no
 `.unwrap()`/`.expect()` added to production code, and nothing was
 committed.
+
+## S40 (Rufus 4.16 parity) — slice 2/9, part a: Windows To Go ingestion
+
+`run_windows()` used to hand `ImageRef.path` straight to `Wim::open`, so
+picking a Windows `.iso` failed: wimlib needs a WIM container, not an ISO.
+The pipeline now resolves the applied edition payload through
+`crates/furus-core/src/windows/install_source.rs`.
+
+**Source resolution.** A standalone regular file whose kind is not `Iso`
+keeps the old direct-open path; everything else goes through
+`copy::source::open_image_source`, which already implements the S38
+UDF-first / ISO9660-fallback policy. The resolver walks the marker lists
+(`report::INSTALL_WIM_PATHS`, then `_ESD_`, then `_SWM_`) ASCII-case-
+insensitively, skipping directories and symlinks, so `SOURCES/INSTALL.WIM`
+and `sources/install.esd` both resolve.
+
+**Why extraction.** wimlib can only open a host path, so the payload (or
+every contiguous `installN.swm` part) is streamed into a private `0o700`
+temp directory under canonical lowercase names (`install.wim`,
+`install.esd`, `install.swm`, `install2.swm`, …): wimlib's split-WIM
+sibling discovery matches the first part's name and must not depend on
+the case the media stored, so every part is renamed to the canonical
+spelling whatever the volume kept; a gap in the numbering is refused
+naming the absent part. `windows::scratch::ScratchDir` is now shared
+with the FAT32
+split path in `pipeline/write.rs`: one RAII guard type, removed on
+success, error and cancellation. Free space in the temp filesystem is
+checked against the payload size before any copy, and the stream checks
+cancellation per chunk, returning `CoreError::Cancelled` without leaving
+bytes behind.
+
+**Index precedence.** `Options::wim_image_index` (last field, serde
+default, `PLAN_VERSION` unchanged) wins, then the WIM's own `boot_index`,
+then `1`. Both `0` and `> image_count` refuse with an error naming the
+requested index and the count; there is no silent clamp.
+
+**Case-insensitive boot files.** `windows/boot_files.rs` resolves
+`Fonts_EX`/`Fonts`, `PCAT`/`DVD/PCAT`, the `_EX` boot managers and
+`boot.sdi` through `find_case_insensitive`, because NTFS mounted by
+`ntfs3`/`ntfs-3g` on Linux exposes Windows media with whatever case the
+media used. Candidate order and refusal wording are unchanged.

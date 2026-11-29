@@ -328,6 +328,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             win_disable_privacy,
             win_disable_bitlocker,
             win_ca_2023,
+            win_image_index,
             msdos_dir,
         } => {
             // Gate first, before grading or image inspection: in every
@@ -443,9 +444,14 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     confirmed_serial: confirm_serial.map(str::to_owned),
                     windows_customization,
                 },
+                *win_image_index,
             )
         }
-        Command::Write { plan, reset_usb } => cmd_write(json, plan, paths, *reset_usb),
+        Command::Write {
+            plan,
+            reset_usb,
+            win_image_index,
+        } => cmd_write(json, plan, paths, *reset_usb, *win_image_index),
         Command::Log { lines } => cmd_log(json, *lines),
     }
 }

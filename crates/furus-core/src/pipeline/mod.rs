@@ -167,6 +167,7 @@ fn run_step(plan: &Plan, step: &Step, ctx: &mut steps::RunContext<'_>) -> Result
                 &plan.options.filesystem,
                 msdos_dir,
                 plan.options.windows_customization.as_ref(),
+                plan.options.wim_image_index,
             )
         }
         Step::Finalize => {

@@ -186,6 +186,29 @@ pub(crate) fn check_plan(plan: &Plan) -> Result<(), Fail> {
             return Err(invalid_plan(format!("{err} - rebuild the plan")));
         }
     }
+
+    // S40: the WIM edition index only applies to a `windows` (Windows
+    // To Go) plan and must be 1-based, because image indices start at 1
+    // (see `furus analyze`). A hand-built plan pairing the index with
+    // any other bootloader — or index 0 — is refused here with the same
+    // wording `set_wim_image_index` and the helper use, so it cannot
+    // slip past the CLI gate.
+    if let Some(index) = plan.options.wim_image_index {
+        if index == 0 {
+            return Err(invalid_plan(
+                "image indices start at 1 (see `furus analyze`)".to_owned(),
+            ));
+        }
+        let windows_plan = plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Bootloader { mode } if *mode == furus_proto::BootloaderMode::Windows));
+        if !windows_plan {
+            return Err(invalid_plan(
+                "--win-image-index only applies to --bootloader windows".to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 

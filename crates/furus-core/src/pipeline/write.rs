@@ -29,7 +29,6 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Write as _;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -56,6 +55,7 @@ use crate::windows::arch::WindowsArch;
 use crate::windows::safe_paths::find_case_insensitive;
 use crate::windows::safe_paths::refuse_symlink_chain;
 use crate::windows::safe_paths::symlink_in_chain;
+use crate::windows::scratch::ScratchDir;
 use crate::windows::wue;
 use crate::windows::wue::TargetMode;
 
@@ -1074,30 +1074,6 @@ impl TreeSource for WithoutInstallWim<'_> {
 
     fn read_bytes(&self, file: &[Vec<u8>], offset: u64, buf: &mut [u8]) -> Result<usize> {
         self.inner.read_bytes(file, offset, buf)
-    }
-}
-
-/// A private scratch directory under the system temp dir, removed on
-/// every path. Splitting an ISO-embedded WIM needs a host file because
-/// wimlib opens a path; the copy's streamed source becomes that file
-/// here, with the same cancellation and progress cadence as a copy.
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("furus-split-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).map_err(|error| CoreError::io(&path, error))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -3444,6 +3420,11 @@ mod tests {
 
     #[test]
     fn copy_fat32_splits_an_oversized_install_wim_before_the_walk() {
+        // The split materialises a `ScratchDir` under the shared
+        // system temp dir; take the same test lock as the
+        // `windows::install_source` tests so the two creators of
+        // scratch trees never run concurrently.
+        let _scratch_lock = crate::windows::scratch::test_hooks::lock_scratch();
         let splitter = FakeSplitter::new(8);
         let source = SplitSource {
             install_size: 16,

@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use furus_proto::Filesystem;
 use furus_proto::ImageRef;
 use furus_proto::WindowsCustomization;
@@ -385,9 +383,15 @@ pub(super) fn loader_description(name: &str, description: Option<&str>) -> Strin
 /// whole-disk handle releases next (the mounts need the partition
 /// nodes, and the next `device` reopens from scratch; nothing in
 /// between reopens it, so the apply's capacity comes from the stamped
-/// data window rather than the partition volume), then the WIM's
-/// boot index selects the image (1 unless the WIM reports a non-zero
-/// one) and [`crate::windows::apply::apply_ntfs`] applies it to the raw
+/// data window rather than the partition volume), then the edition
+/// payload resolves out of the plan image (a standalone WIM opens
+/// directly; an image volume has its `sources/` payload found and
+/// materialised into a scratch tree — see
+/// [`install_source`](crate::windows::install_source)) and the image
+/// index is chosen (the plan's 1-based `wim_image_index` when set,
+/// else the WIM's boot index, else 1; anything past
+/// [`Info::image_count`](crate::windows::wim::Info) refuses) and
+/// [`crate::windows::apply::apply_ntfs`] applies it to the raw
 /// NTFS partition — before anything mounts, so the apply owns the
 /// filesystem it writes. The data partition then mounts as NTFS and the
 /// ESP mounts (an ESP mount failure releases the data mount first), and
@@ -404,6 +408,7 @@ pub(super) fn run_windows(
     ctx: &mut RunContext<'_>,
     image: &ImageRef,
     windows_customization: Option<&WindowsCustomization>,
+    wim_image_index: Option<u32>,
 ) -> Result<()> {
     let cancelled = ctx.cancelled;
     if cancelled() {
@@ -482,14 +487,16 @@ pub(super) fn run_windows(
         // below would then fail with EBUSY.
         let (_data_offset, capacity) =
             data_window(LayoutKind::WindowsToGo, TableKind::Gpt, sector_size, size)?;
-        let path = Path::new(&image.path);
-        let wim = crate::windows::wim::Wim::open(path)?;
+        // The edition payload comes from the plan image: a standalone
+        // WIM opens directly, an image volume has its `sources/`
+        // payload found case-insensitively and materialised into a
+        // scratch tree that lives exactly as long as this closure.
+        let resolved =
+            crate::windows::install_source::resolve_wim(image, &mut *ctx.reporter, cancelled)?;
+        let wim = crate::windows::wim::Wim::open(resolved.path())?;
         let info = wim.info()?;
-        let image_index = if info.boot_index != 0 {
-            info.boot_index
-        } else {
-            1
-        };
+        let image_index =
+            crate::windows::install_source::resolve_image_index(wim_image_index, &info)?;
         let applied = crate::windows::apply::apply_ntfs(
             &device_path,
             capacity,

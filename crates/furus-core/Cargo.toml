@@ -22,6 +22,9 @@ furus-proto = { workspace = true }
 # S21: the safe wimlib facade behind the Windows image (`windows::wim`)
 # apply layer.
 wimlib-sys = { workspace = true }
+# S40: `windows::scratch::free_bytes` reads `statvfs` for the scratch
+# free-space pre-flight; rustix keeps it safe (no libc, no unsafe).
+rustix = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -25,7 +25,11 @@
 //! `Windows/Boot/PCAT/bootmgr`. With `true` it uses the `_EX` file
 //! when present, falls back to the standard one when not, and also
 //! prefers `Windows/Boot/Fonts_EX` over `Windows/Boot/Fonts` for
-//! the font copy. [`install`] validates the store (non-empty, opening
+//! the font copy. Every source lookup resolves the documented
+//! candidate path ASCII-case-insensitively (S40: ntfs3/ntfs-3g mounts
+//! are case-sensitive and Windows media may store lowercase names),
+//! never through a symlinked component; refusals name the resolved
+//! candidate paths. [`install`] validates the store (non-empty, opening
 //! with `regf`) and the `data` root (an existing directory), then
 //! reads every required source into memory before the first write —
 //! a BIOS install that finds `boot.sdi` missing fails with nothing
@@ -70,6 +74,7 @@ use crate::error::Result;
 use crate::windows::arch::WindowsArch;
 use crate::windows::bcd::Firmware;
 use crate::windows::bcd::is_valid_locale_tag;
+use crate::windows::safe_paths::find_case_insensitive;
 use crate::windows::safe_paths::refuse_symlink_chain;
 
 /// What one [`install`] wrote onto the target, in write order.
@@ -112,6 +117,17 @@ fn require_store(store: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the `/`-separated candidate path `rel` under `root`,
+/// matching every existing component ASCII-case-insensitively (ntfs3
+/// and ntfs-3g mounts are case-sensitive, and Windows media may store
+/// its names in any case). Missing components keep `rel`'s spelling,
+/// so refusals name a real candidate path; a symlinked component
+/// refuses outright — the crafted-image rule the other Windows
+/// writers share.
+fn resolve_candidate(root: &Path, rel: &str) -> Result<PathBuf> {
+    find_case_insensitive(root, rel)
+}
+
 /// Pick the boot manager source. Without the 2023 opt-in the standard
 /// file is always used; with it the `_EX` build (the 2023-signed
 /// loader, usable only on media that requires the "Windows UEFI CA
@@ -140,24 +156,26 @@ fn pick_boot_manager(
 
 /// Pick the font source directory. With the 2023 opt-in `Fonts_EX`
 /// wins when it is a directory, otherwise the standard `Fonts` is
-/// used; without the opt-in the standard `Fonts` is always used.
-fn fonts_source(data: &Path, use_2023_bootloaders: bool) -> PathBuf {
-    let updated = data.join("Windows/Boot/Fonts_EX");
+/// used; without the opt-in the standard `Fonts` is always used. Both
+/// resolve case-insensitively, so a lowercase `windows/boot/fonts_ex`
+/// tree is picked the same way as the documented spelling.
+fn fonts_source(data: &Path, use_2023_bootloaders: bool) -> Result<PathBuf> {
+    let updated = resolve_candidate(data, "Windows/Boot/Fonts_EX")?;
     if use_2023_bootloaders && updated.is_dir() {
-        return updated;
+        return Ok(updated);
     }
-    data.join("Windows/Boot/Fonts")
+    resolve_candidate(data, "Windows/Boot/Fonts")
 }
 
 /// Read `boot.sdi`: the `PCAT` copy wins, with the install-media
 /// `DVD/PCAT` copy as fallback (WinPE-derived trees carry only the
 /// DVD copy). Refuses naming `boot.sdi` when neither exists.
 fn read_boot_sdi(data: &Path) -> Result<Vec<u8>> {
-    let primary = data.join("Windows/Boot/PCAT/boot.sdi");
+    let primary = resolve_candidate(data, "Windows/Boot/PCAT/boot.sdi")?;
     if primary.is_file() {
         return read_source(&primary, "boot.sdi");
     }
-    let fallback = data.join("Windows/Boot/DVD/PCAT/boot.sdi");
+    let fallback = resolve_candidate(data, "Windows/Boot/DVD/PCAT/boot.sdi")?;
     if fallback.is_file() {
         return read_source(&fallback, "boot.sdi");
     }
@@ -418,17 +436,17 @@ pub fn install(
     // below is a refusal with nothing written, never a half target.
     match firmware {
         Firmware::Uefi => {
-            let normal = data.join("Windows/Boot/EFI/bootmgfw.efi");
-            let updated = data.join("Windows/Boot/EFI_EX/bootmgfw_EX.efi");
+            let normal = resolve_candidate(data, "Windows/Boot/EFI/bootmgfw.efi")?;
+            let updated = resolve_candidate(data, "Windows/Boot/EFI_EX/bootmgfw_EX.efi")?;
             let source = pick_boot_manager(&normal, &updated, "uefi", use_2023_bootloaders)?;
             let loader = read_source(&source, "uefi boot manager")?;
-            let memtest_source = data.join("Windows/Boot/EFI/memtest.efi");
+            let memtest_source = resolve_candidate(data, "Windows/Boot/EFI/memtest.efi")?;
             let memtest = if memtest_source.is_file() {
                 Some(read_source(&memtest_source, "memtest.efi")?)
             } else {
                 None
             };
-            let fonts = read_fonts(&fonts_source(data, use_2023_bootloaders))?;
+            let fonts = read_fonts(&fonts_source(data, use_2023_bootloaders)?)?;
             let boot_dir = esp.join("EFI/Microsoft/Boot");
             write_dest(esp, &boot_dir.join("bootmgfw.efi"), &loader, &mut files)?;
             write_dest(
@@ -444,18 +462,18 @@ pub fn install(
             write_dest(esp, &boot_dir.join("BCD"), store, &mut files)?;
         }
         Firmware::Bios => {
-            let normal = data.join("Windows/Boot/PCAT/bootmgr");
-            let updated = data.join("Windows/Boot/PCAT_EX/bootmgr_EX");
+            let normal = resolve_candidate(data, "Windows/Boot/PCAT/bootmgr")?;
+            let updated = resolve_candidate(data, "Windows/Boot/PCAT_EX/bootmgr_EX")?;
             let source = pick_boot_manager(&normal, &updated, "bios", use_2023_bootloaders)?;
             let manager = read_source(&source, "bios boot manager")?;
             let sdi = read_boot_sdi(data)?;
-            let memtest_source = data.join("Windows/Boot/PCAT/memtest.exe");
+            let memtest_source = resolve_candidate(data, "Windows/Boot/PCAT/memtest.exe")?;
             let memtest = if memtest_source.is_file() {
                 Some(read_source(&memtest_source, "memtest.exe")?)
             } else {
                 None
             };
-            let fonts = read_fonts(&fonts_source(data, use_2023_bootloaders))?;
+            let fonts = read_fonts(&fonts_source(data, use_2023_bootloaders)?)?;
             write_dest(data, &data.join("bootmgr"), &manager, &mut files)?;
             let boot_dir = data.join("boot");
             write_dest(data, &boot_dir.join("boot.sdi"), &sdi, &mut files)?;
@@ -517,6 +535,22 @@ mod tests {
         put(data.path(), "Windows/Boot/PCAT/memtest.exe", MEMTEST);
         put(data.path(), "Windows/Boot/Fonts/font-a.ttf", FONT_A);
         put(data.path(), "Windows/Boot/Fonts/font-b.ttf", FONT_B);
+        (data, esp)
+    }
+
+    /// The same tree with every component lowercased, as `ntfs3`/
+    /// `ntfs-3g` present media written by Windows setup: resolution
+    /// must not depend on the stored case.
+    fn lower_tree() -> (tempfile::TempDir, tempfile::TempDir) {
+        let data = tempfile::tempdir().expect("data scratch must create");
+        let esp = tempfile::tempdir().expect("esp scratch must create");
+        put(data.path(), "windows/boot/efi/bootmgfw.efi", EFI_LOADER);
+        put(data.path(), "windows/boot/efi/memtest.efi", EFI_MEMTEST);
+        put(data.path(), "windows/boot/pcat/bootmgr", BIOS_LOADER);
+        put(data.path(), "windows/boot/pcat/boot.sdi", BOOT_SDI);
+        put(data.path(), "windows/boot/pcat/memtest.exe", MEMTEST);
+        put(data.path(), "windows/boot/fonts/font-a.ttf", FONT_A);
+        put(data.path(), "windows/boot/fonts/font-b.ttf", FONT_B);
         (data, esp)
     }
 
@@ -757,6 +791,54 @@ mod tests {
             read(&data.path().join("bootmgr")),
             BIOS_LOADER,
             "opt-in without _EX must fall back to the standard boot manager"
+        );
+    }
+
+    #[test]
+    fn opt_in_resolves_lowercase_fonts_ex_and_keeps_fonts_fallback() {
+        // The mounts (ntfs3/ntfs-3g) are case-sensitive: Windows media
+        // that stores its boot resources in lowercase must still be
+        // found. With the opt-in a lowercase `windows/boot/fonts_ex`
+        // wins, and the standard `Fonts` (either case) remains the
+        // fallback when `_EX` is absent.
+        let (data, esp) = lower_tree();
+        std::fs::create_dir_all(data.path().join("windows/boot/fonts_ex"))
+            .expect("lowercase fonts_ex must create");
+        put(data.path(), "windows/boot/fonts_ex/font-lower.ttf", FONT_EX);
+        let store = fake_store();
+        let placement = install(data.path(), esp.path(), Firmware::Uefi, &store, true)
+            .expect("opt-in uefi install must succeed");
+        let boot = esp.path().join("EFI/Microsoft/Boot");
+        assert_eq!(
+            read(&boot.join("Fonts/font-lower.ttf")),
+            FONT_EX,
+            "opt-in must resolve the lowercase Fonts_EX directory"
+        );
+        assert!(
+            !boot.join("Fonts/font-a.ttf").exists(),
+            "the resolved Fonts_EX must win over the standard Fonts"
+        );
+        assert!(
+            placement.files.contains(&boot.join("Fonts/font-lower.ttf")),
+            "the resolved fonts must be listed in order"
+        );
+        // Without the opt-in, the lowercase standard `Fonts` stays the
+        // source and the `_EX` directory is ignored.
+        let (data, esp) = lower_tree();
+        std::fs::create_dir_all(data.path().join("windows/boot/fonts_ex"))
+            .expect("lowercase fonts_ex must create");
+        put(data.path(), "windows/boot/fonts_ex/font-lower.ttf", FONT_EX);
+        install(data.path(), esp.path(), Firmware::Uefi, &store, false)
+            .expect("default uefi install must succeed");
+        let boot = esp.path().join("EFI/Microsoft/Boot");
+        assert_eq!(
+            read(&boot.join("Fonts/font-a.ttf")),
+            FONT_A,
+            "without the opt-in the standard Fonts still copy"
+        );
+        assert!(
+            !boot.join("Fonts/font-lower.ttf").exists(),
+            "without the opt-in the lowercase Fonts_EX must be ignored"
         );
     }
 

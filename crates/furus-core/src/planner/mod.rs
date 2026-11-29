@@ -655,6 +655,10 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             confirmed_serial: options.confirmed_serial.clone(),
             msdos_dir,
             windows_customization: options.windows_customization.clone(),
+            // S40: the edition index reaches the plan through the CLI's
+            // own mapping for now; the planner's front-end options
+            // struct stays unchanged until the GUI wiring slice.
+            wim_image_index: None,
         },
         steps,
         confirm: String::new(),
@@ -663,6 +667,33 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
         .confirm()
         .map_err(|err| PlanError::Confirm(format!("failed to compute plan confirm hash: {err}")))?;
     Ok(plan)
+}
+
+/// Re-seal a built plan with a 1-based WIM edition index (S40): the
+/// front end collects the choice outside [`build`] (the CLI's
+/// `--win-image-index` flag) and hands the finished plan here, the same
+/// re-seal call [`build`] uses. The index only applies to a `windows`
+/// (Windows To Go) plan — the bootloader step is the authority, exactly
+/// the check `furus_helper::validate` mirrors — and must be 1 or
+/// higher, because image indices start at 1 (see `furus analyze`).
+pub fn set_wim_image_index(plan: &mut Plan, index: u32) -> Result<(), PlanError> {
+    if index == 0 {
+        return Err(PlanError::Usage("image indices start at 1".to_owned()));
+    }
+    let windows_plan = plan
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Bootloader { mode } if *mode == BootloaderMode::Windows));
+    if !windows_plan {
+        return Err(PlanError::Usage(
+            "--win-image-index only applies to --bootloader windows".to_owned(),
+        ));
+    }
+    plan.options.wim_image_index = Some(index);
+    plan.confirm = plan
+        .confirm()
+        .map_err(|err| PlanError::Confirm(format!("failed to compute plan confirm hash: {err}")))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -685,6 +716,7 @@ mod tests {
     use super::PlanError;
     use super::build;
     use super::device_ref;
+    use super::set_wim_image_index;
     use super::steps;
     use super::write_mode;
 
@@ -1064,6 +1096,46 @@ mod tests {
         options.scheme = Scheme::Gpt;
         build(test_device(), test_image(ImageKind::Iso), &options)
             .expect("auto over gpt still seals");
+    }
+
+    #[test]
+    fn set_wim_image_index_reseals_and_refuses_non_windows_plans() {
+        // A `windows` plan takes the index and re-seals with the same
+        // call `build` uses: the recomputed confirm hash matches the
+        // stored one, so the plan stays verifiable after the edit.
+        let mut options = test_options(false);
+        options.bootloader = BootloaderOpt::Windows;
+        let mut plan = build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("a windows plan seals");
+        assert_eq!(plan.options.wim_image_index, None);
+        set_wim_image_index(&mut plan, 3).expect("a windows plan takes the index");
+        assert_eq!(plan.options.wim_image_index, Some(3));
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the resealed plan serialises"),
+            "the re-seal recomputed the confirm hash"
+        );
+
+        // Index 0 is refused everywhere: image indices start at 1.
+        let refused = set_wim_image_index(&mut plan, 0).expect_err("0 refuses");
+        assert!(matches!(refused, PlanError::Usage(_)), "{refused:?}");
+        assert_eq!(refused.to_string(), "image indices start at 1");
+
+        // Any other bootloader step refuses: the index only applies to
+        // a Windows To Go plan (auto over a dd ISO resolves to no
+        // installer at all).
+        let mut plan = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("an auto plan seals");
+        let refused = set_wim_image_index(&mut plan, 3).expect_err("non-windows refuses");
+        assert!(matches!(refused, PlanError::Usage(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            "--win-image-index only applies to --bootloader windows"
+        );
     }
 
     #[test]

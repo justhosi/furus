@@ -773,6 +773,25 @@ fn check_steps(plan: &Plan) -> Result<(), Reject> {
             ));
         }
     }
+    // S40: a WIM edition index only applies to a `windows` (Windows To
+    // Go) plan and must be 1-based, because image indices start at 1.
+    // A hand-built plan pairing the index with any other bootloader —
+    // or index 0 — is refused so it cannot slip past the CLI gate. The
+    // message shares the CLI's prefix but omits the CLI-only
+    // `(see furus analyze)` hint, because this rejection also reaches
+    // GUI callers. `windows_plan` is the bootloader-step
+    // check the block above runs.
+    if let Some(index) = plan.options.wim_image_index {
+        if index == 0 {
+            return Err(reject("invalid_step", "image indices start at 1"));
+        }
+        if !windows_plan {
+            return Err(reject(
+                "invalid_step",
+                "--win-image-index only applies to --bootloader windows",
+            ));
+        }
+    }
     for (index, step) in plan.steps.iter().enumerate() {
         let number = index + 1;
         match step {
@@ -1222,6 +1241,7 @@ mod tests {
                     confirmed_serial: None,
                     msdos_dir: None,
                     windows_customization: None,
+                    wim_image_index: None,
                 },
                 steps: vec![
                     Step::Wipe,
@@ -1414,6 +1434,61 @@ mod tests {
             }),
         );
         validate(&plan, &env).expect("a non-empty WUE with no text fields is accepted");
+    }
+
+    // ----------------------------------------------------------------------
+    // S40: WIM edition index pre-flight (part of rule 7)
+    // ----------------------------------------------------------------------
+
+    /// Re-sign a good plan as a Windows To Go plan: the NTFS options/mkfs
+    /// filesystem, the WindowsToGo mkpart layout and the Windows
+    /// bootloader step are exactly what the planner seals and what the
+    /// earlier `check_steps` rules expect, so the index rules below are
+    /// the only thing under test.
+    fn with_windows_and_index(fixture: &Fixture, index: Option<u32>) -> (Plan, Env, PathBuf) {
+        let (mut plan, env, device) = fixture.good(true);
+        for step in &mut plan.steps {
+            match step {
+                Step::Mkpart { layout, .. } => *layout = furus_proto::Layout::WindowsToGo,
+                Step::Mkfs { filesystem, .. } => *filesystem = Filesystem::Ntfs,
+                Step::Bootloader { mode } => *mode = BootloaderMode::Windows,
+                _ => {}
+            }
+        }
+        plan.options.filesystem = Filesystem::Ntfs;
+        plan.options.wim_image_index = index;
+        (signed(plan), env, device)
+    }
+
+    #[test]
+    fn wim_image_index_zero_refuses_with_its_code() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_windows_and_index(&fixture, Some(0));
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_step");
+        assert_eq!(
+            refused_message(validate(&plan, &env)),
+            "image indices start at 1"
+        );
+    }
+
+    #[test]
+    fn wim_image_index_on_a_non_windows_plan_refuses_with_its_code() {
+        let fixture = Fixture::new();
+        let (mut plan, env, _device) = fixture.good(true);
+        plan.options.wim_image_index = Some(2);
+        let plan = signed(plan);
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_step");
+        assert_eq!(
+            refused_message(validate(&plan, &env)),
+            "--win-image-index only applies to --bootloader windows"
+        );
+    }
+
+    #[test]
+    fn wim_image_index_one_on_a_windows_plan_is_accepted() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_windows_and_index(&fixture, Some(1));
+        validate(&plan, &env).expect("a windows plan with a 1-based index is accepted");
     }
 
     // ----------------------------------------------------------------------

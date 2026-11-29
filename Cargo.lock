@@ -1243,6 +1243,7 @@ version = "0.1.1"
 dependencies = [
  "furus-proto",
  "md-5",
+ "rustix 1.1.6",
  "serde",
  "sha1",
  "sha2",
