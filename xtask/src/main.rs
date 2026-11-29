@@ -6,6 +6,8 @@
 //! * `parity`          — validate `data/parity.csv` against `data/functions.csv`
 //! * `parity --check`  — additionally prove `data/parity.csv` is freshly
 //!   regenerated (CI gate; never dirties the tree)
+//! * `contract --check` — prove GUI/helper/packaging identifiers all match
+//!   the single source of truth (`furus-proto` `service.rs`)
 //! * `size`            — release-build, enforce budgets, check growth
 //!   against the committed baseline within allowance (never writes it)
 //! * `size --write-baseline` — update the committed baseline (humans only)
@@ -44,6 +46,7 @@ use std::path::PathBuf;
 
 use crate::assets::cmd_assets_check;
 use crate::ci::cmd_ci;
+use crate::contract::cmd_contract;
 use crate::dist::cmd_dist;
 use crate::parity::ParityMode;
 use crate::parity::cmd_parity;
@@ -62,6 +65,9 @@ tasks:
   parity [--regenerate | --check]
                    validate data/parity.csv (--regenerate rewrites it in
                    place; --check proves a rewrite would change nothing)
+  contract --check
+                   prove GUI/helper/packaging identifiers all match the
+                   single source of truth (furus-proto service.rs)
   size [--write-baseline]
                    release-build, enforce budgets, check growth against the
                    committed baseline within 4096-byte allowance
@@ -144,6 +150,15 @@ fn main() -> Result<()> {
                 );
             }
             cmd_size(&root, write_baseline)
+        }
+        "contract" => {
+            if args.is_empty() {
+                bail!("usage: cargo xtask contract --check");
+            }
+            if let Some(unknown) = args.iter().find(|a| *a != "--check") {
+                bail!("contract: unknown option `{unknown}` (usage: cargo xtask contract --check)");
+            }
+            cmd_contract(&root)
         }
         "ci" => cmd_ci(&root),
         "qa" => cmd_qa(&root, parse_qa_options(&args)?),
