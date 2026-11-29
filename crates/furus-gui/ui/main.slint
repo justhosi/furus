@@ -32,6 +32,9 @@ export component MainWindow inherits Window {
     in property <bool> image-option-visible;
     in property <[string]> image-option-model;
     in-out property <string> image-option-current;
+    in property <bool> wim-edition-visible;
+    in property <[string]> wim-edition-model;
+    in-out property <string> wim-edition-current;
     in property <[string]> scheme-model;
     in-out property <string> scheme-current;
     in property <[string]> target-model;
@@ -120,6 +123,7 @@ export component MainWindow inherits Window {
     callback select-clicked();
     callback checksum-clicked();
     callback image-option-selected(string);
+    callback wim-edition-selected(string);
     callback scheme-selected(string);
     callback target-selected(string);
     callback fs-selected(string);
@@ -229,6 +233,27 @@ export component MainWindow inherits Window {
                 current-value <=> root.image-option-current;
                 enabled: root.form-enabled;
                 selected(value) => { root.image-option-selected(value); }
+            }
+        }
+
+        // S40 Windows To Go edition picker. Visible only while the
+        // Windows To Go option is selected and the analysed image
+        // publishes a WIM edition list (Rust owns both facts); the
+        // model and the selection mapping live in `GuiState`.
+        HorizontalLayout {
+            spacing: 8px;
+            visible: root.wim-edition-visible;
+            Text {
+                text: "Windows edition";
+                vertical-alignment: center;
+                width: 110px;
+                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+            }
+            ComboBox {
+                model: root.wim-edition-model;
+                current-value <=> root.wim-edition-current;
+                enabled: root.form-enabled;
+                selected(value) => { root.wim-edition-selected(value); }
             }
         }
 

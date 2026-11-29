@@ -202,6 +202,13 @@ pub struct Options {
     /// username and locale before handing the value here; the helper
     /// and the XML generator re-check it before any write.
     pub windows_customization: Option<furus_proto::WindowsCustomization>,
+    /// 1-based WIM edition index for a `windows` (Windows To Go) plan
+    /// (`None` = the WIM's boot index, the pre-S40 behavior). Applied in
+    /// [`build`] through the same [`set_wim_image_index`] re-seal the
+    /// CLI uses, so validation and the confirm re-hash live in one
+    /// place. An index here on a non-Windows plan is refused by
+    /// [`build`] with the same usage error.
+    pub wim_image_index: Option<u32>,
 }
 
 /// The platform-supplied facts about the selected target path.
@@ -655,17 +662,23 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             confirmed_serial: options.confirmed_serial.clone(),
             msdos_dir,
             windows_customization: options.windows_customization.clone(),
-            // S40: the edition index reaches the plan through the CLI's
-            // own mapping for now; the planner's front-end options
-            // struct stays unchanged until the GUI wiring slice.
-            wim_image_index: None,
+            wim_image_index: options.wim_image_index,
         },
         steps,
         confirm: String::new(),
     };
-    plan.confirm = plan
-        .confirm()
-        .map_err(|err| PlanError::Confirm(format!("failed to compute plan confirm hash: {err}")))?;
+    // S40: one validation/re-seal path for the edition index — the same
+    // `set_wim_image_index` call a front end uses on an already-built
+    // plan. A `None` keeps the boot-index fallback and the pre-S40
+    // confirm hash; a `Some` is validated (Windows plan, index >= 1)
+    // and the confirm re-hash happens exactly once, inside the helper.
+    if let Some(index) = options.wim_image_index {
+        set_wim_image_index(&mut plan, index)?;
+    } else {
+        plan.confirm = plan.confirm().map_err(|err| {
+            PlanError::Confirm(format!("failed to compute plan confirm hash: {err}"))
+        })?;
+    }
     Ok(plan)
 }
 
@@ -787,6 +800,7 @@ mod tests {
             iso_mode,
             bootloader: BootloaderOpt::Auto,
             windows_customization: None,
+            wim_image_index: None,
         }
     }
 
@@ -1096,6 +1110,37 @@ mod tests {
         options.scheme = Scheme::Gpt;
         build(test_device(), test_image(ImageKind::Iso), &options)
             .expect("auto over gpt still seals");
+    }
+
+    #[test]
+    fn build_carries_the_wim_index_through_the_shared_reseal() {
+        // `build` routes a requested edition index through the same
+        // `set_wim_image_index` re-seal an already-built plan uses: the
+        // index lands in the plan options and the confirm hash is the
+        // recomputed one, while an absent index keeps the old hash.
+        let mut options = test_options(false);
+        options.bootloader = BootloaderOpt::Windows;
+        options.wim_image_index = Some(2);
+        let plan = build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("a windows plan seals with the index");
+        assert_eq!(plan.options.wim_image_index, Some(2));
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the sealed plan serialises"),
+            "build re-sealed through set_wim_image_index"
+        );
+
+        // The same request on a non-Windows plan is refused with the
+        // helper's usage error, never silently dropped.
+        let mut options = test_options(false);
+        options.wim_image_index = Some(2);
+        let refused = build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect_err("a non-windows plan refuses the index");
+        assert!(matches!(refused, PlanError::Usage(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            "--win-image-index only applies to --bootloader windows"
+        );
     }
 
     #[test]

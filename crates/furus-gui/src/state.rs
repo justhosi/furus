@@ -115,6 +115,12 @@ pub struct GuiState {
     /// locale" does not lose the value needed when the user checks it
     /// again; cleared only by a fresh image analysis.
     pub host_locale_tag: Option<String>,
+    /// 1-based WIM edition index chosen from the analysed image's
+    /// `report.wim_images` (`None` = the WIM's boot index). Only ever
+    /// written through `select_wim_image` and only consumed by plan
+    /// building when the Windows To Go installer is selected; reset on
+    /// every new image analysis so a stale index can never be planned.
+    pub wim_image_index: Option<u32>,
     status: String,
     last_error: Option<GuiError>,
 }
@@ -162,6 +168,9 @@ impl GuiState {
         // turns out to be Windows (see `apply_image_metadata`).
         self.windows_customization = WindowsCustomization::default();
         self.host_locale_tag = None;
+        // The edition list of the previous image can never match the
+        // next one; drop the selection with the rest of the form.
+        self.wim_image_index = None;
         self.status = format!("Analyzing image '{}'…", path.display());
     }
 
@@ -214,6 +223,9 @@ impl GuiState {
         // restores the same tag instead of inventing a new one.
         self.host_locale_tag = defaults.regional_locale.clone();
         self.windows_customization = defaults;
+        // A fresh report carries a fresh edition list: the selection from
+        // the previous image can never describe these editions.
+        self.wim_image_index = None;
         self.status = status;
         self.last_error = None;
     }
@@ -375,6 +387,66 @@ impl GuiState {
         self.image_option != WindowsImageOption::WindowsToGo || !self.image_option_enabled()
     }
 
+    /// One `"index: name"` label per WIM edition of the analysed image,
+    /// in report order (`WimImage.index` is the 1-based index inside the
+    /// WIM). Empty when the image carries no edition list.
+    #[must_use]
+    pub fn wim_image_labels(&self) -> Vec<String> {
+        self.image
+            .as_ref()
+            .map(|image| {
+                wim_edition_labels(&image.report)
+                    .into_iter()
+                    .map(|(_, label)| label)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the edition picker should be shown: the analysed image
+    /// publishes editions and the Windows To Go installer is selected.
+    #[must_use]
+    pub fn wim_selection_visible(&self) -> bool {
+        self.image_option == WindowsImageOption::WindowsToGo
+            && self.image_option_enabled()
+            && !self.wim_image_labels().is_empty()
+    }
+
+    /// The label of the selected edition for the combo box, empty when
+    /// nothing is selected (the combo then shows no choice).
+    #[must_use]
+    pub fn wim_edition_current(&self) -> String {
+        let Some(image) = self.image.as_ref() else {
+            return String::new();
+        };
+        let Some(index) = self.wim_image_index else {
+            return String::new();
+        };
+        wim_edition_labels(&image.report)
+            .into_iter()
+            .find(|(candidate, _)| *candidate == index)
+            .map_or_else(String::new, |(_, label)| label)
+    }
+
+    /// Apply the user's edition choice by combo label (the state-side
+    /// update entry point for the UI). Unknown labels are refused and
+    /// leave the selection untouched; the plan builder additionally
+    /// drops any index the current report no longer contains.
+    pub fn select_wim_image(&mut self, label: &str) -> bool {
+        let Some(image) = self.image.as_ref() else {
+            return false;
+        };
+        let Some(index) = wim_edition_labels(&image.report)
+            .into_iter()
+            .find(|(_, candidate)| candidate == label)
+            .map(|(index, _)| index)
+        else {
+            return false;
+        };
+        self.wim_image_index = Some(index);
+        true
+    }
+
     /// Best-effort label for `filesystem` derived from the ISO volume ID.
     /// An absent or wholly unstorable label means "no label", matching the
     /// form's empty-entry behaviour.
@@ -506,6 +578,23 @@ impl GuiState {
             } else {
                 None
             };
+        let bootloader = self.effective_bootloader(bootloader);
+        // S40: carry the edition index only for the Windows (WIM-applying)
+        // installer and only while the selected index is still in the
+        // analysed report's edition list. Every other case keeps the
+        // `None` serialization (and confirm hash) from before S40; the
+        // planner re-validates through `set_wim_image_index`.
+        let wim_image_index = if bootloader == BootloaderOpt::Windows {
+            self.wim_image_index.filter(|index| {
+                image
+                    .report
+                    .wim_images
+                    .iter()
+                    .any(|edition| &edition.index == index)
+            })
+        } else {
+            None
+        };
         let options = planner::Options {
             scheme: self.scheme.clone(),
             target: self.target.clone(),
@@ -516,7 +605,7 @@ impl GuiState {
             cluster_bytes: self.cluster_bytes,
             quick_format: self.quick_format,
             iso_mode: self.iso_mode,
-            bootloader: self.effective_bootloader(bootloader),
+            bootloader,
             msdos_dir: None,
             bad_blocks: self.bad_blocks_passes > 0,
             verify: false,
@@ -524,6 +613,7 @@ impl GuiState {
             show_all: false,
             confirmed_serial: None,
             windows_customization,
+            wim_image_index,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
@@ -576,6 +666,7 @@ impl Default for GuiState {
             bootloader: BootloaderOpt::Auto,
             windows_customization: WindowsCustomization::default(),
             host_locale_tag: None,
+            wim_image_index: None,
             status: "Select a device and boot image.".to_string(),
             last_error: None,
         }
@@ -641,6 +732,24 @@ fn analysis_summary(image: &BootSelection) -> String {
     )
 }
 
+/// One `(index, "index: name")` pair per WIM edition, in report order:
+/// the pairing the edition combo shows and maps back through
+/// `GuiState::select_wim_image`. An edition with neither a display name
+/// nor a `<NAME>` is shown by its bare index.
+fn wim_edition_labels(report: &ImageReport) -> Vec<(u32, String)> {
+    report
+        .wim_images
+        .iter()
+        .map(|edition| {
+            let label = match edition.display_name.as_deref().or(edition.name.as_deref()) {
+                Some(name) => format!("{}: {name}", edition.index),
+                None => edition.index.to_string(),
+            };
+            (edition.index, label)
+        })
+        .collect()
+}
+
 /// `Scheme` to the shared layout planner's `TableKind`: the same wire
 /// mapping `furus-cli` and `pipeline::mkpart` write at their boundaries.
 fn table_kind(scheme: &Scheme) -> TableKind {
@@ -702,7 +811,7 @@ mod tests {
     use furus_core::part::TableKind;
     use furus_core::part::plan::{self, DataType, LayoutKind};
     use furus_core::planner::{BootloaderOpt, PlanError};
-    use furus_core::report::{ImageReport, Labels};
+    use furus_core::report::{ImageReport, Labels, WimImage};
     use furus_core::windows::wue::host_locale_to_windows_tag;
     use furus_linux::{Device, Partition, Transport};
     use furus_proto::{
@@ -813,6 +922,41 @@ mod tests {
                     primary: Some(label.to_string()),
                     ..Labels::default()
                 },
+                ..ImageReport::default()
+            },
+        );
+        state
+    }
+
+    /// A selected device plus an analysed Windows image whose report
+    /// carries a two-edition WIM list, so the edition picker is live.
+    fn analyzed_windows_state_with_editions(image: &ImageFile) -> GuiState {
+        let info = image::inspect(&image.0).expect("inspect test image");
+        let mut state = GuiState::default();
+        state.select_device(&sample_device(), "not mounted");
+        state.apply_image_analysis(
+            info,
+            ImageReport {
+                kind: "iso".to_string(),
+                is_windows: true,
+                labels: Labels {
+                    primary: Some("W11".to_string()),
+                    ..Labels::default()
+                },
+                wim_images: vec![
+                    WimImage {
+                        index: 1,
+                        name: Some("Windows 11 Home".to_string()),
+                        display_name: None,
+                        description: None,
+                    },
+                    WimImage {
+                        index: 2,
+                        name: Some("Windows 11 Pro".to_string()),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
                 ..ImageReport::default()
             },
         );
@@ -1051,6 +1195,87 @@ mod tests {
             state.plan_result().is_err(),
             "a refused state never yields a Plan"
         );
+    }
+
+    #[test]
+    fn wim_edition_selection_records_the_index_and_reseals_the_confirm() {
+        let image = ImageFile::iso();
+        let mut state = analyzed_windows_state_with_editions(&image);
+        state.set_image_option(WindowsImageOption::WindowsToGo);
+        assert!(
+            state.wim_selection_visible(),
+            "a Windows To Go plan with editions shows the picker"
+        );
+        assert_eq!(
+            state.wim_image_labels(),
+            vec!["1: Windows 11 Home", "2: Windows 11 Pro"]
+        );
+
+        assert!(state.select_wim_image("2: Windows 11 Pro"));
+        let plan = state.build_plan().expect("plan with the chosen edition");
+        assert_eq!(plan.options.wim_image_index, Some(2));
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the sealed plan serialises"),
+            "the planner re-sealed the confirm over the chosen index"
+        );
+
+        // The selection maps back to the combo's current label.
+        assert_eq!(state.wim_edition_current(), "2: Windows 11 Pro");
+    }
+
+    #[test]
+    fn unselected_wim_edition_keeps_the_plan_field_absent() {
+        let image = ImageFile::iso();
+        let mut state = analyzed_windows_state_with_editions(&image);
+        state.set_image_option(WindowsImageOption::WindowsToGo);
+        assert_eq!(state.wim_image_index, None);
+
+        let plan = state.build_plan().expect("plan without a chosen edition");
+        assert_eq!(plan.options.wim_image_index, None);
+        let serialized = serde_json::to_string(&plan).expect("the plan serialises");
+        assert!(
+            !serialized.contains("wim_image_index"),
+            "an unselected edition keeps the optional field off the wire"
+        );
+    }
+
+    #[test]
+    fn out_of_range_wim_edition_falls_back_to_none() {
+        let image = ImageFile::iso();
+        let mut state = analyzed_windows_state_with_editions(&image);
+        state.set_image_option(WindowsImageOption::WindowsToGo);
+
+        // A stale or impossible index (the only way `Some(99)` can arise)
+        // never reaches the plan: the builder clamps it to the boot-index
+        // fallback instead of producing an invalid plan.
+        state.wim_image_index = Some(99);
+        let plan = state
+            .build_plan()
+            .expect("an out-of-range index still plans");
+        assert_eq!(plan.options.wim_image_index, None);
+
+        // The combo entry point refuses unknown labels the same way and
+        // leaves no current selection behind.
+        assert!(!state.select_wim_image("99: Windows 11 Server"));
+        assert_eq!(state.wim_edition_current(), "");
+    }
+
+    #[test]
+    fn a_fresh_image_analysis_clears_the_wim_edition_selection() {
+        let image = ImageFile::iso();
+        let mut state = analyzed_windows_state_with_editions(&image);
+        state.set_image_option(WindowsImageOption::WindowsToGo);
+        assert!(state.select_wim_image("2: Windows 11 Pro"));
+        assert_eq!(state.wim_image_index, Some(2));
+
+        // Re-analysing (even the same file) repopulates the form from a
+        // fresh report and drops the previous selection with it: the old
+        // edition list can never describe the new one.
+        state
+            .select_image(&image.0, true)
+            .expect("re-analyse the image");
+        assert_eq!(state.wim_image_index, None);
     }
 
     #[test]

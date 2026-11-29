@@ -443,6 +443,10 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     show_all: *show_all,
                     confirmed_serial: confirm_serial.map(str::to_owned),
                     windows_customization,
+                    // The CLI applies `--win-image-index` after `build`
+                    // (see `cmd_plan`); `build` re-derives it from this
+                    // field when a front end carries it in.
+                    wim_image_index: None,
                 },
                 *win_image_index,
             )

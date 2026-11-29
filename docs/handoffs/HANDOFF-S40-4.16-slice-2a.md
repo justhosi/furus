@@ -1,9 +1,11 @@
 # HANDOFF — S40 4.16, slice 2/9 part a (Windows To Go ingestion)
 
-**Status: NOT COMMITTED — blocked at review.** Base `2c0498d`, branch `main`, nothing
-pushed, nothing tagged. The implementation is complete and every gate passes, but one
-test-code defect blocks the commit (see "Blocker" below). Fix that and this slice is
-ready to commit with the message already agreed.
+**Status: committed** as `da4ea9c` (`feat(s40): ingest Windows To Go editions from ISO
+images (Rufus 4.16 slice 2/9)`), branch `main`, base `2c0498d`; nothing pushed, nothing
+tagged. The one blocker recorded below (the test-only scratch-directory race in
+`copy_fat32_splits_an_oversized_install_wim_before_the_walk`) was fixed before the commit
+— see the B1 section at the end — and every gate passed on the committed tree. The rest of
+this file keeps the review trail as it stood before that fix.
 
 ## What changed and why
 

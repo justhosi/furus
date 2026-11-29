@@ -1310,6 +1310,13 @@ fn render(session: &Session, ui: &MainWindow) {
     ui.set_image_option_visible(state.image_option_enabled());
     ui.set_image_option_current(SharedString::from(image_option_label(&state.image_option)));
 
+    // S40: the Windows To Go edition picker. Rust owns the labels (the
+    // analysed report's WIM editions), the visibility fact and the
+    // selection; the `.slint` file only renders them.
+    ui.set_wim_edition_model(model(state.wim_image_labels()));
+    ui.set_wim_edition_visible(state.wim_selection_visible());
+    ui.set_wim_edition_current(SharedString::from(state.wim_edition_current()));
+
     ui.set_scheme_model(model(SCHEME_LABELS.iter().copied()));
     ui.set_scheme_current(SharedString::from(scheme_label(&state.scheme)));
     ui.set_target_model(model(TARGET_LABELS.iter().copied()));
@@ -1649,6 +1656,19 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = session.borrow_mut();
                 guard.state.set_image_option(image_option_value(&label));
+                guard.note = None;
+                drop(guard);
+                render(&session.borrow(), &ui);
+            }
+        });
+    }
+    {
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_wim_edition_selected(move |label| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = session.borrow_mut();
+                guard.state.select_wim_image(&label);
                 guard.note = None;
                 drop(guard);
                 render(&session.borrow(), &ui);
