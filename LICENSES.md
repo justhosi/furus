@@ -1,7 +1,8 @@
-# LICENSES.md — asset licence audit for the 86 resources of the original Windows utility (4.15)
+# LICENSES.md — asset licence audit for the 86 resources of the original Windows utility (4.16)
 
 Subject of this audit: the 86 payloads extracted verbatim from
-the original Windows utility's 4.15 installer (version 4.15.2396), listed
+the original Windows utility (version 4.16.2445; the 78 payloads unchanged
+from 4.15.2396 were carried over, the 8 that differ were re-extracted), listed
 in `../example/resources/README.md` and fingerprinted in `assets/manifest.json` (sizes + SHA-256). Identification
 method: static reverse engineering (`../example/ANALYSIS.md`); where the build
 manifest is not embedded in the payload, resource names are content-based
@@ -25,7 +26,7 @@ licences below use SPDX identifiers.
 | UEFI:NTFS (`uefi-ntfs.img`) | `GPL-3.0-or-later` | NTFS UEFI driver payload written to the target. |
 | wimlib (not embedded; linked per A5) | `LGPL-3.0-or-later` | C library for WIM/ESD apply. |
 | ntfs-3g (`mkntfs`; external tool per A4) | `GPL-2.0-or-later` | Runtime system tool, not shipped in the binary. |
-| Microsoft UEFI KEK/DB certificates | public certificate **data** | X.509 blobs used by the Secure Boot analysis. |
+| Microsoft UEFI DBX updates | public signed **data** | `EFI_VARIABLE_AUTHENTICATION_2` Secure Boot revocation blobs used by the Secure Boot analysis. |
 
 ## Resource groups
 
@@ -46,7 +47,7 @@ behavioural spec.
 
 ### `VERSION_1` (1 payload)
 
-What: `VS_VERSION_INFO` block (upstream version 4.15.2396, © 2011–2026 Pete
+What: `VS_VERSION_INFO` block (upstream version 4.16.2445, © 2011–2026 Pete
 Batard, GPL v3, Akeo Consulting). Licence: **`GPL-3.0-or-later`** (upstream
 metadata).
 Used only as provenance data; do not copy version strings into our binary.
@@ -109,9 +110,12 @@ binaries) are GPLv2+ data/code reused, not absorbed.
 What: `grldr.mbr` (450) is the GRUB4DOS MBR/SBR used for legacy boot of
 UEFI-only media. Resource 451 was first catalogued as GRUB4DOS's
 `grldr` but is in fact GRUB2's embedded `core.img` (the code names it
-`Resource::Grub2CoreImg`); the original utility downloads the real GRUB4DOS loader
-`grub4dos-0.4.6a/grldr` and bundles none, so the GRUB4DOS arm refuses
-unless the volume already carries a root `/grldr`. Resource 452 is the
+`Resource::Grub2CoreImg`); in 4.16.2445 the payload is GRUB 2.16 per the
+S40 4.16-parity decompiled analysis — the blob is LZMA-compressed, so no
+version string is readable from the file itself (43239 bytes, re-pinned
+in S40 slice 1/9). The original utility downloads the real GRUB4DOS
+loader `grub4dos-0.4.6a/grldr` and bundles none, so the GRUB4DOS arm
+refuses unless the volume already carries a root `/grldr`. Resource 452 is the
 ANSI-art "ERROR: BIOS/LEGACY BOOT OF UEFI-ONLY MEDIA" screen.
 
 Licence: **`GPL-2.0-or-later`** for `grldr.mbr` (450, GRUB4DOS per
@@ -130,8 +134,10 @@ utility's own GPL-3.0-or-later file, and no code in this port consumes it (no
 
 ### `RCDATA_500` — the upstream `.loc` translation database (1 payload)
 
-What: the `pollock v1.0`-generated translation database (v4.14 header), all
-languages shipped by the original utility. Licence: **`GPL-3.0-or-later`**
+What: the `pollock v1.0`-generated translation database (v4.14 header markers
+unchanged upstream), all
+languages shipped by the original utility; the 4.16.2445 payload differs
+from 4.15.2396 only in the it-IT and nb-NO entries. Licence: **`GPL-3.0-or-later`**
 (upstream project asset; its translations are contributed under the project's
 terms). Reused only if A11 (reuse of the upstream `.loc` database) is
 confirmed. Uncertainty: none for licensing
@@ -176,17 +182,19 @@ uefi-md5sum project, not from the binary itself; confirm when the payloads are
 copied into `assets/` in S01 and during the S23 rebuild. Note ID 5 (`605`) is
 absent in the 4.15 resource tree — do not invent it.
 
-### Microsoft KEK/DB certificates — RCDATA `701–704` (4 payloads)
+### Microsoft UEFI DBX updates — RCDATA `701–704` (4 payloads)
 
-What: four signed Microsoft UEFI KEK/DB certificate bundles (two date pairs,
-2024-08-22 and 2025-05-15) consumed by the offline Secure Boot signature
-analysis. Licence: these are **publicly distributed certificate data** —
-Microsoft publishes exactly these X.509 blobs in its Secure Boot key
-management material — redistributed here as *data*, not as licensed work.
+What: four signed Microsoft UEFI DBX updates (`EFI_VARIABLE_AUTHENTICATION_2`
+blobs signed by "Microsoft Corporation KEK 2K CA 2023"), one per
+architecture: 701 i386 (PE machine 0x14c), 702 x86-64 (0x8664), 703 ARM
+Thumb-2 (0x1c0), 704 ARM64 (0xaa64). The mapping is verified, no longer a
+content-based inference: the decompiled 4.16 code (`FUN_140031290`,
+`FUN_140044e80`) selects the resource as `700 + arch index`. Redistributed as
+publicly published Secure Boot data, not as licensed work.
 SPDX for the manifest: `NOASSERTION` (data, no asserted licence; not a
-Microsoft program). Uncertainty: bundle contents are content-based
-inferences — **re-verify in S23** (which ports `hash`/`hash-efi` and
-would own any certificate refresher).
+Microsoft program). The 4.16 payloads replaced the 4.15 ones in S40 slice
+1/9; the earlier "KEK/DB certificate bundle" identification was wrong and
+has been corrected.
 
 ## Compatibility conclusion
 
@@ -208,17 +216,18 @@ A `GPL-3.0-or-later` application (A1) may include **all** of the above:
   GPLv3 source.
 * `ntfs-3g`/`mkntfs` (`GPL-2.0-or-later`, A4) is executed as an external
   system tool, not embedded.
-* Microsoft certificate bundles are public X.509 data used by the analysis;
-  no incompatible licence attaches to certificate data redistribution.
+* Microsoft DBX update blobs are publicly published Secure Boot data used
+  by the analysis; no incompatible licence attaches to redistributing them.
 
 **No asset with an incompatible licence was found in the 86 resources.** The
-only non-code item is `NOASSERTION` certificate data (701–704), which is not a
+only non-code item is `NOASSERTION` DBX update data (701–704), which is not a
 licence conflict but an attribution/identification task for S23.
 
 ## Open items tracked from this audit
 
-1. Certificate bundle exact contents (701–704): content-based inferences —
-   re-verify in **S23**.
+1. Certificate bundle parsing (701–704): the DBX/architecture mapping is
+   verified from the decompiled 4.16 code; parsing the blobs (as planned for
+   **S23**, which ports `hash`/`hash-efi`) is still open.
 2. uefi-md5sum licence id: confirm from the public project when copying
    assets in S01 and rebuilding in **S23**.
 3. Trademark: the public name deliberately differs from the original Windows

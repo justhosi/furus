@@ -4007,3 +4007,75 @@ or network was used. No unsafe site was added (the crate keeps
 `cargo test --workspace` (2141 passed / 0 failed / 29 ignored over 30 result
 lines) and `git diff --check`. Final record:
 `docs/handoffs/HANDOFF-S40.md`.
+
+## S40 (Rufus 4.16 parity) — slice 1/9: embedded asset refresh
+
+Upstream Rufus released 4.16.2445 while `assets/` was pinned to
+4.15.2396. This slice brings the 86 embedded payloads and their pins up to
+the 4.16 release. Read this section with zero prior context:
+
+**What drifted.** A payload-by-payload comparison of the 4.15 and 4.16
+resource trees showed that exactly 8 of the 86 payloads changed; the other
+78 are byte-identical and were carried over untouched. The drifted eight,
+with old → new sizes and the new SHA-256 now pinned in
+`assets/manifest.json`:
+
+| File | Bytes | SHA-256 (first 12) | Identity |
+|---|---|---|---|
+| `RCDATA_451.bin` | 42742 → 43239 | `5f3ec6f568fc` | GRUB 2.16 `core.img` (per the S40 4.16 decompiled analysis; blob is LZMA-compressed, no readable version) |
+| `RCDATA_500.bin` | 1357987 → 1358485 | `a040a6ab6de3` | `rufus.loc`, it-IT + nb-NO updates |
+| `RCDATA_701.bin` | 5477 → 5559 | `a5157d1af1d1` | DBX update, i386 |
+| `RCDATA_702.bin` | 24053 → 17256 | `524c796ade42` | DBX update, x86-64 |
+| `RCDATA_703.bin` | 8645 → 4071 | `a8e538f81ff9` | DBX update, ARM |
+| `RCDATA_704.bin` | 4613 → 4344 | `a9469ad3f349` | DBX update, ARM64 |
+| `DIALOG_101.bin` | 2286 → 2286 | `2ea54522f480` | title string `Rufus 4.16.2445` |
+| `VERSION_1.bin` | 892 → 892 | `e3518cb5924b` | version string `4.16.2445` |
+
+The reference 4.16 files were copied verbatim from the read-only
+extraction used for the drift analysis; nothing under that reference
+directory was modified.
+
+**DBX architecture mapping.** The four 701–704 payloads were previously
+catalogued as content-inferred "Microsoft UEFI KEK/DB signed certificate
+bundles". The decompiled 4.16 code settles both their role and their
+per-file architecture: `FUN_140031290` and `FUN_140044e80` select the
+resource id as `700 + arch index` over the PE machine values
+`{0x14c, 0x8664, 0x1c0, 0xaa64}`, giving 701 = i386, 702 = x86-64,
+703 = ARM Thumb-2, 704 = ARM64. All four are
+`EFI_VARIABLE_AUTHENTICATION_2` DBX (Secure Boot revocation database)
+updates signed by "Microsoft Corporation KEK 2K CA 2023". The manifest
+names/notes, `LICENSES.md`, and the new `Resource::Dbx*` enum variants all
+carry this verified mapping; the old "KEK/DB certificate bundle" wording
+was wrong and is removed.
+
+**Why every consumed payload is now an enum variant.** Before this slice
+only the 7 bootloader payloads were pinned in
+`crates/furus-core/src/boot/mod.rs` (`Resource::ALL`, size + SHA-256 per
+variant, verified at load time by `load_from`). Later slices must consume
+the setup wrappers (503/504), the uefi-md5sum EFI applications
+(601–604, 606, 607) and the DBX updates (701–704); pinning them now as
+`Resource::SetupWrapper*`, `Resource::UefiMd5sum*` and `Resource::Dbx*`
+variants means any load goes through `load_from`, which refuses a file
+whose size or digest does not match the manifest. A later slice therefore
+cannot load unverified bytes without first adding a variant — and adding
+a variant updates `Resource::ALL` (19 entries), which the exhaustive
+file-name and id tests plus the anti-drift load test force to stay in
+lockstep with `assets/manifest.json`.
+
+**What changed, file by file.** `assets/resources/`: 8 payloads replaced.
+`assets/manifest.json`: `meta.description`/`meta.source_binary` now cite
+`rufus-4.16.exe (4.16.2445)`; `bytes`/`sha256` updated for the 8;
+`name`/`notes` corrected (451 is GRUB2 `core.img`, not "Grub4DOS grldr";
+701–704 are DBX updates with their architecture); ordering and
+`resource_count: 86` untouched. `crates/furus-core/src/boot/mod.rs`:
+`Grub2CoreImg` re-pinned (43239 bytes, `5f3ec6f5…`), 12 new variants,
+`ALL` grown 7 → 19, the two exhaustive tests now assert 19 file names and
+ids. `assets/README.md` and `LICENSES.md` updated to the 4.16 baseline.
+
+**Gate results (all exit 0).** `cargo fmt --all -- --check`;
+`cargo clippy -p furus-core --all-targets -- -D warnings`;
+`cargo test -p furus-core boot` (331 passed / 0 failed / 2 ignored in the
+lib suite, integration suites green); `cargo xtask assets --check`
+(86 entries, 86 files verified). No new crates, no `unsafe`, no
+`.unwrap()`/`.expect()` added to production code, and nothing was
+committed.

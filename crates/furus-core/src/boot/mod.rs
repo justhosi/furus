@@ -1,6 +1,6 @@
-//! Bootloader installation: the seven embedded payloads plus one
-//! installer per family, and the 27 embedded FreeDOS payloads, all in
-//! this module.
+//! Bootloader installation: the nineteen pinned embedded payloads plus
+//! one installer per family, and the 27 embedded FreeDOS payloads, all
+//! in this module.
 //!
 //! The bytes live in `assets/resources/` and are pinned by
 //! `assets/manifest.json`: each [`Resource`] carries its manifest id,
@@ -8,9 +8,15 @@
 //! that does not match all of them. [`load`] is the production entry
 //! point (it resolves through [`asset_path`](crate::paths::asset_path));
 //! [`load_from`] is the testable core over an explicit directory. The
-//! seven resources are the Syslinux 4.07 VBR/core (ids 400/401), the
+//! bootloader payloads are the Syslinux 4.07 VBR/core (ids 400/401), the
 //! Syslinux 6.04 VBR/core (402/403), the Grub4DOS MBR (450), the GRUB2
-//! `core.img` fallback (451) and the UEFI:NTFS shim image (502).
+//! `core.img` fallback (451, GRUB 2.16 per the S40 4.16 decompiled
+//! analysis; the blob is LZMA-compressed with no readable version)
+//! and the UEFI:NTFS shim image (502). The other pinned payloads — the
+//! Windows setup wrappers (503/504), the per-architecture uefi-md5sum
+//! EFI applications (601–604, 606, 607) and the four Microsoft DBX
+//! updates (701–704, resource id = 700 + architecture index) — are
+//! pinned here so later slices can only ever load byte-verified bytes.
 //! Resource 451 is not a GRUB4DOS loader: Furus downloads the GRUB4DOS
 //! `grldr` (`grub4dos-0.4.6a/grldr`) and bundles none.
 //!
@@ -74,10 +80,14 @@ use crate::paths::asset_path;
 /// One embedded bootloader payload, pinned against `assets/manifest.json`.
 ///
 /// The numeric ids are the manifest resource ids (400-403 Syslinux,
-/// 450 Grub4DOS MBR, 451 GRUB2 `core.img`, 502 UEFI:NTFS); the sizes and digests are the
-/// manifest `bytes` and `sha256` values, so any manifest regeneration
-/// must update this enum in lockstep (the load test below guards the
-/// drift).
+/// 450 Grub4DOS MBR, 451 GRUB2 `core.img`, 502 UEFI:NTFS, 503/504
+/// Windows setup wrappers, 601-607 uefi-md5sum, 701-704 Microsoft DBX
+/// updates); the sizes and digests are the manifest `bytes` and
+/// `sha256` values, so any manifest regeneration must update this enum
+/// in lockstep (the load test below guards the drift). Every variant
+/// exists so later slices can only load bytes whose size and SHA-256
+/// matched the pinned manifest values at load time — there is no path
+/// that hands a slice unverified bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Resource {
     /// Syslinux 4.07 VBR (`ldlinux.bss`), manifest id 400.
@@ -90,23 +100,53 @@ pub enum Resource {
     Syslinux604Core,
     /// Grub4DOS MBR (`grldr.mbr`), manifest id 450.
     Grub4DosMbr,
-    /// GRUB2's embedded `core.img` fallback, manifest id 451. Despite
-    /// the historical name it is not GRUB4DOS's `grldr`: Furus
-    /// downloads the GRUB4DOS loader (`grub4dos-0.4.6a/grldr`), so no
-    /// GRUB4DOS loader is bundled and nothing in this crate installs
-    /// this blob as `/grldr`.
+    /// GRUB2's embedded `core.img` fallback, manifest id 451 (GRUB
+    /// 2.16 per the S40 4.16 decompiled analysis; the blob is
+    /// LZMA-compressed with no readable version). Despite the historical
+    /// name it is not GRUB4DOS's `grldr`: Furus downloads the GRUB4DOS
+    /// loader (`grub4dos-0.4.6a/grldr`), so no GRUB4DOS loader is
+    /// bundled and nothing in this crate installs this blob as
+    /// `/grldr`.
     Grub2CoreImg,
     /// UEFI:NTFS shim image (`uefi-ntfs.img`), manifest id 502: a 1 MiB
     /// FAT12 container holding the NTFS EFI driver, written verbatim at
     /// the ESP offset (see [`uefi_ntfs`](self::uefi_ntfs)).
     UefiNtfsImage,
+    /// Windows Setup wrapper for x64 (`setup.exe`), manifest id 503:
+    /// written as data to the target drive only, never executed here.
+    SetupWrapperX64,
+    /// Windows Setup wrapper for ARM64 (`setup.exe`), manifest id 504:
+    /// written as data to the target drive only, never executed here.
+    SetupWrapperArm64,
+    /// uefi-md5sum EFI application, i386, manifest id 601.
+    UefiMd5sumI386,
+    /// uefi-md5sum EFI application, x86-64, manifest id 602.
+    UefiMd5sumX64,
+    /// uefi-md5sum EFI application, ARM Thumb-2, manifest id 603.
+    UefiMd5sumArm,
+    /// uefi-md5sum EFI application, ARM64, manifest id 604.
+    UefiMd5sumArm64,
+    /// uefi-md5sum EFI application, RISC-V 64, manifest id 606.
+    UefiMd5sumRiscv64,
+    /// uefi-md5sum EFI application, LoongArch 64, manifest id 607.
+    UefiMd5sumLoongarch64,
+    /// Microsoft UEFI DBX signed update for i386, manifest id 701:
+    /// an `EFI_VARIABLE_AUTHENTICATION_2` blob signed by "Microsoft
+    /// Corporation KEK 2K CA 2023".
+    DbxI386,
+    /// Microsoft UEFI DBX signed update for x86-64, manifest id 702.
+    DbxX64,
+    /// Microsoft UEFI DBX signed update for ARM Thumb-2, manifest id 703.
+    DbxArm,
+    /// Microsoft UEFI DBX signed update for ARM64, manifest id 704.
+    DbxArm64,
 }
 
 impl Resource {
     /// Every variant, so the tests below load each payload and no new
     /// variant can skip that coverage silently (a new variant must be
     /// added here to keep the file-name test exhaustive).
-    pub const ALL: [Resource; 7] = [
+    pub const ALL: [Resource; 19] = [
         Resource::Syslinux407Vbr,
         Resource::Syslinux407Core,
         Resource::Syslinux604Vbr,
@@ -114,6 +154,18 @@ impl Resource {
         Resource::Grub4DosMbr,
         Resource::Grub2CoreImg,
         Resource::UefiNtfsImage,
+        Resource::SetupWrapperX64,
+        Resource::SetupWrapperArm64,
+        Resource::UefiMd5sumI386,
+        Resource::UefiMd5sumX64,
+        Resource::UefiMd5sumArm,
+        Resource::UefiMd5sumArm64,
+        Resource::UefiMd5sumRiscv64,
+        Resource::UefiMd5sumLoongarch64,
+        Resource::DbxI386,
+        Resource::DbxX64,
+        Resource::DbxArm,
+        Resource::DbxArm64,
     ];
 
     /// Manifest resource id.
@@ -127,6 +179,18 @@ impl Resource {
             Self::Grub4DosMbr => 450,
             Self::Grub2CoreImg => 451,
             Self::UefiNtfsImage => 502,
+            Self::SetupWrapperX64 => 503,
+            Self::SetupWrapperArm64 => 504,
+            Self::UefiMd5sumI386 => 601,
+            Self::UefiMd5sumX64 => 602,
+            Self::UefiMd5sumArm => 603,
+            Self::UefiMd5sumArm64 => 604,
+            Self::UefiMd5sumRiscv64 => 606,
+            Self::UefiMd5sumLoongarch64 => 607,
+            Self::DbxI386 => 701,
+            Self::DbxX64 => 702,
+            Self::DbxArm => 703,
+            Self::DbxArm64 => 704,
         }
     }
 
@@ -141,6 +205,18 @@ impl Resource {
             Self::Grub4DosMbr => "RCDATA_450.bin",
             Self::Grub2CoreImg => "RCDATA_451.bin",
             Self::UefiNtfsImage => "RCDATA_502.bin",
+            Self::SetupWrapperX64 => "RCDATA_503.bin",
+            Self::SetupWrapperArm64 => "RCDATA_504.bin",
+            Self::UefiMd5sumI386 => "RCDATA_601.bin",
+            Self::UefiMd5sumX64 => "RCDATA_602.bin",
+            Self::UefiMd5sumArm => "RCDATA_603.bin",
+            Self::UefiMd5sumArm64 => "RCDATA_604.bin",
+            Self::UefiMd5sumRiscv64 => "RCDATA_606.bin",
+            Self::UefiMd5sumLoongarch64 => "RCDATA_607.bin",
+            Self::DbxI386 => "RCDATA_701.bin",
+            Self::DbxX64 => "RCDATA_702.bin",
+            Self::DbxArm => "RCDATA_703.bin",
+            Self::DbxArm64 => "RCDATA_704.bin",
         }
     }
 
@@ -153,8 +229,20 @@ impl Resource {
             Self::Syslinux604Vbr => 512,
             Self::Syslinux604Core => 68121,
             Self::Grub4DosMbr => 8192,
-            Self::Grub2CoreImg => 42742,
+            Self::Grub2CoreImg => 43_239,
             Self::UefiNtfsImage => 1_048_576,
+            Self::SetupWrapperX64 => 150_888,
+            Self::SetupWrapperArm64 => 150_376,
+            Self::UefiMd5sumI386 => 40_280,
+            Self::UefiMd5sumX64 => 40_536,
+            Self::UefiMd5sumArm => 27_232,
+            Self::UefiMd5sumArm64 => 50_704,
+            Self::UefiMd5sumRiscv64 => 38_656,
+            Self::UefiMd5sumLoongarch64 => 35_712,
+            Self::DbxI386 => 5_559,
+            Self::DbxX64 => 17_256,
+            Self::DbxArm => 4_071,
+            Self::DbxArm64 => 4_344,
         }
     }
 
@@ -176,11 +264,39 @@ impl Resource {
             }
             Self::Grub4DosMbr => "a2a8769371eb57c5e79b3cea4a911275af4743f10f420ed6d26e4eec5c865059",
             Self::Grub2CoreImg => {
-                "9a2c946704017fa8dc4e03a8a58d754d2d1607c2d2cd74f0e2920133f1192809"
+                "5f3ec6f568fc07e36f108463c2de0a8287e9650dd0bdd8b9879cb4faf0f13882"
             }
             Self::UefiNtfsImage => {
                 "72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e"
             }
+            Self::SetupWrapperX64 => {
+                "11df838dc69378187e1e1aaf32d34384157642d07096c6e49c1d0e7375634544"
+            }
+            Self::SetupWrapperArm64 => {
+                "14bd07f559513890a0f6565df3927392b4fe6b8e6fc3f5e832e9d69c8b7bb7eb"
+            }
+            Self::UefiMd5sumI386 => {
+                "089190606ad0e16b58b208aa262533c941f11a9a27a48fade672efcca3a720c1"
+            }
+            Self::UefiMd5sumX64 => {
+                "9b0b326ca3da0693fc99789f73e548c3dc69a2cd654bd7abcd1a92ba900878cc"
+            }
+            Self::UefiMd5sumArm => {
+                "10eadb8e80f446ebd62568f9275d6a328cfdc399ef8b2ee71857c3d2f7134f28"
+            }
+            Self::UefiMd5sumArm64 => {
+                "799b64e8d32cbe5829b2f81c96a1a4936935da31df7ce70c0e6ae68ffdaf23bd"
+            }
+            Self::UefiMd5sumRiscv64 => {
+                "3e53e975fad71c7e30ac35bfc83ba5b31fad7e6d9deaaee14f77dab820ed2c7a"
+            }
+            Self::UefiMd5sumLoongarch64 => {
+                "0085afb9ca64ac5f922b21d541344b3ff140e13acf596041ff6ce7b7d71c229e"
+            }
+            Self::DbxI386 => "a5157d1af1d1a5ce0f105f52dccc66249a8fdb2e09297316c200e376abc7e5b4",
+            Self::DbxX64 => "524c796ade42db0048b656f6cf3863832174ae7f58cad6986d1ccae1e3d3ecd1",
+            Self::DbxArm => "a8e538f81ff9d1bf3ae57e78ff71657719c2d4a71e2cf6756c6cd3d91deafb6e",
+            Self::DbxArm64 => "a9469ad3f349e0904212626f1badbb826c1a8944dd8341af57df544e8a2cad57",
         }
     }
 
@@ -195,6 +311,18 @@ impl Resource {
             Self::Grub4DosMbr => "Grub4DOS MBR",
             Self::Grub2CoreImg => "GRUB2 core.img",
             Self::UefiNtfsImage => "UEFI:NTFS image",
+            Self::SetupWrapperX64 => "Windows Setup wrapper (x64)",
+            Self::SetupWrapperArm64 => "Windows Setup wrapper (ARM64)",
+            Self::UefiMd5sumI386 => "uefi-md5sum (i386)",
+            Self::UefiMd5sumX64 => "uefi-md5sum (x86-64)",
+            Self::UefiMd5sumArm => "uefi-md5sum (ARM)",
+            Self::UefiMd5sumArm64 => "uefi-md5sum (ARM64)",
+            Self::UefiMd5sumRiscv64 => "uefi-md5sum (RISC-V 64)",
+            Self::UefiMd5sumLoongarch64 => "uefi-md5sum (LoongArch 64)",
+            Self::DbxI386 => "Microsoft DBX update (i386)",
+            Self::DbxX64 => "Microsoft DBX update (x86-64)",
+            Self::DbxArm => "Microsoft DBX update (ARM)",
+            Self::DbxArm64 => "Microsoft DBX update (ARM64)",
         }
     }
 }
@@ -222,7 +350,7 @@ impl Payload {
         self.bytes.len()
     }
 
-    /// Whether the payload holds no bytes (never true for the seven pinned
+    /// Whether the payload holds no bytes (never true for the pinned
     /// resources — every size is non-zero — but the [`len`](Self::len)
     /// companion keeps the API unsurprising).
     #[must_use]
@@ -330,7 +458,7 @@ mod tests {
     fn every_resource_loads_with_pinned_size_and_digest() {
         // The anti-drift guard: the file names, sizes and digests above
         // come from `assets/manifest.json`, so a manifest regeneration
-        // that changes any of the seven payloads fails here until the
+        // that changes any of the pinned payloads fails here until the
         // enum is updated in lockstep.
         for resource in Resource::ALL {
             let payload = load_from(&resources_dir(), resource).expect("the pinned payload loads");
@@ -371,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn file_names_are_exactly_the_seven_pinned_names() {
+    fn file_names_are_exactly_the_nineteen_pinned_names() {
         // One assertion over every variant, so a future variant that is
         // added to `ALL` without a real payload file cannot slip past
         // the load test above (it would fail there on a missing file).
@@ -386,20 +514,35 @@ mod tests {
                 "RCDATA_450.bin",
                 "RCDATA_451.bin",
                 "RCDATA_502.bin",
+                "RCDATA_503.bin",
+                "RCDATA_504.bin",
+                "RCDATA_601.bin",
+                "RCDATA_602.bin",
+                "RCDATA_603.bin",
+                "RCDATA_604.bin",
+                "RCDATA_606.bin",
+                "RCDATA_607.bin",
+                "RCDATA_701.bin",
+                "RCDATA_702.bin",
+                "RCDATA_703.bin",
+                "RCDATA_704.bin",
             ],
-            "the seven pinned file names"
+            "the nineteen pinned file names"
         );
     }
 
     #[test]
-    fn resource_ids_are_the_seven_manifest_ids() {
+    fn resource_ids_are_the_nineteen_manifest_ids() {
         // Sibling to the file-name guard: the numeric ids ride the same
         // manifest entries, so they pin in lockstep too.
         let ids: Vec<u16> = Resource::ALL.iter().map(|r| r.id()).collect();
         assert_eq!(
             ids,
-            [400, 401, 402, 403, 450, 451, 502],
-            "the seven manifest resource ids"
+            [
+                400, 401, 402, 403, 450, 451, 502, 503, 504, 601, 602, 603, 604, 606, 607, 701,
+                702, 703, 704
+            ],
+            "the nineteen manifest resource ids"
         );
     }
 

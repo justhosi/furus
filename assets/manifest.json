@@ -1,13 +1,13 @@
 {
   "meta": {
-    "description": "Asset manifest for every embedded resource extracted from Rufus 4.15.2396 (86 payloads).",
-    "source_binary": "rufus-4.15.exe (4.15.2396)",
+    "description": "Asset manifest for every embedded resource extracted from Rufus 4.16.2445 (86 payloads). S00 extracted 4.15.2396; slice S40-1 refreshed the 8 payloads that differ in 4.16.2445 (451, 500, 701-704, DIALOG 101, VERSION 1) and re-pinned their sizes/digests.",
+    "source_binary": "rufus-4.16.exe (4.16.2445)",
     "extraction": "PE .rsrc leaf (type/name/language) dump verified with REA inspect_pe_resources, 86 resources / 178 entries, coverage complete",
     "generated_by": "slice S00",
     "resource_count": 86,
     "unique_key": "(type, id): Windows resource names repeat the same numeric id across different resource types (ICON 1, VERSION 1 and MANIFEST 1 all have id \"1\"), so consumers must key on the (type, id) pair; `file` is unique in this manifest and can be used as the sole key.",
     "ordering": "entries are grouped by resource type in this documented order: ICON (RT_ICON), GRPICON (RT_GROUP_ICON), DIALOG (RT_DIALOG), VERSION (RT_VERSION), MANIFEST (RT_MANIFEST), RCDATA (RT_RCDATA); within each group ascending numeric id, ties broken by file name (no ties today). Regenerate in exactly this order so a future regeneration diffs cleanly against this file.",
-    "caveat": "Resource names for FreeDOS utilities (300-326) and certificate bundles (701-704) are content-based inferences from static analysis; re-verify in S20/S23."
+    "caveat": "Resource names for FreeDOS utilities (300-326) are content-based inferences from static analysis; re-verify in S20/S23. RCDATA 701-704 are verified DBX updates (EFI_VARIABLE_AUTHENTICATION_2, resource id = 700 + arch index: 701 i386, 702 x86-64, 703 ARM Thumb-2, 704 ARM64) from the decompiled 4.16 code."
   },
   "resources": [
     {
@@ -79,13 +79,13 @@
     {
       "id": "101",
       "type": "RT_DIALOG",
-      "name": "Main window dialog (Rufus 4.15.2396)",
+      "name": "Main window dialog (Rufus 4.16.2445)",
       "file": "DIALOG_101.bin",
       "bytes": 2286,
-      "sha256": "66cca7f374392afb997bd9dd6f2263c659420101b8e12fde9b2841a58430b741",
-      "source": "rufus-4.15.exe via REA extraction",
+      "sha256": "2ea54522f480a493f80e3d0ca607f5731cda12260bfbe578189320a836bdc06c",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "GPL-3.0-or-later",
-      "notes": "DLGTEMPLATEEX template; title/contents per example/ANALYSIS.md section 4."
+      "notes": "DLGTEMPLATEEX template; same size as the 4.15.2396 template, differing only in the embedded title string (Rufus 4.16.2445)."
     },
     {
       "id": "102",
@@ -189,13 +189,13 @@
     {
       "id": "1",
       "type": "RT_VERSION",
-      "name": "VS_VERSION_INFO block (Rufus 4.15.2396, Akeo Consulting)",
+      "name": "VS_VERSION_INFO block (Rufus 4.16.2445, Akeo Consulting)",
       "file": "VERSION_1.bin",
       "bytes": 892,
-      "sha256": "2437ee44c1aa859dc1a374ce83b1ecc5e0639ce977b321b659fdc1378aa9ad94",
-      "source": "rufus-4.15.exe via REA extraction",
+      "sha256": "e3518cb5924b8365b69687b1a91a34a1305f18fffbc1828eb3caf9afb8115a29",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "GPL-3.0-or-later",
-      "notes": "VS_VERSION_INFO: Rufus 4.15.2396, (c) 2011-2026 Pete Batard (GPL v3), Akeo Consulting."
+      "notes": "VS_VERSION_INFO: Rufus 4.16.2445, (c) 2011-2026 Pete Batard (GPL v3), Akeo Consulting; same size as 4.15.2396, differing only in the version string."
     },
     {
       "id": "1",
@@ -772,13 +772,13 @@
     {
       "id": "451",
       "type": "RT_RCDATA",
-      "name": "Grub4DOS grldr",
+      "name": "GRUB2 core.img (GRUB 2.16)",
       "file": "RCDATA_451.bin",
-      "bytes": 42742,
-      "sha256": "9a2c946704017fa8dc4e03a8a58d754d2d1607c2d2cd74f0e2920133f1192809",
-      "source": "rufus-4.15.exe via REA extraction",
-      "licence": "GPL-2.0-or-later",
-      "notes": "Grub4DOS bootloader payload; loaded by Rufus for legacy boot of UEFI-only media."
+      "bytes": 43239,
+      "sha256": "5f3ec6f568fc07e36f108463c2de0a8287e9650dd0bdd8b9879cb4faf0f13882",
+      "source": "rufus-4.16.exe via REA extraction",
+      "licence": "GPL-3.0-or-later",
+      "notes": "GRUB2's embedded BIOS `core.img` fallback (GRUB 2.16 per the S40 4.16-parity analysis; the blob is LZMA-compressed so the version string is not readable from the file alone); never a GRUB4DOS loader - Furus downloads the GRUB4DOS `grldr` and bundles none."
     },
     {
       "id": "452",
@@ -794,13 +794,13 @@
     {
       "id": "500",
       "type": "RT_RCDATA",
-      "name": "rufus.loc translation database (pollock v1.0, v4.14)",
+      "name": "rufus.loc translation database (Rufus 4.16, pollock v1.0 header)",
       "file": "RCDATA_500.bin",
-      "bytes": 1357987,
-      "sha256": "ffeef3ab9f2369105021fdf3220f013f51e9f832fe3cf2598b096432e67e2d6c",
-      "source": "rufus-4.15.exe via REA extraction",
+      "bytes": 1358485,
+      "sha256": "a040a6ab6de3a1601e374416bbf2862088f7b05a8d4f3cd0d702ae7137da4adb",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "GPL-3.0-or-later",
-      "notes": "Embeds all shipped translations; treated as a Rufus GPLv3 asset (decisions A6/A11)."
+      "notes": "Embeds all shipped translations; the 4.16.2445 payload differs from 4.15.2396 only in the it-IT and nb-NO entries (the embedded pollock v1.0 / v4.14 header markers are unchanged upstream). Treated as a Rufus GPLv3 asset (decisions A6/A11)."
     },
     {
       "id": "501",
@@ -915,46 +915,46 @@
     {
       "id": "701",
       "type": "RT_RCDATA",
-      "name": "Microsoft UEFI KEK/DB signed certificate bundle (bundle 1 of 4)",
+      "name": "Microsoft UEFI DBX signed update, i386 (EFI_VARIABLE_AUTHENTICATION_2)",
       "file": "RCDATA_701.bin",
-      "bytes": 5477,
-      "sha256": "dfe6c4eef0473c8972c0c88dfeb723867cebdef081b8a1cf34289f885293a9cb",
-      "source": "rufus-4.15.exe via REA extraction",
+      "bytes": 5559,
+      "sha256": "a5157d1af1d1a5ce0f105f52dccc66249a8fdb2e09297316c200e376abc7e5b4",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "NOASSERTION",
-      "notes": "Publicly distributed signed Microsoft X.509 certificate data (KEK/DB, date pairs 2024-08-22 / 2025-05-15) used by the offline Secure Boot analysis; redistributed as data, not as licensed code. Content-based identification - re-verify in S23."
+      "notes": "Microsoft UEFI DBX signed update (EFI_VARIABLE_AUTHENTICATION_2, signed by Microsoft Corporation KEK 2K CA 2023), i386 (PE machine 0x14c) per the decompiled 4.16 resource-id mapping (id = 700 + arch index). Redistributed as publicly published Secure Boot data, not as licensed code."
     },
     {
       "id": "702",
       "type": "RT_RCDATA",
-      "name": "Microsoft UEFI KEK/DB signed certificate bundle (bundle 2 of 4)",
+      "name": "Microsoft UEFI DBX signed update, x86-64 (EFI_VARIABLE_AUTHENTICATION_2)",
       "file": "RCDATA_702.bin",
-      "bytes": 24053,
-      "sha256": "74df077175dca7ff8bcd27ce8285656e38097803f803e2d124467273699e4b17",
-      "source": "rufus-4.15.exe via REA extraction",
+      "bytes": 17256,
+      "sha256": "524c796ade42db0048b656f6cf3863832174ae7f58cad6986d1ccae1e3d3ecd1",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "NOASSERTION",
-      "notes": "Publicly distributed signed Microsoft X.509 certificate data (KEK/DB, date pairs 2024-08-22 / 2025-05-15) used by the offline Secure Boot analysis; redistributed as data, not as licensed code. Content-based identification - re-verify in S23."
+      "notes": "Microsoft UEFI DBX signed update (EFI_VARIABLE_AUTHENTICATION_2, signed by Microsoft Corporation KEK 2K CA 2023), x86-64 (PE machine 0x8664) per the decompiled 4.16 resource-id mapping (id = 700 + arch index). Redistributed as publicly published Secure Boot data, not as licensed code."
     },
     {
       "id": "703",
       "type": "RT_RCDATA",
-      "name": "Microsoft UEFI KEK/DB signed certificate bundle (bundle 3 of 4)",
+      "name": "Microsoft UEFI DBX signed update, ARM Thumb-2 (EFI_VARIABLE_AUTHENTICATION_2)",
       "file": "RCDATA_703.bin",
-      "bytes": 8645,
-      "sha256": "84adfda4e9fe145f06154186760c92545b308f02bbc8231d52ef2b8061abae2f",
-      "source": "rufus-4.15.exe via REA extraction",
+      "bytes": 4071,
+      "sha256": "a8e538f81ff9d1bf3ae57e78ff71657719c2d4a71e2cf6756c6cd3d91deafb6e",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "NOASSERTION",
-      "notes": "Publicly distributed signed Microsoft X.509 certificate data (KEK/DB, date pairs 2024-08-22 / 2025-05-15) used by the offline Secure Boot analysis; redistributed as data, not as licensed code. Content-based identification - re-verify in S23."
+      "notes": "Microsoft UEFI DBX signed update (EFI_VARIABLE_AUTHENTICATION_2, signed by Microsoft Corporation KEK 2K CA 2023), ARM Thumb-2 (PE machine 0x1c0) per the decompiled 4.16 resource-id mapping (id = 700 + arch index). Redistributed as publicly published Secure Boot data, not as licensed code."
     },
     {
       "id": "704",
       "type": "RT_RCDATA",
-      "name": "Microsoft UEFI KEK/DB signed certificate bundle (bundle 4 of 4)",
+      "name": "Microsoft UEFI DBX signed update, ARM64 (EFI_VARIABLE_AUTHENTICATION_2)",
       "file": "RCDATA_704.bin",
-      "bytes": 4613,
-      "sha256": "ec68522271e9ac6c936c8731ce0d74417f8ed39296e85ab0e5801af195459214",
-      "source": "rufus-4.15.exe via REA extraction",
+      "bytes": 4344,
+      "sha256": "a9469ad3f349e0904212626f1badbb826c1a8944dd8341af57df544e8a2cad57",
+      "source": "rufus-4.16.exe via REA extraction",
       "licence": "NOASSERTION",
-      "notes": "Publicly distributed signed Microsoft X.509 certificate data (KEK/DB, date pairs 2024-08-22 / 2025-05-15) used by the offline Secure Boot analysis; redistributed as data, not as licensed code. Content-based identification - re-verify in S23."
+      "notes": "Microsoft UEFI DBX signed update (EFI_VARIABLE_AUTHENTICATION_2, signed by Microsoft Corporation KEK 2K CA 2023), ARM64 (PE machine 0xaa64) per the decompiled 4.16 resource-id mapping (id = 700 + arch index). Redistributed as publicly published Secure Boot data, not as licensed code."
     }
   ]
 }
