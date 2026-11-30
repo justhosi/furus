@@ -50,6 +50,12 @@ export component MainWindow inherits Window {
     // S40 part b: Rufus 4.16's runtime media validation (the toggle is
     // a per-run choice; Rust owns the seed and the plan value).
     in-out property <bool> runtime-validation-checked;
+    // Slice 7a: read-back verification (a per-run choice seeded from
+    // the config) and the Linux persistence partition, which is
+    // additionally gated by the image's reported persistence support.
+    in-out property <bool> verify-checked;
+    in-out property <bool> persistence-checked;
+    in property <bool> persistence-available: false;
     in-out property <bool> bad-blocks-checked;
     in property <[string]> passes-model;
     in-out property <string> passes-current;
@@ -142,6 +148,10 @@ export component MainWindow inherits Window {
     // S40 part b: the runtime-validation checkbox routes through Rust
     // like every other toggle.
     callback runtime-validation-toggled();
+    // Slice 7a: same for the verify and persistence checkboxes; Rust
+    // gates persistence by the image's reported support.
+    callback verify-toggled();
+    callback persistence-toggled();
     callback bad-blocks-toggled();
     callback passes-selected(string);
     callback start-clicked();
@@ -374,6 +384,22 @@ export component MainWindow inherits Window {
                 checked <=> root.runtime-validation-checked;
                 enabled: root.form-enabled;
                 toggled => { root.runtime-validation-toggled(); }
+            }
+            // Slice 7a: read-back verification and the Linux persistence
+            // partition. English literals like the runtime-validation row
+            // above; no i18n msgid was minted for them. Persistence is
+            // additionally gated by the analysed image's persistence mode.
+            CheckBox {
+                text: "Read-back verification";
+                checked <=> root.verify-checked;
+                enabled: root.form-enabled;
+                toggled => { root.verify-toggled(); }
+            }
+            CheckBox {
+                text: "Linux persistence";
+                checked <=> root.persistence-checked;
+                enabled: root.form-enabled && root.persistence-available;
+                toggled => { root.persistence-toggled(); }
             }
             HorizontalLayout {
                 spacing: 8px;

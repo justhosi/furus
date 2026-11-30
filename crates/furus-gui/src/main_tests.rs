@@ -81,6 +81,33 @@ impl Drop for RuntimeValidationPrefs {
     }
 }
 
+/// Slice 7a: a config file with `[advanced] verify = true`, loaded
+/// through the normal `GuiPrefs::load` path (temp file, removed
+/// afterwards).
+struct VerifyPrefs(std::path::PathBuf);
+
+impl VerifyPrefs {
+    fn enabled() -> Self {
+        let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "furus-gui-slice7a-config-{}-{serial}.toml",
+            std::process::id()
+        ));
+        fs::write(&path, "[advanced]\nverify = true\n").expect("seed config file");
+        Self(path)
+    }
+
+    fn load(&self) -> GuiPrefs {
+        GuiPrefs::load(&self.0).expect("load config").0
+    }
+}
+
+impl Drop for VerifyPrefs {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn progress_event(step: usize, op: &str, done: u64, total: Option<u64>) -> Event {
     Event::Progress(Progress::new("s-1", step, op, done, total))
 }
@@ -599,7 +626,7 @@ fn confirmation_facts_include_every_destructive_warning() {
         size_bytes: 32_010_928_128,
         mount_summary: "mounted at /media/usb".to_string(),
     };
-    let text = confirmation_facts(&facts, None);
+    let text = confirmation_facts(&facts, None, None);
     for needle in [
         "Test Stick",
         "/dev/sdz",
@@ -624,13 +651,40 @@ fn confirmation_facts_show_windows_options_only_when_present() {
     };
 
     assert!(
-        !confirmation_facts(&facts, None).contains("Windows options:"),
+        !confirmation_facts(&facts, None, None).contains("Windows options:"),
         "a non-Windows plan keeps the original confirmation text"
     );
-    let text = confirmation_facts(&facts, Some("bypass-tpm, disable-bitlocker"));
+    let text = confirmation_facts(&facts, Some("bypass-tpm, disable-bitlocker"), None);
     assert!(
         text.contains("Windows options: bypass-tpm, disable-bitlocker\n"),
         "the chosen tweaks must be visible before the destructive write: {text}"
+    );
+    assert!(
+        text.contains("DESTROY"),
+        "the original warning stays present"
+    );
+}
+
+/// Slice 7a: the format toggles ride into the confirmation as one extra
+/// line, only when at least one is enabled.
+#[test]
+fn confirmation_facts_show_format_options_only_when_present() {
+    let facts = DeviceFacts {
+        model: None,
+        path: "/dev/sdz".to_string(),
+        serial: None,
+        size_bytes: 32_010_928_128,
+        mount_summary: "not mounted".to_string(),
+    };
+
+    assert!(
+        !confirmation_facts(&facts, None, None).contains("Format options:"),
+        "a stock plan keeps the original confirmation text"
+    );
+    let text = confirmation_facts(&facts, None, Some("verify, persistence"));
+    assert!(
+        text.contains("Format options: verify, persistence\n"),
+        "the enabled toggles must be visible before the destructive write: {text}"
     );
     assert!(
         text.contains("DESTROY"),
@@ -648,7 +702,7 @@ fn confirmation_facts_note_only_actual_mounts() {
             size_bytes: 32_010_928_128,
             mount_summary: mount_summary.to_string(),
         };
-        let text = confirmation_facts(&facts, None);
+        let text = confirmation_facts(&facts, None, None);
         assert!(
             text.contains(&format!("Existing mounts: {mount_summary}\n")),
             "the state is printed unchanged: {text}"
@@ -928,6 +982,69 @@ fn runtime_validation_toggle_reaches_the_plan_and_off_keeps_the_key_absent() {
     assert!(
         !text.contains("runtime_validation"),
         "the off plan keeps the pre-S40 bytes: {text}"
+    );
+}
+
+/// Slice 7a: the `[advanced] verify = true` config seed reaches the GUI's
+/// headless state through the normal startup constructor, like the
+/// runtime-validation seed; no persistence key exists in the config, so
+/// that checkbox always starts off.
+#[test]
+fn config_seeds_verify_into_the_session_state_and_persistence_starts_off() {
+    let config = VerifyPrefs::enabled();
+    let session = Session::with_prefs(
+        Discovery {
+            devices: Vec::new(),
+            warning: None,
+        },
+        Arc::new(LocaleCatalog::embedded(None)),
+        config.load(),
+    );
+    assert!(session.state.verify, "the config seed reaches the state");
+    assert!(
+        !session.state.persistence,
+        "no config key backs persistence: it always starts off"
+    );
+
+    // The default config leaves verify off as well.
+    let session = Session::with_prefs(
+        Discovery {
+            devices: Vec::new(),
+            warning: None,
+        },
+        Arc::new(LocaleCatalog::embedded(None)),
+        GuiPrefs::defaults(furus_core::paths::default_config_path()),
+    );
+    assert!(!session.state.verify);
+    assert!(!session.state.persistence);
+}
+
+/// Slice 7a: toggling read-back verification reaches the sealed plan
+/// (`options.verify` is a required proto field, so the key serialises in
+/// both states); persistence reaches the plan only when the analysed
+/// report declares a persistence mode — a raw image's report does not,
+/// so the plan value stays `false` whatever the state field said.
+#[test]
+fn verify_reaches_the_plan_and_persistence_is_gated_by_the_report() {
+    let (mut gui, _image) = planned_gui();
+    assert!(!gui.verify);
+    assert!(!gui.persistence);
+    let plan = gui.build_plan().expect("the default plan");
+    assert!(!plan.options.verify);
+    assert!(!plan.options.persistence);
+    let text = serde_json::to_string(&plan).expect("the plan serialises");
+    assert!(
+        text.contains(r#""verify":false"#) && text.contains(r#""persistence":false"#),
+        "both keys are required fields and serialise their defaults: {text}"
+    );
+
+    gui.verify = true;
+    gui.persistence = true;
+    let plan = gui.build_plan().expect("the toggled plan");
+    assert!(plan.options.verify);
+    assert!(
+        !plan.options.persistence,
+        "the raw image's report fills no persistence mode: the plan value is forced false"
     );
 }
 

@@ -613,8 +613,14 @@ fn outcome_text(outcome: &Outcome) -> String {
 ///
 /// `windows_options` is `GuiState::windows_options_summary()` when a Windows
 /// image with S37 tweaks is selected; it adds one extra line so the user can
-/// see what the WUE form will apply before CONFIRM AND WRITE.
-fn confirmation_facts(facts: &DeviceFacts, windows_options: Option<&str>) -> String {
+/// see what the WUE form will apply before CONFIRM AND WRITE. `format_options`
+/// is `GuiState::format_options_summary()` (slice 7a) when read-back
+/// verification or Linux persistence is enabled; same shape, one extra line.
+fn confirmation_facts(
+    facts: &DeviceFacts,
+    windows_options: Option<&str>,
+    format_options: Option<&str>,
+) -> String {
     // The helper's fast validation will unmount an ordinary mount before
     // writing, so say so in the destructive confirmation. The other two
     // mount states are display facts only and stay untouched.
@@ -643,6 +649,11 @@ fn confirmation_facts(facts: &DeviceFacts, windows_options: Option<&str>) -> Str
         && !options.is_empty()
     {
         text.push_str(&format!("\nWindows options: {options}\n"));
+    }
+    if let Some(options) = format_options
+        && !options.is_empty()
+    {
+        text.push_str(&format!("\nFormat options: {options}\n"));
     }
     text
 }
@@ -1021,6 +1032,10 @@ impl Session {
         // choice: nothing here is written back by the GUI.
         session.state.runtime_validation =
             session.prefs.config().advanced.enable_runtime_validation;
+        // Slice 7a: the read-back-verification checkbox starts from the
+        // same `[advanced]` table (`verify`). No persistence key exists
+        // in the config, so the persistence checkbox always starts off.
+        session.state.verify = session.prefs.config().advanced.verify;
         session
     }
 
@@ -1388,6 +1403,13 @@ fn render(session: &Session, ui: &MainWindow) {
     // S40 part b: the runtime-validation checkbox mirrors the state
     // field; the callback copies it back (no persistence).
     ui.set_runtime_validation_checked(state.runtime_validation);
+    // Slice 7a: verify mirrors the state field the same way. The
+    // persistence checkbox mirrors the state field gated by the image's
+    // reported support: an unsupported image renders the control
+    // unchecked and disabled, and the plan value stays `false`.
+    ui.set_verify_checked(state.verify);
+    ui.set_persistence_available(state.persistence_available());
+    ui.set_persistence_checked(state.persistence_available() && state.persistence);
 
     let bad_blocks = state.bad_blocks_passes > 0;
     ui.set_bad_blocks_checked(bad_blocks);
@@ -1408,11 +1430,16 @@ fn render(session: &Session, ui: &MainWindow) {
     let confirming = matches!(session.run.state(), RunState::Confirming);
     ui.set_confirm_visible(confirming);
     if confirming {
-        ui.set_confirm_facts(SharedString::from(
-            session.run.device().map_or_else(String::new, |facts| {
-                confirmation_facts(facts, state.windows_options_summary().as_deref())
-            }),
-        ));
+        ui.set_confirm_facts(SharedString::from(session.run.device().map_or_else(
+            String::new,
+            |facts| {
+                confirmation_facts(
+                    facts,
+                    state.windows_options_summary().as_deref(),
+                    state.format_options_summary().as_deref(),
+                )
+            },
+        )));
     }
 
     ui.set_progress_value(run_view.progress);
@@ -1827,6 +1854,36 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = session.borrow_mut();
                 guard.state.runtime_validation = ui.get_runtime_validation_checked();
+                guard.note = None;
+                drop(guard);
+                render(&session.borrow(), &ui);
+            }
+        });
+    }
+    {
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_verify_toggled(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = session.borrow_mut();
+                guard.state.verify = ui.get_verify_checked();
+                guard.note = None;
+                drop(guard);
+                render(&session.borrow(), &ui);
+            }
+        });
+    }
+    {
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_persistence_toggled(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = session.borrow_mut();
+                // The checkbox is disabled for an image without a
+                // persistence mode; the gate is repeated here so a stale
+                // selection can never survive a toggle either.
+                let available = guard.state.persistence_available();
+                guard.state.persistence = ui.get_persistence_checked() && available;
                 guard.note = None;
                 drop(guard);
                 render(&session.borrow(), &ui);

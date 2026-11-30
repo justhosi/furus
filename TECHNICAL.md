@@ -4965,3 +4965,100 @@ version/checksum validation (documented deliberate scope in
 `udf/tag.rs:50-54`), path tables (still unparsed), and
 `IsoReader::open`'s tolerated root-read failure. No public API
 changes; the walk caps reuse `report::MAX_ENTRIES`.
+
+
+### slice 7/9 part a: read-back verification and persistence
+
+The GUI previously hardcoded `verify: false` and `persistence: false`
+in `build_plan_inner` even though `planner::Options` and the sealed
+plan's proto (both required fields, always serialised) have carried
+them since before S40 — the CLI has had `--verify` and
+`--persistence` all along. Slice 7a gives the GUI its own advanced
+checkboxes for the two toggles and routes them into the same plan
+values, without touching the proto, the planner or the CLI.
+
+- **`GuiState` fields** (`crates/furus-gui/src/state.rs`) — added
+  `pub verify: bool` (read-back verification, `--verify`) and
+  `pub persistence: bool` (the Linux persistence partition,
+  `--persistence`), both defaulting to `false`. `verify` is seeded
+  once at session start from `Config.advanced.verify`
+  (`crates/furus-core/src/config.rs`, the `[advanced]` table key that
+  already existed for the CLI) inside `Session::with_prefs`, exactly
+  mirroring the S40 part b `enable_runtime_validation` seed; the GUI
+  never writes the choice back. `persistence` has **no config key**
+  (no such preference exists in `AdvancedConfig`), so it always
+  starts off and is a pure per-run choice — deliberately not invented.
+  `build_plan_inner` now passes `verify: self.verify` and
+  `persistence: self.persistence && self.persistence_available()`.
+- **Persistence gated by the image report** — the analysed image
+  supports persistence only when `ImageReport.persistence` (the
+  persistence-mode label, slice 4/6) is `Some`. The new
+  `GuiState::persistence_available()` exposes that fact; the plan
+  value is forced `false` whenever the report fills nothing, whatever
+  the state field said, and the checkbox renders unchecked and
+  disabled for such an image (`enabled:
+  root.form-enabled && root.persistence-available` in the `.slint`
+  file, with the same gate repeated in the `on_persistence_toggled`
+  handler). This is the only GUI-side gate: the planner's own layout
+  refusals (persistence needs a single data partition, no
+  freedos/kolibri/msdos bootloader) stay surfaced at plan time like
+  every other refusal rather than duplicated as checkbox rules.
+  Re-analysis resets the selection — `self.persistence = false` was
+  added to **both** analysis entry points, `begin_image_analysis`
+  (the pending state while the worker runs) and `apply_image_metadata`
+  (the fresh facts) — matching how `wim_image_index` is reset, so no
+  stale choice can survive onto a new image. `verify` is not
+  image-dependent and is deliberately not reset by re-analysis.
+- **UI** (`crates/furus-gui/ui/main.slint`) — two new checkboxes in
+  the advanced format-options section, below the runtime-validation
+  row: "Read-back verification" and "Linux persistence", with
+  `verify-checked`/`persistence-checked` (in-out) and
+  `persistence-available` (in) properties plus
+  `verify-toggled()`/`persistence-toggled()` callbacks. English
+  literals like the runtime-validation row (no i18n msgid was minted
+  for it); no colours were added — every control keeps the toolkit
+  default styling, per the repo's `Palette.*`-only colour rule.
+  Rust owns the truth: `render` mirrors
+  `set_persistence_checked(state.persistence_available() &&
+  state.persistence)` so a stale `true` can never display on an
+  unsupported image.
+- **Confirmation summary** (`crates/furus-gui/src/main.rs`) — the
+  destructive-confirm dialog already renders a Windows-tweaks line
+  (`confirmation_facts`'s `windows_options`); slice 7a appends the
+  enabled toggles through the same mechanism instead of a new panel:
+  `GuiState::format_options_summary()` returns `None` when both are
+  off (and omits `persistence` when the image does not support it),
+  uses the CLI's `options:` labels (`verify`, `persistence` —
+  `crates/furus-cli/src/output.rs`), and `confirmation_facts` gained
+  a third parameter printing one extra `Format options: …` line.
+- **Tests** (all headless; no live click-through) —
+  `state::tests::verify_toggle_reaches_the_plan_and_defaults_to_false`
+  (default keeps `"verify":false` in the serialised plan; the toggle
+  flips it, asserting the required field's value either way),
+  `state::tests::persistence_rides_into_the_plan_only_when_the_image_supports_it`
+  (a report with `persistence: Some("persistence")` plans
+  `options.persistence == true` and stamps the two-partition
+  `Layout::Persistence` mkpart; a report without the label forces
+  `options.persistence == false` with the state field still set;
+  re-analysis resets the selection),
+  `state::tests::format_options_summary_lists_only_the_enabled_toggles`,
+  `main_tests::config_seeds_verify_into_the_session_state_and_persistence_starts_off`
+  (a temp `[advanced] verify = true` config seeds the state through
+  `Session::with_prefs`; defaults leave both off),
+  `main_tests::verify_reaches_the_plan_and_persistence_is_gated_by_the_report`
+  (planned raw-image fixture: both keys serialise `false` by default
+  as required fields; verify rides in when toggled, persistence is
+  forced off because the raw report fills no mode),
+  `main_tests::confirmation_facts_show_format_options_only_when_present`
+  (the new line appears only when a toggle is enabled), and the three
+  pre-existing `confirmation_facts` tests updated for the third
+  parameter. The offscreen render smoke (`tests/render_smoke.rs`)
+  still compiles and renders the window with the new controls wired
+  but unexercised.
+- **Limitation** — the checkbox enable/disable and toggle behaviour is
+  verified headlessly (`GuiState` + `render` mirroring + handler
+  gates) and the offscreen render smoke only proves the window still
+  builds and paints; no interactive click-through of the new
+  checkboxes was performed (no Wayland display budget in this
+  environment). The planner-side persistence semantics (256 MiB ext4
+  tail, layout refusals) are S12/slice-1 work and unchanged here.

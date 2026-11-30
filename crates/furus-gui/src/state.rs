@@ -110,6 +110,19 @@ pub struct GuiState {
     /// b), toggled by the advanced-section checkbox, never persisted
     /// back by the GUI: the checkbox is a per-run choice.
     pub runtime_validation: bool,
+    /// Read-back verification (`--verify`): re-read the written blocks
+    /// after the write. Seeded once at session start from
+    /// `Config.advanced.verify` (slice 7a), toggled by the
+    /// advanced-section checkbox, never persisted back by the GUI.
+    pub verify: bool,
+    /// Linux persistence partition (`--persistence`): a 256 MiB ext4
+    /// tail for live media. Only meaningful for an image whose report
+    /// fills `persistence` (the analysed persistence-mode label), so
+    /// the plan value is gated by [`GuiState::persistence_available`]
+    /// and a fresh analysis resets the selection with the rest of the
+    /// image-dependent form. No config key backs it (slice 7a), so the
+    /// checkbox always starts off.
+    pub persistence: bool,
     pub bad_blocks_passes: u8,
     /// Copy an ISO tree rather than writing its sectors.
     pub iso_mode: bool,
@@ -185,6 +198,10 @@ impl GuiState {
         // The edition list of the previous image can never match the
         // next one; drop the selection with the rest of the form.
         self.wim_image_index = None;
+        // Slice 7a: the persistence choice belongs to the previous
+        // image's report; whether the next image supports persistence
+        // is decided by its own facts.
+        self.persistence = false;
         self.status = format!("Analyzing image '{}'…", path.display());
     }
 
@@ -244,6 +261,9 @@ impl GuiState {
         // A fresh report carries a fresh edition list: the selection from
         // the previous image can never describe these editions.
         self.wim_image_index = None;
+        // Slice 7a: same reset for the persistence choice — the new
+        // report alone decides whether persistence is offered again.
+        self.persistence = false;
         self.status = status;
         self.last_error = None;
     }
@@ -342,6 +362,18 @@ impl GuiState {
         self.image.as_ref().is_some_and(|image| image.is_windows)
     }
 
+    /// Whether the analysed image supports Linux persistence: the
+    /// report's persistence-mode label (`ImageReport.persistence`) is
+    /// filled. Slice 7a: this is the only gate on the persistence
+    /// checkbox — the planner's own layout refusals are surfaced at
+    /// plan time like every other refusal.
+    #[must_use]
+    pub fn persistence_available(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| image.report.persistence.is_some())
+    }
+
     /// Concise list of enabled S37 tweaks for the confirmation dialog.
     ///
     /// `None` when no Windows image is selected or every tweak is at its
@@ -386,6 +418,24 @@ impl GuiState {
             tweaks.push("sku-si-policy".to_string());
         }
         (!tweaks.is_empty()).then(|| tweaks.join(", "))
+    }
+
+    /// Concise list of the enabled slice-7a format toggles (read-back
+    /// verification, Linux persistence) for the confirmation dialog.
+    /// `None` when both are off (or persistence was requested on an
+    /// image that does not support it), so stock plans print no extra
+    /// line. The labels match the CLI's `options:` output
+    /// (`crates/furus-cli/src/output.rs`).
+    #[must_use]
+    pub fn format_options_summary(&self) -> Option<String> {
+        let mut toggles = Vec::new();
+        if self.verify {
+            toggles.push("verify".to_string());
+        }
+        if self.persistence && self.persistence_available() {
+            toggles.push("persistence".to_string());
+        }
+        (!toggles.is_empty()).then(|| toggles.join(", "))
     }
 
     /// Apply the image option; non-Windows images cannot select Windows To Go.
@@ -635,8 +685,14 @@ impl GuiState {
             bootloader,
             msdos_dir: None,
             bad_blocks: self.bad_blocks_passes > 0,
-            verify: false,
-            persistence: false,
+            // S40 slice 7 part a: the advanced checkboxes' choices ride
+            // into the sealed plan; `false` keeps the pre-S40 bytes.
+            verify: self.verify,
+            // Persistence rides into the plan only while the analysed
+            // image's report declares a persistence mode; an
+            // unsupported image keeps the plan value `false` whatever
+            // the state field said.
+            persistence: self.persistence && self.persistence_available(),
             show_all: false,
             confirmed_serial: None,
             windows_customization,
@@ -695,6 +751,8 @@ impl Default for GuiState {
             quick_format: true,
             extended_label: false,
             runtime_validation: false,
+            verify: false,
+            persistence: false,
             bad_blocks_passes: 0,
             iso_mode: false,
             bootloader: BootloaderOpt::Auto,
@@ -1403,6 +1461,101 @@ mod tests {
             !serialized.contains("extended_label"),
             "the off plan keeps the pre-S40 bytes: {serialized}"
         );
+    }
+
+    /// Slice 7/9 part a: toggling read-back verification on reaches the
+    /// sealed plan (`options.verify` is a required proto field, so the
+    /// key is always serialised — only its value changes); the default
+    /// keeps it `false`.
+    #[test]
+    fn verify_toggle_reaches_the_plan_and_defaults_to_false() {
+        let image = ImageFile::iso();
+
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        assert!(!state.verify, "the headless default keeps verify off");
+        let plan = state.build_plan().expect("the default plan");
+        assert!(!plan.options.verify);
+        let serialized = serde_json::to_string(&plan).expect("the plan serialises");
+        assert!(
+            serialized.contains(r#""verify":false"#),
+            "verify is a required field and serialises false by default: {serialized}"
+        );
+
+        state.verify = true;
+        let plan = state.build_plan().expect("the verify plan");
+        assert!(plan.options.verify);
+        let serialized = serde_json::to_string(&plan).expect("the plan serialises");
+        assert!(
+            serialized.contains(r#""verify":true"#),
+            "the toggled-on plan serialises the flag: {serialized}"
+        );
+    }
+
+    /// Slice 7/9 part a: a persistence-capable image (its report fills
+    /// `persistence`) plans the ext4 tail when the toggle is on, and a
+    /// report without the label forces the plan value `false` whatever
+    /// the state field said. Re-analysis resets the selection.
+    #[test]
+    fn persistence_rides_into_the_plan_only_when_the_image_supports_it() {
+        let image = ImageFile::iso();
+
+        // A Linux ISO whose report declares a persistence mode: the
+        // toggle reaches the sealed plan and the mkpart stamps the
+        // two-partition persistence layout.
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        state.image.as_mut().expect("image").report.persistence = Some("persistence".to_string());
+        state.persistence = true;
+        let plan = state.build_plan().expect("the persistence plan");
+        assert!(plan.options.persistence);
+        assert!(
+            plan.steps.iter().any(
+                |step| matches!(step, Step::Mkpart { layout, .. } if layout == &Layout::Persistence)
+            ),
+            "the plan stamps the persistence layout: {plan:?}"
+        );
+
+        // The same image without the label: the state field stays set
+        // but the plan value is forced back off.
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        state.persistence = true;
+        assert!(!state.persistence_available());
+        let plan = state.build_plan().expect("the plan without the tail");
+        assert!(!plan.options.persistence);
+
+        // Re-analysis resets the persisted selection with the rest of
+        // the image-dependent form.
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        state.image.as_mut().expect("image").report.persistence = Some("persistence".to_string());
+        state.persistence = true;
+        state
+            .select_image(&image.0, false)
+            .expect("re-analyse the image");
+        assert!(!state.persistence, "re-analysis resets the selection");
+    }
+
+    /// Slice 7/9 part a: the format-toggle summary for the confirmation
+    /// dialog names the CLI's `options:` labels and stays `None` for
+    /// stock plans.
+    #[test]
+    fn format_options_summary_lists_only_the_enabled_toggles() {
+        let image = ImageFile::iso();
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        assert_eq!(state.format_options_summary(), None);
+
+        state.verify = true;
+        assert_eq!(state.format_options_summary().as_deref(), Some("verify"));
+
+        state.image.as_mut().expect("image").report.persistence = Some("persistence".to_string());
+        state.persistence = true;
+        assert_eq!(
+            state.format_options_summary().as_deref(),
+            Some("verify, persistence")
+        );
+
+        // An image without persistence support keeps the toggle out of
+        // the summary (the plan value is forced off as well).
+        state.image.as_mut().expect("image").report.persistence = None;
+        assert_eq!(state.format_options_summary().as_deref(), Some("verify"));
     }
 
     #[test]
