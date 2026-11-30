@@ -48,6 +48,7 @@ use crate::fs::Volume;
 use crate::iso::BootCatalog;
 use crate::iso::IsoReader;
 use crate::udf::UdfReader;
+use crate::uefi_sb::{self, SecureBootFinding};
 use crate::wim;
 use crate::windows::safe_paths::find_case_insensitive;
 
@@ -197,6 +198,16 @@ pub struct ImageReport {
     /// then means "not seen within the cap", never "proven absent".
     /// This is the honest analogue of Furus, which walks with no cap.
     pub truncated: bool,
+    /// Offline UEFI Secure Boot audit findings (S40, Rufus 4.16
+    /// parity): SBAT components below the pinned minimum floor,
+    /// Authenticode image hashes revoked by the pinned DBX updates, and
+    /// EFI files that refuse to parse. Capped (at most 64 EFI files,
+    /// 32 MiB read), so an absent warning is "not seen within the cap",
+    /// never "proven clean". Images without EFI files, images whose
+    /// EFI files merely lack a `.sbat` section, and runs whose DBX
+    /// assets are missing (DBX silently disabled) carry none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secure_boot_warnings: Vec<SecureBootFinding>,
 }
 
 /// The boot recommendation the PLAN asks to "expose to the plan":
@@ -1712,7 +1723,8 @@ fn classify_boot(
 /// [`classify_persistence`]), or a bootloader version binary (see
 /// [`classify_boot`]) is marked in the index. Anything else — including
 /// a persistence tree with no config marker — never pays for the extra
-/// walk.
+/// walk. An `.efi` file counts too: the Secure Boot audit reads its
+/// candidates through the walked entries ([`open_by_entry_udf`]).
 fn udf_wants_entries(index: &TreeIndex) -> bool {
     BOOT_WIM_PATHS
         .iter()
@@ -1729,6 +1741,67 @@ fn udf_wants_entries(index: &TreeIndex) -> bool {
             && (index.has(ISOLINUX_CFG) || index.has(GRUB_CFG)))
         || SYSLINUX_BINS.iter().any(|marker| index.has(marker))
         || GRUB_BINS.iter().any(|marker| index.has(marker))
+        || index
+            .nodes()
+            .iter()
+            .any(|node| !node.is_dir && node.path.to_ascii_lowercase().ends_with(".efi"))
+}
+
+/// The `(path, size)` pairs the Secure Boot audit reads from the tree
+/// index: every non-directory node with a known size. The audit itself
+/// filters `.efi` names and enforces its own 64-file/32 MiB caps; the
+/// caller only keeps directories out (they carry no size, but the filter
+/// is explicit).
+fn secure_boot_candidates(index: &TreeIndex) -> Vec<(&str, u64)> {
+    index
+        .nodes()
+        .iter()
+        .filter(|node| !node.is_dir)
+        .filter_map(|node| Some((node.path.as_str(), node.size?)))
+        .collect()
+}
+
+/// Run the Secure Boot audit over the ISO tree: candidates from the
+/// index, reads opened through the ISO reader per call. Read refusals
+/// degrade to `unparsable-efi` findings inside the audit, never errors.
+fn secure_boot_audit_iso(reader: &IsoReader, index: &TreeIndex) -> Vec<SecureBootFinding> {
+    let mut read = |path: &str, offset: u64, buf: &mut [u8]| -> Result<usize> {
+        let file = reader.open_file(path)?;
+        reader.read_open_at(&file, offset, buf)
+    };
+    uefi_sb::audit(secure_boot_candidates(index), &mut read)
+}
+
+/// The walked UDF entries by lowercased path, so the audit's read
+/// closure can resolve its indexed candidates back to entries
+/// ([`UdfReader::open_file`] takes an entry, not a path).
+fn entries_by_path(walked: &[(String, crate::udf::Entry)]) -> HashMap<String, crate::udf::Entry> {
+    walked
+        .iter()
+        .map(|(path, entry)| (path.to_ascii_lowercase(), entry.clone()))
+        .collect()
+}
+
+/// Run the Secure Boot audit over the UDF tree (bridges included): the
+/// same contract as [`secure_boot_audit_iso`], with reads resolved
+/// through the walked entries. A candidate that is not in the walked
+/// tree refuses — the audit turns that into an `unparsable-efi` finding.
+fn secure_boot_audit_udf(
+    reader: &UdfReader,
+    index: &TreeIndex,
+    walked: &[(String, crate::udf::Entry)],
+) -> Vec<SecureBootFinding> {
+    let by_path = entries_by_path(walked);
+    let mut read = |path: &str, offset: u64, buf: &mut [u8]| -> Result<usize> {
+        let entry = by_path.get(&path.to_ascii_lowercase()).ok_or_else(|| {
+            CoreError::invalid(format!(
+                "secure boot audit: '{path}' is not in the walked UDF tree"
+            ))
+        })?;
+        let file = reader.open_file(entry)?;
+        reader.read_open_at(&file, offset, buf)
+    };
+    uefi_sb::audit(secure_boot_candidates(index), &mut read)
 }
 
 /// Open the indexed WIM at `marker` through the ISO reader, when the
@@ -1943,6 +2016,10 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
             report.is_iso = true;
             return Ok(report);
         }
+        // The Secure Boot audit runs after the tree index is built and
+        // after the bridge decision (a bridge reports its UDF side's
+        // audit instead), reusing the same index — no second walk.
+        let secure_boot_warnings = secure_boot_audit_iso(&reader, &index);
         return Ok(ImageReport {
             kind: "iso".to_string(),
             is_iso: true,
@@ -1961,6 +2038,7 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
             syslinux_version: boot_info.syslinux_version,
             labels,
             truncated: index.is_truncated(),
+            secure_boot_warnings,
             ..ImageReport::default()
         });
     }
@@ -2055,6 +2133,10 @@ fn analyze_udf(
         }
     };
     let boot_info = classify_boot(&index, iso_catalog, &bin_udf)?;
+    // The audit reuses this index and the entries already walked above
+    // (the `.efi` marker in [`udf_wants_entries`] guarantees the walk
+    // happened when there is anything to audit) — no second walk.
+    let secure_boot_warnings = secure_boot_audit_udf(&reader, &index, walked);
     Ok(ImageReport {
         kind: "udf".to_string(),
         is_udf: true,
@@ -2073,6 +2155,7 @@ fn analyze_udf(
         syslinux_version: boot_info.syslinux_version,
         labels,
         truncated: index.is_truncated(),
+        secure_boot_warnings,
         ..ImageReport::default()
     })
 }

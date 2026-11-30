@@ -4286,3 +4286,174 @@ wrapper path proceeded. An already-empty DLL is the applied state and is left
 alone (renaming a 0-byte file over `.bak` would destroy the real DLL); an
 absent DLL is reported and skipped rather than created, a documented
 narrowing of upstream's unconditional placeholder.
+
+## S40 (Rufus 4.16 parity) — slice 4/9, part a: offline Secure Boot audit
+
+Rufus 4.16 warns, before it writes a stick, when an image's UEFI binaries are
+either below the current Secure Boot SBAT revocation floor or listed in
+Microsoft's revocation database (DBX). This slice adds the same two checks
+offline, in `crates/furus-core/src/uefi_sb.rs`, and surfaces their findings on
+`ImageReport.secure_boot_warnings` (appended **last**, with
+`serde(default, skip_serializing_if = "Vec::is_empty")`, so an image with
+nothing to say keeps its old JSON byte-for-byte). `PLAN_VERSION` is untouched:
+the audit is read-only over an image, never part of a plan, and hangs off the
+tree index `analyze` already builds in both the ISO and UDF branches.
+`udf_wants_entries` gained an `.efi` marker so the UDF path pays for its one
+entry walk when there is anything to audit.
+
+### What the two checks are
+
+- **SBAT** is the shim SBAT revocation convention: a `.sbat` PE section holds
+  CSV rows `component,version,...`, and a component built below a pinned policy
+  generation is one the 2023+ revocations already distrust. Rufus 4.16 pins an
+  exact floor table (below); a row below its floor is a `sbat-below-minimum`
+  finding.
+- **DBX** is Microsoft's UEFI revocation database: sets of SHA-256 hashes of
+  *images* (not certificates) firmware must refuse. The four pinned
+  per-architecture update payloads that already ship in `assets/resources`
+  (`RCDATA_701..704`, manifest ids 701–704) are parsed into hash sets, and each
+  audited PE's Authenticode SHA-256 image hash is matched. A hit is a
+  `revoked-dbx` finding.
+
+Nothing is verified against a signature: this is a byte-level audit, not a
+signature validator, and it never touches firmware or the network.
+
+### The SBAT floor table and its two field semantics
+
+The floor, as the Rufus 4.16 decompiled analysis pins it (`S40.md` §S40.4):
+
+| `.sbat` component (case-insensitive) | compared CSV field | minimum | meaning |
+| --- | --- | --- | --- |
+| `sbat` | 3rd (`sbat,<generation>,<date>`) | `2025051000` | policy date |
+| `shim` | 2nd | `4` | generation |
+| `grub` | 2nd | `5` | generation |
+| `grub.proxmox` | 2nd | `2` | generation |
+| `BOOTMGRSECURITYVERSIONNUMBER` | 2nd | `0xB0000` (=720896) | security version |
+
+The `sbat` row is special: its fields are `sbat,<generation>,<date>`, the
+generation is always `1`, and the value the revocation policy compares is the
+*date* in the third field. Every other row compares its own second field (a
+generation, or for bootmgr the numeric security version). The dispatch is by
+**component name** — `sbat_rows` selects the third field only when the
+component is literally `sbat` — never by the shape or magnitude of the number.
+So a `shim` whose generation happens to be `2025051000` is still compared as a
+huge generation (and passes), and an `sbat` date written in `0x` hex still
+parses (`sbat_version` accepts decimal or `0x`-prefixed hex). A component
+absent from the `.sbat` is not a finding, an unknown component is ignored, and
+a malformed row is skipped rather than failing the file; only the five floor
+names can produce a finding.
+
+*Provenance note:* the checked-in decompilation is **4.15**
+(`example/decompiled/functions/0x1400446a0.c` for the scanner and
+`0x140028430.c` for the floor parser), which embeds the earlier table with
+`BOOTMGRSECURITYVERSIONNUMBER,0x70000` and reads the **second** column for
+every row (the `sbat` floor there is therefore `1`). The `0xB0000` value and
+the date-for-`sbat` rule above come from the 4.16 analysis recorded in
+`S40.md` §S40.4; the 4.16 artifact is not checked into this repo. On a real
+metadata-format `.sbat` section the `sbat` row's third field is a description
+(e.g. `sbat,1,SBAT Version,...`), so it parses to `None` and is skipped — the
+same inert outcome as flooring `sbat` at `1` — while the generation floors for
+shim/grub/grub.proxmox/bootmgr match the real extended rows, whose second
+column is the generation.
+
+### The PE32/PE32+ parser and its bounds
+
+`PeImage::parse` is the workspace's first PE parser and the only place PE
+structure is read. It is strictly bounds-checked and never clamps: a bogus
+range is an error (`unparsable-efi`), never a guess. Caps, all refused rather
+than truncated:
+
+- **1 MiB** `.sbat` section content — over that is `unparsable-efi`.
+- **64** sections — a COFF `NumberOfSections` over 64 is refused (the PE spec
+  allows 96; real EFI images use a handful).
+- optional-header size in **96..=512**, and the security data-directory entry
+  must fit inside it.
+- **32 MiB** per file *and* 32 MiB of total reads per run — a larger file is
+  never read at all.
+- **64** audited EFI files per image — the run stops. The per-file and total
+  caps share the same 32 MiB constant, as the Rufus analysis does.
+
+Each section's `SizeOfRawData` at `PointerToRawData` must lie inside the file
+(refused, never clamped), and the section table itself must fit.
+
+### The Authenticode image hash and its exact exclusions
+
+`authenticode_sha256` hashes the file in order except exactly three ranges:
+
+1. the 4-byte `CheckSum` at optional-header offset **64**;
+2. the 8-byte security data-directory entry (data-directory index 4) at
+   `dir_base + 4*8`, where `dir_base` is `opt + 96` for PE32 (`0x10b`) and
+   `opt + 112` for PE32+ (`0x20b`) — chosen from the optional-header magic;
+3. the certificate table `[VirtualAddress, VirtualAddress+Size)`, only when
+   `Size != 0`; the VA is a *file* offset (the PE/COFF special case for this
+   directory).
+
+If the certificate table would overlap the checksum field, the security entry
+or any section's raw data, the hash refuses (`unparsable-efi`) rather than
+producing an ambiguous digest.
+
+### The DBX container layout and `EFI_CERT_SHA256_GUID`
+
+The pinned `RCDATA_701..704` blobs are **not** PKCS#7-with-embedded-list. Each
+is an `EFI_VARIABLE_AUTHENTICATION_2`: a 16-byte `EFI_TIME`, then a
+`WIN_CERTIFICATE_UEFI_GUID` whose `dwLength` (u32 LE at **offset 16**) counts
+the 8-byte `WIN_CERTIFICATE` header, the 16-byte `CertType` GUID and the PKCS#7
+signature. The variable payload — one or more `EFI_SIGNATURE_LIST`s — starts at
+**`16 + dwLength`**; `parse_dbx` reads exactly that offset and refuses a
+`dwLength` that runs past the file. Verified against the four bundled assets,
+which each consume to the last byte: **47 / 291 / 16 / 22** SHA-256 entries for
+701 / 702 / 703 / 704.
+
+Each `EFI_SIGNATURE_LIST` is a 16-byte `SignatureType` GUID,
+`SignatureListSize` / `SignatureHeaderSize` / `SignatureSize` u32s, the list
+header, then `SignatureSize`-strided `EFI_SIGNATURE_DATA` entries (a 16-byte
+owner GUID plus the data). The parser keeps **only** `EFI_CERT_SHA256_GUID`
+(`C1C41626-504C-4092-ACA9-41F936934328`; mixed-endian GUID bytes
+`26 16 c4 c1 4c 50 92 40 ac a9 41 f9 36 93 43 28`) and only each entry's
+32-byte hash (the owner GUID is dropped). `EFI_CERT_SHA1_GUID` lists
+(`826CA512-CF10-4AC9-B187-BE01496631BD`) are ignored outright. Zero-size lists,
+sizes that overrun the payload, a `SignatureSize` under 16 or one that does not
+divide the list body, and a SHA-256 entry without a full 32-byte hash all refuse
+with `InvalidInput`; no input panics (a test walks every prefix of a synthetic
+blob).
+
+### Architecture → DBX resource mapping
+
+The PE COFF `Machine` picks the resource (the Rufus mapping): `0x14c` →
+`DbxI386` (701), `0x8664` → `DbxX64` (702), `0x1c0` → `DbxArm` (703), `0xaa64` →
+`DbxArm64` (704). Any other machine is checked against the **union** of all
+four — an unknown architecture must never skip the revocation check just
+because the database cannot be narrowed.
+
+### The silent DBX-skip rule
+
+`DbxDatabase::load` parses all four payloads up front. If **any** of them is
+missing or refuses to parse, DBX matching is disabled for the whole run and no
+finding is emitted: test environments without `assets/`, and installs whose
+payload tree is damaged, analyse images without DBX findings instead of failing
+or emitting spurious warnings. SBAT still runs when DBX is disabled. The
+Authenticode hash is only computed when a DBX database loaded, so a hash refusal
+cannot surface on a run that could not match anything anyway.
+
+### No analysis abort
+
+The audit is a pure function over an index and a read closure; it is not
+`Result`-returning. Every per-file read refusal, short read, or parse failure
+becomes exactly one `unparsable-efi` finding and the run continues. A PE with
+no `.sbat` is not a finding (silence), and a `.efi` name that resolves through
+the ISO/UDF reader is opened by its walked path (a leading `/` is accepted by
+`split_path`; the UDF side resolves through the walk's entries). Findings are
+sorted by `(path, code)` for stable output.
+
+### Deliberate limitations
+
+- **The four SHA-1 signer thumbprints Rufus ignores are not implemented.**
+  Rufus additionally suppresses warnings for four known-bad vendor signing
+  certificates (SHA-1 thumbprints). Doing that needs an X.509/PKCS#7 parser to
+  read the signer certificate out of the Authenticode blob, and it would only
+  ever *suppress* warnings, while DBX matches here are literal PE image hashes.
+  It is left out rather than half-built.
+- **No real vendor ISO was exercised.** The SBAT floor, the DBX parse and the
+  Authenticode exclusions are proven against synthetic PEs and the real pinned
+  DBX bytes; the four real assets parse to the counts above. A first
+  end-to-end pass over a shipping Ubuntu/Windows ISO is still owed.

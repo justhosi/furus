@@ -98,6 +98,12 @@
 //!   helper, with the builtin-name list shared with discovery.
 //! * [`text`] — [`device_text`](text::device_text), the one sanitiser
 //!   for untrusted device text (trim, then control/non-ASCII → `?`).
+//! * [`uefi_sb`] — the offline UEFI Secure Boot audit (S40, Rufus 4.16
+//!   parity): the bounds-checked PE32/PE32+ parser, the `.sbat`
+//!   minimum-version floor, the Authenticode SHA-256 image hash and the
+//!   DBX revocation match behind
+//!   [`SecureBootFinding`](uefi_sb::SecureBootFinding), carried by
+//!   [`ImageReport`](report::ImageReport) as `secure_boot_warnings`.
 //! * [`udf`] — the UDF reader (S15, slices 1-2 of 4): the sector-256 anchor
 //!   probe, the volume descriptor sequence walk (primary, partition,
 //!   logical volume with its type-1 partition maps), the file set
@@ -150,6 +156,7 @@ pub mod report;
 pub mod safety;
 pub mod text;
 pub mod udf;
+pub mod uefi_sb;
 pub mod units;
 pub mod version;
 pub mod wim;
