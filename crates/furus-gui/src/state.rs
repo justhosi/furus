@@ -644,6 +644,9 @@ impl GuiState {
             // S40 part b: the advanced checkbox's choice rides into the
             // sealed plan; `false` keeps the pre-S40 bytes.
             runtime_validation: self.runtime_validation,
+            // S40 slice 6 part b: the extended-label checkbox lands
+            // here; `false` keeps the pre-S40 bytes.
+            extended_label: false,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;

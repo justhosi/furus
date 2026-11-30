@@ -1,6 +1,7 @@
 //! Bootloader installation: the nineteen pinned embedded payloads plus
-//! one installer per family, and the 27 embedded FreeDOS payloads, all
-//! in this module.
+//! one installer per family, the 27 embedded FreeDOS payloads, and the
+//! application icon set (five RT_ICON members plus their RT_GROUP_ICON
+//! directory, S40 slice 6 part a) — all in this module.
 //!
 //! The bytes live in `assets/resources/` and are pinned by
 //! `assets/manifest.json`: each [`Resource`] carries its manifest id,
@@ -82,7 +83,7 @@ use crate::paths::asset_path;
 /// The numeric ids are the manifest resource ids (400-403 Syslinux,
 /// 450 Grub4DOS MBR, 451 GRUB2 `core.img`, 502 UEFI:NTFS, 503/504
 /// Windows setup wrappers, 601-607 uefi-md5sum, 701-704 Microsoft DBX
-/// updates); the sizes and digests are the manifest `bytes` and
+/// updates, 1-5 + 120 the application icon set); the sizes and digests are the manifest `bytes` and
 /// `sha256` values, so any manifest regeneration must update this enum
 /// in lockstep (the load test below guards the drift). Every variant
 /// exists so later slices can only load bytes whose size and SHA-256
@@ -140,6 +141,22 @@ pub enum Resource {
     DbxArm,
     /// Microsoft UEFI DBX signed update for ARM64, manifest id 704.
     DbxArm64,
+    /// Application icon member 1 of 5 (manifest RT_ICON id 1), one
+    /// PNG-compressed 32-bpp image of the icon set `SetAutorun` writes
+    /// as `autorun.ico` (S40 slice 6 part a).
+    Icon1,
+    /// Application icon member 2 of 5 (manifest RT_ICON id 2).
+    Icon2,
+    /// Application icon member 3 of 5 (manifest RT_ICON id 3).
+    Icon3,
+    /// Application icon member 4 of 5 (manifest RT_ICON id 4).
+    Icon4,
+    /// Application icon member 5 of 5 (manifest RT_ICON id 5).
+    Icon5,
+    /// The RT_GROUP_ICON directory (manifest id 120) whose five
+    /// entries point at [`Resource::Icon1`]..[`Resource::Icon5`]; the
+    /// `.ico` builder turns it into a real ICONDIR with file offsets.
+    AppIconGroup,
 }
 
 impl Resource {
@@ -160,7 +177,7 @@ impl Resource {
     /// Every variant, so the tests below load each payload and no new
     /// variant can skip that coverage silently (a new variant must be
     /// added here to keep the file-name test exhaustive).
-    pub const ALL: [Resource; 19] = [
+    pub const ALL: [Resource; 25] = [
         Resource::Syslinux407Vbr,
         Resource::Syslinux407Core,
         Resource::Syslinux604Vbr,
@@ -180,6 +197,12 @@ impl Resource {
         Resource::DbxX64,
         Resource::DbxArm,
         Resource::DbxArm64,
+        Resource::Icon1,
+        Resource::Icon2,
+        Resource::Icon3,
+        Resource::Icon4,
+        Resource::Icon5,
+        Resource::AppIconGroup,
     ];
 
     /// Manifest resource id.
@@ -205,6 +228,12 @@ impl Resource {
             Self::DbxX64 => 702,
             Self::DbxArm => 703,
             Self::DbxArm64 => 704,
+            Self::Icon1 => 1,
+            Self::Icon2 => 2,
+            Self::Icon3 => 3,
+            Self::Icon4 => 4,
+            Self::Icon5 => 5,
+            Self::AppIconGroup => 120,
         }
     }
 
@@ -231,6 +260,12 @@ impl Resource {
             Self::DbxX64 => "RCDATA_702.bin",
             Self::DbxArm => "RCDATA_703.bin",
             Self::DbxArm64 => "RCDATA_704.bin",
+            Self::Icon1 => "ICON_1.bin",
+            Self::Icon2 => "ICON_2.bin",
+            Self::Icon3 => "ICON_3.bin",
+            Self::Icon4 => "ICON_4.bin",
+            Self::Icon5 => "ICON_5.bin",
+            Self::AppIconGroup => "GRPICON_120.bin",
         }
     }
 
@@ -257,6 +292,12 @@ impl Resource {
             Self::DbxX64 => 17_256,
             Self::DbxArm => 4_071,
             Self::DbxArm64 => 4_344,
+            Self::Icon1 => 16_936,
+            Self::Icon2 => 9_640,
+            Self::Icon3 => 4_264,
+            Self::Icon4 => 2_440,
+            Self::Icon5 => 1_128,
+            Self::AppIconGroup => 76,
         }
     }
 
@@ -311,6 +352,14 @@ impl Resource {
             Self::DbxX64 => "524c796ade42db0048b656f6cf3863832174ae7f58cad6986d1ccae1e3d3ecd1",
             Self::DbxArm => "a8e538f81ff9d1bf3ae57e78ff71657719c2d4a71e2cf6756c6cd3d91deafb6e",
             Self::DbxArm64 => "a9469ad3f349e0904212626f1badbb826c1a8944dd8341af57df544e8a2cad57",
+            Self::Icon1 => "e75f13bfe8e914a8f5db0f3d7ee8d1290f0f662ba34fce5a724178024ba72709",
+            Self::Icon2 => "e84d84cf0d7b8e35bd260e0e9152a5e1671e343de1c404f82269da1f6b4e4d70",
+            Self::Icon3 => "815f4c0af6b109cc8cac8440f94cae819ae943ed3dad898e596921e5094ba713",
+            Self::Icon4 => "78b2be6de4f1f218b5bbef712a9c728abbe0353275e7717a3784f994ee388512",
+            Self::Icon5 => "3ca624d3ff1049040d560c13be5207ccd431e40ec641561e42cd491b37c3fe3b",
+            Self::AppIconGroup => {
+                "672569335f397f199e8e5ffd52c221068b0082ae9607e73edb0418832db3e2ac"
+            }
         }
     }
 
@@ -337,6 +386,12 @@ impl Resource {
             Self::DbxX64 => "Microsoft DBX update (x86-64)",
             Self::DbxArm => "Microsoft DBX update (ARM)",
             Self::DbxArm64 => "Microsoft DBX update (ARM64)",
+            Self::Icon1 => "Application icon member 1",
+            Self::Icon2 => "Application icon member 2",
+            Self::Icon3 => "Application icon member 3",
+            Self::Icon4 => "Application icon member 4",
+            Self::Icon5 => "Application icon member 5",
+            Self::AppIconGroup => "Application icon group directory",
         }
     }
 }
@@ -569,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn file_names_are_exactly_the_nineteen_pinned_names() {
+    fn file_names_are_exactly_the_twenty_five_pinned_names() {
         // One assertion over every variant, so a future variant that is
         // added to `ALL` without a real payload file cannot slip past
         // the load test above (it would fail there on a missing file).
@@ -596,23 +651,33 @@ mod tests {
                 "RCDATA_702.bin",
                 "RCDATA_703.bin",
                 "RCDATA_704.bin",
+                "ICON_1.bin",
+                "ICON_2.bin",
+                "ICON_3.bin",
+                "ICON_4.bin",
+                "ICON_5.bin",
+                "GRPICON_120.bin",
             ],
-            "the nineteen pinned file names"
+            "the twenty-five pinned file names"
         );
     }
 
     #[test]
-    fn resource_ids_are_the_nineteen_manifest_ids() {
+    fn resource_ids_are_the_twenty_five_manifest_ids() {
         // Sibling to the file-name guard: the numeric ids ride the same
-        // manifest entries, so they pin in lockstep too.
+        // manifest entries, so they pin in lockstep too. The icon
+        // members share the small ids with other resource types (ICON
+        // 1, VERSION 1 and MANIFEST 1 all answer to id "1" in the PE),
+        // so the (type, id) pair — not the bare id — is the manifest
+        // key (see the manifest's `unique_key` note).
         let ids: Vec<u16> = Resource::ALL.iter().map(|r| r.id()).collect();
         assert_eq!(
             ids,
             [
                 400, 401, 402, 403, 450, 451, 502, 503, 504, 601, 602, 603, 604, 606, 607, 701,
-                702, 703, 704
+                702, 703, 704, 1, 2, 3, 4, 5, 120
             ],
-            "the nineteen manifest resource ids"
+            "the twenty-five manifest resource ids"
         );
     }
 

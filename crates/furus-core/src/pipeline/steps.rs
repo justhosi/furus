@@ -65,6 +65,16 @@ pub(crate) struct RunContext<'a> {
     /// part a). It rides the context instead of a new parameter
     /// through the write arm's signatures.
     pub(crate) runtime_validation: bool,
+    /// The plan's `extended_label` choice and effective volume label,
+    /// read by the copy step when its walk finishes (see
+    /// [`autorun`], S40 slice 6 part a). Same reasoning as
+    /// `runtime_validation`: the context, not the write arm's
+    /// signatures, carries the plan's choice.
+    pub(crate) extended_label: bool,
+    /// The plan's effective volume label (`options.label`, the text
+    /// the mkfs step stored; `None` is the executor default, and the
+    /// autorun pass writes nothing for it).
+    pub(crate) label: Option<String>,
 }
 
 impl<'a> RunContext<'a> {

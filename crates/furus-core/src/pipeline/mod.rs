@@ -16,6 +16,7 @@
 //! [`step_name`] is the one shared snake_case vocabulary for step
 //! identifiers, so the CLI and the machine cannot drift apart.
 
+pub mod autorun;
 pub mod badblocks;
 pub(crate) mod bootloader;
 pub(crate) mod decompress;
@@ -220,6 +221,8 @@ pub fn run(
         cancelled,
         options: *options,
         runtime_validation: plan.options.runtime_validation,
+        extended_label: plan.options.extended_label,
+        label: plan.options.label.clone(),
     };
     let mut steps = Vec::new();
     for (index, step) in plan.steps.iter().enumerate() {

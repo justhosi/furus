@@ -222,6 +222,7 @@ fn test_plan(steps: Vec<Step>) -> Plan {
             windows_customization: None,
             wim_image_index: None,
             runtime_validation: false,
+            extended_label: false,
         },
         steps,
         confirm: String::new(),
@@ -3430,6 +3431,8 @@ fn badblocks_flush_barrier_sits_between_each_write_and_read_pass() {
         reporter: &mut reporter,
         cancelled: &never,
         runtime_validation: false,
+        extended_label: false,
+        label: None,
         options: badblocks_options(),
     };
     super::badblocks::run(&mut ctx).expect("a clean device scans");

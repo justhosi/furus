@@ -765,6 +765,7 @@ fn plan_windows_customization_round_trips_into_the_plan() {
             }),
             wim_image_index: None,
             runtime_validation: false,
+            extended_label: false,
         },
         "only the four requested WUE fields are set; the rest stay default"
     );

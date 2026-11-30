@@ -4641,3 +4641,86 @@ three front ends choose it and how the choice reaches the sealed plan.
   — the latter asserting the on-plan serializes
   `"runtime_validation":true` and the off-plan keeps the key absent
   entirely).
+
+### slice 6/9 part a: extended label (autorun.inf and icon)
+
+Rufus 4.16's `IDC_EXTENDED_LABEL` option, ported from `SetAutorun` /
+`ExtractAppIcon` (`src/icon.c`). When the plan's
+`Options.extended_label` is `true`, the copy step drops two files at
+the **media root** while the data partition is still mounted (new
+`furus-core/src/pipeline/autorun.rs`; the plan seam rides
+`RunContext.extended_label` / `RunContext.label`, filled from
+`plan.options.label` in `pipeline/mod.rs` — the same text the mkfs
+step stored):
+
+- **`autorun.inf`** — `render_autorun` emits exactly five
+  newline-terminated lines: `; Created by <user agent>`
+  (`furus-linux/<version> (<git hash>)`), `; https://rufus.ie`,
+  `[autorun]`, `icon  = autorun.ico` (two-space alignment), and
+  `label = <label>`. `encode_autorun` writes it **UTF-16LE with a BOM**
+  (`FF FE` then every character little-endian), matching upstream's
+  `fopen(..., "w, ccs=UTF-16LE")`; newlines stay bare `\n` — unlike
+  the CRT's text mode there is no `\r\n` translation, and Windows'
+  own .inf reader accepts that.
+- **`autorun.ico`** — assembled from the pinned assets by
+  `build_icon` exactly as `ExtractAppIcon` does: the 76-byte
+  `GRPICON_120.bin` (verified: `00 00 01 00 05 00` — reserved 0, type
+  1 = `RT_GROUP_ICON`, 5 entries — then 5 × 14 = 70 entry bytes) is
+  the directory source. Its 6-byte header becomes the real ICONDIR,
+  each `GRPICONDIRENTRY` is cut to its 12 leading bytes and gains a
+  4-byte file offset, and the five `RT_ICON` payloads
+  (`ICON_1..ICON_5.bin`) are written whole in entry order, so the
+  file starts `00 00 01 00`. The `bytesInRes` cross-check that proved
+  the id↔size mapping before anything shipped: the five entries
+  declare 0x4228 / 0x25a8 / 0x10a8 / 0x988 / 0x468 bytes
+  (16936 / 9640 / 4264 / 2440 / 1128) with trailing resource ids
+  1..5 — exactly the file sizes of `ICON_1..ICON_5.bin`. `build_icon`
+  re-checks every `dwBytesInRes` against the actual payload length
+  and refuses a mismatch or a group that fails upstream's own shape
+  rules (type 1, 1..=64 entries).
+
+- **Sanitisation** — `sanitise_label` runs before rendering because
+  the `label =` line is read back by Windows' .inf parser and shown
+  as the Explorer label. Matrix: `\r`, `\n`, `\0`, `[`, `]` stripped
+  outright; surrounding whitespace trimmed; interior whitespace runs
+  collapsed to one space; a label that sanitises to nothing (empty,
+  whitespace-only) writes **no file at all**. The surviving label is
+  capped at **32 characters** — no upstream autorun limit was found
+  (no fetched `src/format.c` exists in this tree to grep for
+  `ToValidLabel` / `LABEL_LENGTH`), so the figure is 32, the NTFS
+  label cap from upstream's `ToValidLabel`, chosen as a defensive
+  bound rather than something Rufus enforces on the `autorun.inf`
+  line. The cap counts
+  characters, not bytes, so multi-byte Unicode labels are cut whole.
+- **Ordering** — the pass runs inside the held mount, after the WUE
+  customization and before `media_validation::apply`, and its
+  media-relative paths extend the same `modified` list: a shipped
+  `md5sum.txt` therefore hashes the *fresh* autorun bytes. (Upstream
+  runs `SetAutorun` after its md5sum update; here the record update
+  is fused into the validation pass, which forces the reverse order —
+  the autorun files must exist before that pass walks the tree.)
+  A failure releases the mount like every step before it.
+- **Per-file skip (deliberate deviation)** — upstream stops the whole
+  pass at an existing `autorun.inf`; this port applies the
+  never-overwrite rule **per file**: a shipped `autorun.inf` is kept
+  and the icon is still written, and vice versa, each matched
+  case-insensitively (a crafted image cannot sneak a second spelling
+  past the check). The shipped bytes survive byte-for-byte.
+- **Symlink refusal** — both names resolve through
+  `find_case_insensitive` and then `refuse_symlink_chain` from the
+  mount root down; a link anywhere in the chain is a real error that
+  tears the mount down, never a write through it.
+- **Test-harness seam** — `run_copy_mounted_with` gained a
+  `payloads: &dyn Fn(Resource) -> Result<Payload>` parameter next to
+  the splitter: production passes `&|resource| crate::boot::load(resource)`
+  and tests inject `dir_payloads`, which reads the real pinned bytes
+  from `assets/resources/` via `boot::load_from` (the
+  `media_validation.rs` test-module pattern), so no production seam
+  knows a path and no test depends on the asset environment. New
+  copy-arm tests: `extended_label_writes_autorun_and_icon_at_the_root`
+  and `extended_label_skips_files_the_media_already_ships` (both
+  subtests). `planner::Options.extended_label` /
+  `furus_proto::Options.extended_label` ride the plan under the
+  `false`-serializes-to-nothing rule (pre-S40 plans keep their
+  confirm hash); the CLI/GUI flags that turn it on are part b.
+

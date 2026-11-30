@@ -217,6 +217,15 @@ pub struct Options {
     /// CLI's `--runtime-validation` flag, the GUI's advanced checkbox
     /// (seeded from `Config.advanced.enable_runtime_validation`).
     pub runtime_validation: bool,
+    /// Show an extended volume label on the written media (Rufus 4.16's
+    /// "extended label" option): the write step drops `autorun.inf`
+    /// (label and icon directives) plus the application icon beside it
+    /// at the media root, unless the image already ships the file.
+    /// Rides unchanged into the built plan's `Options`; `false`
+    /// serializes to nothing there, so a plan built without it keeps
+    /// the pre-S40 confirm hash. The front ends opt in per run (the
+    /// CLI/GUI flag work is slice 6 part b).
+    pub extended_label: bool,
 }
 
 /// The platform-supplied facts about the selected target path.
@@ -674,6 +683,8 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             // S40 part b: the flag is threaded from the front ends
             // (planner::Options); `false` keeps the pre-S40 bytes.
             runtime_validation: options.runtime_validation,
+            // S40 slice 6 part a: same shape as runtime_validation.
+            extended_label: options.extended_label,
         },
         steps,
         confirm: String::new(),
@@ -829,6 +840,7 @@ mod tests {
             windows_customization: None,
             wim_image_index: None,
             runtime_validation: false,
+            extended_label: false,
         }
     }
 
@@ -1208,6 +1220,43 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "--win-image-index only applies to --bootloader windows"
+        );
+    }
+
+    #[test]
+    fn build_carries_extended_label_into_the_sealed_plan() {
+        // Slice 6 part a: `planner::Options.extended_label` rides into
+        // the plan the same way `runtime_validation` does; the front
+        // ends wire the flag in part b.
+        let mut options = test_options(false);
+        options.extended_label = true;
+        let plan = build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("the plan seals with the flag on");
+        assert!(plan.options.extended_label);
+        let sealed = plan.to_json().expect("the sealed plan serialises");
+        assert!(
+            sealed.contains(r#""extended_label":true"#),
+            "the sealed JSON carries the key: {sealed}"
+        );
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the sealed plan serialises"),
+            "build sealed the hash over the flag-bearing options"
+        );
+
+        // The default keeps the pre-S40 bytes: `false` serialises to
+        // nothing, so no plan built without the flag carries the key.
+        let plain = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plain plan seals");
+        assert!(!plain.options.extended_label);
+        let text = plain.to_json().expect("the plain plan serialises");
+        assert!(
+            !text.contains("extended_label"),
+            "the flag off means no key: {text}"
         );
     }
 

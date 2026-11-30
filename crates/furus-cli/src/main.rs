@@ -495,6 +495,9 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     // rides into the sealed plan options; `false` keeps
                     // the pre-S40 bytes.
                     runtime_validation: *runtime_validation,
+                    // S40 slice 6 part b: the CLI's `--extended-label`
+                    // flag lands here; `false` keeps the pre-S40 bytes.
+                    extended_label: false,
                 },
                 *win_image_index,
             )

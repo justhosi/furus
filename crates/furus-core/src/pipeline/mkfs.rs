@@ -374,6 +374,8 @@ mod tests {
             reporter: &mut reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -418,6 +420,8 @@ mod tests {
             reporter: &mut reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -453,6 +457,8 @@ mod tests {
             reporter: &mut bad_reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,

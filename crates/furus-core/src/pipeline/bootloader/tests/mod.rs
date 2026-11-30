@@ -334,6 +334,8 @@ fn run_context_table<'a>(
         reporter,
         cancelled: &|| false,
         runtime_validation: false,
+        extended_label: false,
+        label: None,
         options: crate::pipeline::RunOptions {
             verify: false,
             badblocks: false,

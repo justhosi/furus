@@ -496,6 +496,7 @@ mod tests {
                 windows_customization: None,
                 wim_image_index: None,
                 runtime_validation: false,
+                extended_label: false,
             },
             steps: vec![Step::Finalize],
             confirm: String::new(),

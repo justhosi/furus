@@ -38,12 +38,15 @@ use furus_proto::ImageRef;
 use furus_proto::WindowsCustomization;
 use furus_proto::WriteMode;
 
+use crate::boot::Payload;
+use crate::boot::Resource;
 use crate::copy::CopyOptions;
 use crate::copy::Entry;
 use crate::copy::Source as TreeSource;
 use crate::copy::open_image_source;
 use crate::error::CoreError;
 use crate::error::Result;
+use crate::pipeline::autorun;
 use crate::pipeline::decompress::ToolStream;
 use crate::pipeline::decompress::kind_name;
 use crate::pipeline::decompress::tool_for;
@@ -1166,11 +1169,18 @@ fn run_copy_mounted(
         mounted,
         windows_customization,
         &WimlibSplitter,
+        // Production payload seam for the extended-label and
+        // media-validation passes; tests inject a directory loader.
+        &|resource| crate::boot::load(resource),
     )
 }
 
-/// [`run_copy_mounted`] with the splitter injected, so a test can drive
-/// the FAT32 branch with a small synthetic tree instead of a 4 GiB WIM.
+/// [`run_copy_mounted`] with the splitter and the payload seam
+/// injected, so a test can drive the FAT32 branch with a small
+/// synthetic tree instead of a 4 GiB WIM and the extended-label /
+/// media-validation passes with a directory loader instead of the
+/// asset environment.
+#[allow(clippy::too_many_arguments)]
 fn run_copy_mounted_with(
     ctx: &mut RunContext<'_>,
     image: &ImageRef,
@@ -1179,6 +1189,7 @@ fn run_copy_mounted_with(
     mounted: &mut dyn MountedPartition,
     windows_customization: Option<&WindowsCustomization>,
     splitter: &dyn Fat32Splitter,
+    payloads: &dyn Fn(Resource) -> Result<Payload>,
 ) -> Result<()> {
     let free = match mounted.free_bytes() {
         Ok(free) => free,
@@ -1281,7 +1292,7 @@ fn run_copy_mounted_with(
             // `release` would race a real unmount. A failure here
             // follows the same teardown rule as a failed walk — the
             // mount is released and the WUE error is the one reported.
-            let modified = if let Some(cfg) = windows_customization {
+            let mut modified = if let Some(cfg) = windows_customization {
                 match apply_windows_customization(ctx, mounted.path(), cfg, arch) {
                     Ok(modified) => modified,
                     Err(error) => {
@@ -1292,6 +1303,31 @@ fn run_copy_mounted_with(
             } else {
                 Vec::new()
             };
+            // Extended label (S40, slice 6 part a): `autorun.inf` and
+            // `autorun.ico` land while the mount is still held, after
+            // the customization and before the media-validation pass —
+            // so a shipped `md5sum.txt` records their bytes fresh (the
+            // paths ride the same `modified` list the customization
+            // filled). Upstream runs `SetAutorun` after its md5sum
+            // update; here the record update is fused with the loader
+            // install in `media_validation::apply`, which fixes the
+            // order: the autorun files must exist before that pass
+            // walks the tree. A failure is a real error and releases
+            // the mount, like every step before it.
+            if ctx.extended_label {
+                match autorun::apply(
+                    mounted.path(),
+                    ctx.label.as_deref(),
+                    payloads,
+                    &mut *ctx.reporter,
+                ) {
+                    Ok(paths) => modified.extend(paths),
+                    Err(error) => {
+                        release_after_failure(ctx, mounted, "the extended label");
+                        return Err(error);
+                    }
+                }
+            }
             // Runtime media validation (S40, slice 5 part a): the
             // loader install and the record update land while the
             // mount is still held, after the customization so a
@@ -1305,7 +1341,7 @@ fn run_copy_mounted_with(
                 Some(arch),
                 ctx.runtime_validation,
                 &modified,
-                &|resource| crate::boot::load(resource),
+                payloads,
                 &mut *ctx.reporter,
                 cancelled,
             ) {
@@ -1974,6 +2010,8 @@ mod tests {
             reporter: &mut reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2019,6 +2057,8 @@ mod tests {
             reporter: &mut reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2054,6 +2094,8 @@ mod tests {
             reporter: &mut reporter,
             cancelled: &never,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2181,6 +2223,8 @@ mod tests {
             reporter,
             cancelled,
             runtime_validation: false,
+            extended_label: false,
+            label: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2403,6 +2447,8 @@ mod tests {
                 reporter: &mut reporter,
                 cancelled: &never,
                 runtime_validation: false,
+                extended_label: false,
+                label: None,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,
@@ -2451,6 +2497,8 @@ mod tests {
                 reporter: &mut reporter,
                 cancelled: &never,
                 runtime_validation: false,
+                extended_label: false,
+                label: None,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,
@@ -3453,6 +3501,19 @@ mod tests {
         }
     }
 
+    /// `assets/resources/` next to the workspace root, exactly as the
+    /// `media_validation` tests resolve it, so the payload seam runs
+    /// the real pinned bytes (size + SHA-256 verified) like production.
+    fn dir_payloads(resource: Resource) -> Result<Payload> {
+        crate::boot::load_from(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/resources"
+            )),
+            resource,
+        )
+    }
+
     /// Drive the copy arm with the injected splitter and a source that
     /// needs no image file at all.
     fn run_split_copy(
@@ -3478,6 +3539,7 @@ mod tests {
                 mounted.as_mut(),
                 customization,
                 splitter,
+                &dir_payloads,
             )
             .expect("the copy must succeed");
         }
@@ -3619,6 +3681,7 @@ mod tests {
                 mounted.as_mut(),
                 None,
                 &splitter,
+                &dir_payloads,
             )
             .expect_err("a symlinked sources dir must refuse");
             assert!(
@@ -3680,6 +3743,120 @@ mod tests {
         assert!(
             !opener.scratch.path().join("EFI/Boot/BOOTX64.EFI").exists(),
             "the canonical spelling must not create a second loader"
+        );
+    }
+
+    // -- Extended label (S40 slice 6 part a): the pass over the copy --
+
+    /// Drive the copy arm with `extended_label` on and `label` as the
+    /// effective volume label, mirroring [`run_split_copy`]'s setup: a
+    /// small synthetic tree, no split, the mount held across the pass.
+    /// `seed` runs before the copy so a test can pre-ship files into
+    /// the (otherwise empty) mount.
+    fn run_extended_label_copy(
+        label: Option<&str>,
+        seed: impl FnOnce(&Path),
+    ) -> (CopyOpener, VecReporter) {
+        let opener = CopyOpener::new(u64::MAX);
+        seed(opener.scratch.path());
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            ctx.extended_label = true;
+            ctx.label = label.map(str::to_string);
+            let image = copy_image(Path::new("extended.iso"), 0, ImageKind::Iso);
+            let mut mounted = opener
+                .mount_partition(&Filesystem::Fat32)
+                .expect("the test mount opens");
+            let source = SplitSource {
+                install_size: 4,
+                loader: b"BOOTX64.EFI",
+            };
+            let splitter = FakeSplitter::new(8);
+            run_copy_mounted_with(
+                &mut ctx,
+                &image,
+                &Filesystem::Fat32,
+                &source,
+                mounted.as_mut(),
+                None,
+                &splitter,
+                &dir_payloads,
+            )
+            .expect("the copy must succeed");
+        }
+        (opener, reporter)
+    }
+
+    #[test]
+    fn extended_label_writes_autorun_and_icon_at_the_root() {
+        let (opener, reporter) = run_extended_label_copy(Some("Fancy Label"), |_| {});
+        let dest = opener.scratch.path();
+        let autorun_bytes =
+            std::fs::read(dest.join(autorun::AUTORUN_NAME)).expect("the autorun.inf lands");
+        let icon_bytes = std::fs::read(dest.join(autorun::ICON_NAME)).expect("the icon lands");
+
+        // The icon: a real .ico (reserved 0, type 1).
+        assert_eq!(&icon_bytes[..4], &[0x00, 0x00, 0x01, 0x00]);
+
+        // The autorun.inf: UTF-16LE with a BOM, decoding to text that
+        // carries the section and the sanitised label.
+        assert_eq!(&autorun_bytes[..2], &[0xFF, 0xFE], "the BOM leads");
+        let units: Vec<u16> = autorun_bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let text = String::from_utf16(&units).expect("valid UTF-16");
+        assert!(text.contains("[autorun]"), "{text:?}");
+        assert!(text.contains("label = Fancy Label"), "{text:?}");
+        assert!(
+            reporter.events().iter().any(|event| matches!(
+                event,
+                Event::Message { text, .. } if text.contains("wrote /autorun.inf")
+            )),
+            "the pass reports what it wrote: {:?}",
+            reporter.events()
+        );
+        assert_eq!(opener.releases(), 1, "the mount is released");
+    }
+
+    #[test]
+    fn extended_label_skips_files_the_media_already_ships() {
+        // (a) The media ships only `autorun.inf`: its bytes survive
+        // byte-for-byte and the icon is still written (the per-file
+        // rule; upstream stops the whole pass at the existing .inf).
+        let (opener, _) = run_extended_label_copy(Some("Fancy Label"), |root| {
+            std::fs::write(root.join("autorun.inf"), b"shipped autorun")
+                .expect("the shipped autorun writes");
+        });
+        let dest = opener.scratch.path();
+        assert_eq!(
+            std::fs::read(dest.join(autorun::AUTORUN_NAME)).expect("the shipped autorun survives"),
+            b"shipped autorun",
+            "a shipped autorun.inf is never overwritten"
+        );
+        let icon_bytes =
+            std::fs::read(dest.join(autorun::ICON_NAME)).expect("the icon still lands");
+        assert_eq!(&icon_bytes[..4], &[0x00, 0x00, 0x01, 0x00]);
+
+        // (b) The media ships both files: neither is touched.
+        let (opener, _) = run_extended_label_copy(Some("Fancy Label"), |root| {
+            std::fs::write(root.join("autorun.inf"), b"shipped autorun")
+                .expect("the shipped autorun writes");
+            std::fs::write(root.join("autorun.ico"), b"shipped icon")
+                .expect("the shipped icon writes");
+        });
+        let dest = opener.scratch.path();
+        assert_eq!(
+            std::fs::read(dest.join(autorun::AUTORUN_NAME)).expect("the shipped autorun survives"),
+            b"shipped autorun"
+        );
+        assert_eq!(
+            std::fs::read(dest.join(autorun::ICON_NAME)).expect("the shipped icon survives"),
+            b"shipped icon"
         );
     }
 

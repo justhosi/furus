@@ -390,6 +390,17 @@ pub struct Options {
     /// Rufus's own update pass).
     #[serde(default, skip_serializing_if = "is_false")]
     pub runtime_validation: bool,
+    /// Show an extended volume label on the written media (Rufus 4.16's
+    /// "extended label" option), appended in S40 as the last field.
+    /// `false` (the value on every pre-S40 plan) serializes to nothing,
+    /// so old plans keep their confirm hash — see the versioning
+    /// contract in the crate documentation. When true, the write step
+    /// drops an `autorun.inf` naming the volume's label plus the
+    /// application icon beside it at the media root — the same files
+    /// upstream's `SetAutorun` writes — unless the image already ships
+    /// the file in question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended_label: bool,
 }
 
 /// Partition table scheme.
@@ -640,6 +651,7 @@ mod tests {
                 windows_customization: None,
                 wim_image_index: None,
                 runtime_validation: false,
+                extended_label: false,
             },
             steps: vec![
                 Step::Wipe,
@@ -778,6 +790,40 @@ mod tests {
         let with_text = serde_json::to_string(&with_validation).expect("mutant serialises");
         assert!(
             with_text.contains(r#""runtime_validation":true"#),
+            "the flag rides in options: {with_text}"
+        );
+    }
+
+    #[test]
+    fn extended_label_absent_keeps_the_pre_s40_bytes() {
+        // S40 appended `Options.extended_label` under the
+        // optionally-serialized rule: `false` serializes to nothing, so
+        // a pre-S40 plan's canonical JSON (and therefore its confirm
+        // hash) is byte-for-byte what it was before the field existed.
+        // The observable half of that here: the key is absent from the
+        // serialization, the plan round-trips, and setting it changes
+        // the hash (the field is covered by `confirm` when set).
+        let mut plan = sample();
+        plan.confirm = plan.confirm().expect("sample serialises to canonical JSON");
+        let text = serde_json::to_string(&plan).expect("sample serialises");
+        assert!(
+            !text.contains("extended_label"),
+            "false must serialize to nothing: {text}"
+        );
+        let round: Plan = serde_json::from_str(&text).expect("sample round-trips");
+        assert_eq!(round, plan);
+        assert!(!round.options.extended_label);
+
+        let mut with_label = plan.clone();
+        with_label.options.extended_label = true;
+        let fresh = with_label.confirm().expect("mutant serialises");
+        assert_ne!(
+            fresh, plan.confirm,
+            "true/false must not hash the same (confirm covers the field when set)"
+        );
+        let with_text = serde_json::to_string(&with_label).expect("mutant serialises");
+        assert!(
+            with_text.contains(r#""extended_label":true"#),
             "the flag rides in options: {with_text}"
         );
     }
