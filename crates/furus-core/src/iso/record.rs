@@ -200,6 +200,12 @@ pub fn parse_record(record: &[u8]) -> Result<DirRecord> {
     }
     let _volume_seq = both16(record, 28, 30, "volume sequence number")?;
     let ident_len = usize::from(byte_at(record, 32, "identifier length")?);
+    if ident_len == 0 {
+        return Err(CoreError::invalid(format!(
+            "directory record of {len} bytes has a zero identifier length: refusing a \
+             record with no name"
+        )));
+    }
     // ECMA-119 pads with one byte when the identifier length is even so
     // the system-use tail starts even.
     let pad = if ident_len.is_multiple_of(2) { 1 } else { 0 };
@@ -382,6 +388,34 @@ mod tests {
             .expect("dot-dot parses");
         assert!(parent.is_parent());
         assert!(!parent.is_dot());
+    }
+
+    #[test]
+    fn zero_length_identifier_refused() {
+        // A record with no identifier has no name at all: refuse rather
+        // than listing an empty name a lookup could never match back.
+        let bytes = encode_record(21, 11, 0, b"");
+        let error = parse_record(&bytes).expect_err("a nameless record refuses");
+        let text = error.to_string();
+        assert!(text.contains("zero identifier length"), "{text}");
+        assert!(text.contains("34"), "{text}");
+    }
+
+    #[test]
+    fn one_byte_identifiers_are_plain_names() {
+        // Only the exact bytes 0x00 and 0x01 mean `.`/`..`; any other
+        // single-byte identifier is an ordinary one-character name
+        // (ECMA-119 permits it, and real images carry single-letter
+        // entries), so it parses byte-exact.
+        let plain = parse_record(&encode_record(21, 11, 0, b"A")).expect("a 1-byte name parses");
+        assert_eq!(plain.identifier, b"A");
+        assert!(!plain.is_dot());
+        assert!(!plain.is_parent());
+        let control = parse_record(&encode_record(21, 11, 0, b"\x02"))
+            .expect("any other 1-byte identifier is a name");
+        assert_eq!(control.identifier, vec![0x02]);
+        assert!(!control.is_dot());
+        assert!(!control.is_parent());
     }
 
     #[test]

@@ -4866,3 +4866,102 @@ module doc was wrong and is corrected here).
   No `Plan`/`Options` changes; `RunContext` only.
 
 
+
+### slice 6/9 part d: ISO and UDF bounds
+
+A bounds audit against Rufus found six places where a hostile image
+could make the readers spend unbounded work or hand a hostile name to
+the host; each now refuses (`CoreError` naming the structure and the
+bound) instead of clamping, matching the repo's caps-refuse
+convention. Valid images parse byte-identically: no record ordering,
+name or size changed.
+
+- **Directory length cap** — before: `read_dir_records`
+  (`iso/reader.rs:1388-1392` at `bc6ccaac`) fed
+  `u64::from(dir.data_len)` straight into `div_ceil(SECTOR_BYTES)`, so
+  a record claiming a ~0xFFFFFFFF directory length demanded ~2M sector
+  reads and grew the record vector to ~126M slots before anything
+  parsed. Now: `dir.data_len > MAX_DIR_DATA_LEN` (`0xffff_f800`,
+  Rufus's own cap, `UINT32_MAX - (ISO_BLOCKSIZE - 1)` in
+  `src/libcdio/iso9660/iso9660_fs.c::iso9660_directory_block_count`)
+  refuses naming the extent, the claimed length and the cap. Test:
+  `iso::reader::tests::oversized_directory_length_refused`.
+- **Rock Ridge separator names** — before: `assemble_target`
+  (`iso/rock.rs:1135-1147`) accepted a symlink target starting with
+  `\`, `?` or `:`, and `parse_nm_entry` (`iso/rock.rs:1006-1021`)
+  accepted `NM` name bytes containing `\`, `:` or NUL — bytes that
+  misdirect host-side path handling or make one name resolve as
+  another. Now both refuse naming the offending byte; no rewriting.
+  Tests: `iso::rock::tests::sl_target_starting_with_a_separator_refused`
+  (all three leading bytes, plus separators past the first position
+  staying legal) and
+  `iso::rock::tests::nm_name_with_an_illegal_byte_refused`
+  (`\`/`:`/NUL anywhere in a part, and part-by-part across a chain).
+  Verified first that no existing fixture carries such bytes.
+- **Uncapped NM join** — before: `rock_join_name`
+  (`iso/reader.rs:527-570`) concatenated adjacent `NM` parts with no
+  total bound (a `CE` area may carry unbounded-sized name parts, so a
+  hostile chain could join into megabytes). Now: each part is
+  checked-add into the join and `MAX_ROCK_NAME_BYTES` (1024, generous
+  against any real name — a single `NM` part carries at most 251
+  bytes on disk) refuses naming the path, the cap and the joined
+  length; the name is refused, never truncated. Test:
+  `iso::reader::tests::rock_nm_join_past_the_cap_refuses` (five
+  250-byte parts in a `CE` area join to 1250 and refuse; two join to
+  500 and survive — a record's own 255-byte system-use tail cannot
+  hold the parts, so the fixture goes through `CE`, like the hostile
+  case itself).
+- **Entry cap enforced inside the walks** — before: `IsoReader::walk`
+  (`iso/reader.rs:868`) and `UdfReader::walk` (`udf/reader.rs:755`)
+  materialised the whole tree and only `report.rs` applied
+  `MAX_ENTRIES = 200_000` afterwards. Now both `walk_dir`s refuse at
+  the cap (checked per run before pushing) with
+  `crate::report::MAX_ENTRIES` reused — the literal lives in one
+  place — naming the cap and the path. `TreeIndex::from_iso/from_udf`
+  already mark a refused walk as `truncated`, so indexing behaviour
+  is unchanged. Tests:
+  `iso::reader::tests::walk_past_the_entry_cap_refuses` builds the
+  smallest real tree crossing the cap (flat root, 200100 children of
+  alternating 1-byte identifiers `0x02`/`0x03` so adjacent records
+  never group into one run, ~7 MiB fixture, no file data read — runs
+  in the normal test budget) and asserts the refusal names 200000;
+  `udf::reader::tests::walk_past_the_entry_cap_refuses` tests the
+  counter helper directly (a `walk_dir` call whose `out` vector is
+  pre-filled to the cap refuses on the first child), because a
+  >200000-entry UDF fixture is not buildable: 200000 FIDs at ~40
+  bytes each need ~8 MiB of directory data, past the existing
+  `MAX_DIR_BYTES = 8 MiB` cap, so the direct call is the honest
+  proof and this limitation is stated rather than hidden.
+- **Zero-length identifiers** — before: `parse_record`
+  (`iso/record.rs:202-216`) accepted `ident_len == 0`, producing a
+  record with no name (an empty display name, an unresolvable path).
+  Now refused naming the record length and the zero identifier
+  length. Test: `iso::record::tests::zero_length_identifier_refused`.
+- **1-byte identifiers: audit item refuted (user-approved)** — the
+  audit asked to also refuse a 1-byte identifier other than
+  `0x00`/`0x01`. That is wrong: a 1-byte identifier is an ordinary
+  single-character name — ECMA-119 permits it, Rufus/libcdio treats
+  it as a plain name (`_iso9660_dir_to_statbuf` maps only the exact
+  bytes `0x00`/`0x01` to `.`/`..` and decodes everything else), and
+  this repo's own fixture carries `b"A"` with tests asserting the
+  `/A` listing and lookup. Refusing it would break valid images and
+  the readers' byte-identical contract, so it was dropped with the
+  user's explicit choice; `is_dot`/`is_parent` remain exact-byte
+  comparisons, so no ambiguity arises. The decision is pinned by a
+  test instead of a refusal:
+  `iso::record::tests::one_byte_identifiers_are_plain_names`
+  (`b"A"` and `0x02` parse byte-exact, neither is `.`/`..`).
+- **Checked read-window arithmetic** — before: the opened-file read
+  loop (`iso/reader.rs:1029,1031`) computed `pos + take_usize`
+  unchecked (unreachable in practice at 64-bit, since the buffer is
+  `u32`-sized, but still raw addition). Now `pos.checked_add`
+  produces `end`, and both the slice bounds and the error message
+  use it. No new test: the overflow branch is unreachable with
+  `u32` file sizes on any supported target, and the surrounding
+  window tests already pin the bounds errors.
+
+Explicitly out of scope (unchanged, as before): UDF tag
+version/checksum validation (documented deliberate scope in
+`udf/tag.rs:50-54`), path tables (still unparsed), and
+`IsoReader::open`'s tolerated root-read failure. No public API
+changes; the walk caps reuse `report::MAX_ENTRIES`.

@@ -92,7 +92,22 @@ use crate::iso::rock::RockTimes;
 use crate::iso::rock::detect_susp;
 use crate::iso::rock::parse_attrs;
 use crate::iso::rock::susp_stream;
+use crate::report::MAX_ENTRIES;
 use crate::text::device_text;
+
+/// Hard ceiling on one directory's byte length (Rufus's cap, one sector
+/// short of 4 GiB): a real directory is a few megabytes at most, and a
+/// hostile length near 4 GiB would demand millions of sector reads and
+/// hundreds of millions of record slots before anything parsed. Past
+/// the cap the directory refuses, never clamps.
+const MAX_DIR_DATA_LEN: u32 = 0xffff_f800;
+
+/// Hard ceiling on one joined Rock Ridge alternate name: a real name
+/// fits in a handful of `NM` parts (each part carries at most 251
+/// bytes on disk), so a generous multiple bounds the concatenation a
+/// hostile chain of parts could demand. Past the cap the name refuses
+/// rather than truncating.
+const MAX_ROCK_NAME_BYTES: usize = 1024;
 
 /// Which directory tree an [`IsoReader`] walks: the primary tree, or
 /// the Joliet supplementary tree at escape level 1, 2 or 3 (the
@@ -543,6 +558,21 @@ impl IsoReader {
             }
             for part in &attrs.names {
                 seen_any = true;
+                let next = joined.len().checked_add(part.bytes.len()).ok_or_else(|| {
+                    CoreError::invalid(format!(
+                        "path `{}` overflows its alternate name join at {} bytes: \
+                         refusing",
+                        short_path(path),
+                        joined.len()
+                    ))
+                })?;
+                if next > MAX_ROCK_NAME_BYTES {
+                    return Err(CoreError::invalid(format!(
+                        "path `{}` joins its alternate name past the {MAX_ROCK_NAME_BYTES} \
+                         byte cap at {next} bytes: refusing rather than truncating a name",
+                        short_path(path)
+                    )));
+                }
                 joined.extend_from_slice(&part.bytes);
                 open = part.continues;
                 if !open {
@@ -864,7 +894,9 @@ impl IsoReader {
     /// possible directory loop (path components stay far below
     /// [`MAX_PATH_COMPONENTS`](crate::iso::MAX_PATH_COMPONENTS) since
     /// depth caps them), `CL` relocation is followed, and symlinks list
-    /// but never descend.
+    /// but never descend. Past [`MAX_ENTRIES`](crate::report::MAX_ENTRIES)
+    /// entries the walk refuses rather than materialising an unbounded
+    /// tree.
     pub fn walk(&self) -> Result<Vec<(String, Entry)>> {
         let mut out = Vec::new();
         out.push(("/".to_string(), self.root()));
@@ -897,6 +929,13 @@ impl IsoReader {
             CoreError::invalid(format!("cannot walk `{}`: {error}", short_path(path)))
         })?;
         for run in &group_runs(records) {
+            if out.len() >= MAX_ENTRIES {
+                return Err(CoreError::invalid(format!(
+                    "walk of `{}` reaches the {MAX_ENTRIES} entry cap: refusing rather \
+                     than materialising an unbounded tree",
+                    short_path(path)
+                )));
+            }
             let entry = self.entry_from_chain(run, path).map_err(|error| {
                 CoreError::invalid(format!("cannot walk `{}`: {error}", short_path(path)))
             })?;
@@ -1026,10 +1065,12 @@ impl IsoReader {
                 let bytes = self.read_sector_cached(sector_no)?;
                 let take = remaining.min(SECTOR_BYTES_U64);
                 let take_usize = take as usize;
-                let dest = out.get_mut(pos..pos + take_usize).ok_or_else(|| {
+                let end = pos.checked_add(take_usize).ok_or_else(|| {
+                    CoreError::invalid("file read window overflows the offset arithmetic")
+                })?;
+                let dest = out.get_mut(pos..end).ok_or_else(|| {
                     CoreError::invalid(format!(
-                        "file read window {pos}..{} runs past the {size} byte buffer",
-                        pos + take_usize
+                        "file read window {pos}..{end} runs past the {size} byte buffer"
                     ))
                 })?;
                 let src = bytes.get(..take_usize).ok_or_else(|| {
@@ -1388,6 +1429,13 @@ impl IsoReader {
         let data_len = u64::from(dir.data_len);
         if data_len == 0 {
             return Ok(Vec::new());
+        }
+        if dir.data_len > MAX_DIR_DATA_LEN {
+            return Err(CoreError::invalid(format!(
+                "directory at extent {} claims {data_len} bytes: past the \
+                 {MAX_DIR_DATA_LEN} byte directory cap, refusing",
+                dir.extent_lba
+            )));
         }
         let count = data_len.div_ceil(SECTOR_BYTES_U64);
         let count32 = u32::try_from(count).map_err(|_| {
@@ -3348,6 +3396,136 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("32"), "{text}");
         assert!(text.contains("loop"), "{text}");
+    }
+
+    #[test]
+    fn oversized_directory_length_refused() {
+        // The root record claims nearly 4 GiB of directory data: reading
+        // it would need ~2M sector reads and hundreds of millions of
+        // record slots, so the directory-length cap refuses first,
+        // naming the claimed length and the cap.
+        let mut image = vec![0u8; IMAGE_SECTORS as usize * SECTOR_BYTES];
+        let base = 16 * SECTOR_BYTES;
+        image[base..base + SECTOR_BYTES].copy_from_slice(&primary_sector(
+            "BIG",
+            ROOT_SECTOR,
+            u32::MAX,
+        ));
+        let boot_base = 17 * SECTOR_BYTES;
+        image[boot_base..boot_base + SECTOR_BYTES].copy_from_slice(&boot_sector());
+        let term_base = 18 * SECTOR_BYTES;
+        image[term_base..term_base + SECTOR_BYTES].copy_from_slice(&terminator_sector());
+        let reader = reader_over(&image).expect("descriptors still parse");
+        let error = reader
+            .read_dir("/")
+            .expect_err("the oversized directory refuses");
+        let text = error.to_string();
+        assert!(text.contains(&u64::from(u32::MAX).to_string()), "{text}");
+        assert!(text.contains(&MAX_DIR_DATA_LEN.to_string()), "{text}");
+        assert!(text.contains("cap"), "{text}");
+    }
+
+    #[test]
+    fn rock_nm_join_past_the_cap_refuses() {
+        // The record carries only a `CE`, and the continuation area
+        // holds five chained 250-byte `NM` parts: they join into 1250
+        // bytes, past the join cap, so the name refuses rather than
+        // truncating.
+        let mut parts = Vec::new();
+        for part in 0..5 {
+            let flags = if part < 4 { 1 } else { 0 };
+            parts.push(susp_nm(flags, &[b'x'; 250]));
+        }
+        let rest: Vec<u8> = parts.concat();
+        let head = susp_ce(24, 0, rest.len() as u32);
+        let image = susp_image(
+            &[
+                encode_record_su(
+                    ROOT_SECTOR,
+                    SECTOR_BYTES as u32,
+                    FLAG_DIRECTORY,
+                    b"\x00",
+                    &susp_sp(0),
+                ),
+                encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                encode_record_su(28, 5, 0, b"FILE.TXT;1", &head),
+            ],
+            &[(24, rest)],
+        );
+        let reader = reader_over(&image).expect("the image opens");
+        let error = reader.read_dir("/").expect_err("the long name refuses");
+        let text = error.to_string();
+        assert!(text.contains("1024"), "{text}");
+        assert!(text.contains("1250"), "{text}");
+        // Parts that stay under the cap still join fully.
+        let rest = susp_nm(1, &[b'y'; 250]);
+        let mut rest = rest;
+        rest.extend_from_slice(&susp_nm(0, &[b'y'; 250]));
+        let head = susp_ce(24, 0, rest.len() as u32);
+        let image = susp_image(
+            &[
+                encode_record_su(
+                    ROOT_SECTOR,
+                    SECTOR_BYTES as u32,
+                    FLAG_DIRECTORY,
+                    b"\x00",
+                    &susp_sp(0),
+                ),
+                encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+                encode_record_su(28, 5, 0, b"FILE.TXT;1", &head),
+            ],
+            &[(24, rest)],
+        );
+        let reader = reader_over(&image).expect("the image opens");
+        let listed = reader.read_dir("/").expect("the root lists");
+        assert_eq!(listed[0].file_name(), [b'y'; 500].to_vec());
+    }
+
+    #[test]
+    fn walk_past_the_entry_cap_refuses() {
+        // The smallest tree that crosses MAX_ENTRIES: a flat root with
+        // 200100 single-record children, 1-byte identifiers alternating
+        // 0x02/0x03 so adjacent records never group into one run (34
+        // bytes per record, 60 per sector after `.`/`..` in the first).
+        // The walk must refuse at the cap, naming it, instead of
+        // materialising the whole tree; building and walking the ~7 MiB
+        // fixture stays fast because no file data is ever read.
+        let records_len = 34;
+        let mut records = vec![
+            encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x00"),
+            encode_record(ROOT_SECTOR, SECTOR_BYTES as u32, FLAG_DIRECTORY, b"\x01"),
+        ];
+        for index in 0..200_100 {
+            let ident: &[u8] = if index % 2 == 0 { b"\x02" } else { b"\x03" };
+            records.push(encode_record(0, 0, 0, ident));
+        }
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        for record in records {
+            assert_eq!(record.len(), records_len, "fixtures pack evenly");
+            if current.len() + record.len() > SECTOR_BYTES {
+                chunks.push(std::mem::take(&mut current));
+            }
+            current.extend_from_slice(&record);
+        }
+        chunks.push(current);
+        let dir_len = chunks.len() as u32 * SECTOR_BYTES as u32;
+        let mut image = vec![0u8; (ROOT_SECTOR as usize + chunks.len()) * SECTOR_BYTES];
+        let put = |image: &mut Vec<u8>, sector: u32, bytes: &[u8]| {
+            let base = sector as usize * SECTOR_BYTES;
+            image[base..base + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut image, 16, &primary_sector("BIG", ROOT_SECTOR, dir_len));
+        put(&mut image, 17, &boot_sector());
+        put(&mut image, 18, &terminator_sector());
+        for (index, bytes) in chunks.iter().enumerate() {
+            put(&mut image, ROOT_SECTOR + index as u32, bytes);
+        }
+        let reader = reader_over(&image).expect("the oversized tree opens");
+        let error = reader.walk().expect_err("the oversized tree refuses");
+        let text = error.to_string();
+        assert!(text.contains(&MAX_ENTRIES.to_string()), "{text}");
+        assert!(text.contains("cap"), "{text}");
     }
 
     #[test]

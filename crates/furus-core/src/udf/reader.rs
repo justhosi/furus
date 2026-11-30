@@ -39,6 +39,7 @@ use crate::error::CoreError;
 use crate::error::Result;
 use crate::fs::Volume;
 use crate::fs::udf::Nsr;
+use crate::report::MAX_ENTRIES;
 use crate::text::device_text;
 use crate::udf::LongAd;
 use crate::udf::MAX_FILE_EXTENTS;
@@ -750,7 +751,9 @@ impl UdfReader {
     /// refuses anyway). Descent past
     /// [`MAX_WALK_DEPTH`](crate::udf::MAX_WALK_DEPTH) refuses as a
     /// possible directory loop: corrupt ICBs that cycle refuse here
-    /// rather than hanging. A hostile name containing `/` yields an
+    /// rather than hanging, and past [`MAX_ENTRIES`](crate::report::MAX_ENTRIES)
+    /// entries the walk refuses rather than materialising an unbounded
+    /// tree. A hostile name containing `/` yields an
     /// ambiguous path the entry still carries verbatim.
     pub fn walk(&self) -> Result<Vec<(String, Entry)>> {
         let root = self.root();
@@ -783,6 +786,13 @@ impl UdfReader {
             .read_dir(dir)
             .map_err(|error| CoreError::invalid(format!("cannot walk `{path}`: {error}")))?;
         for child in &children {
+            if out.len() >= MAX_ENTRIES {
+                return Err(CoreError::invalid(format!(
+                    "walk of `{}` reaches the {MAX_ENTRIES} entry cap: refusing rather \
+                     than materialising an unbounded tree",
+                    short_name(path)
+                )));
+            }
             // Paths carry the decoded name verbatim (not the sanitised
             // error form): a hostile `/` inside a name yields an ambiguous
             // path, documented above.
@@ -1886,6 +1896,27 @@ mod tests {
         let reader = open_with(&root, &[(PART_AT + 12, ext_typed_entry(12, &looping, 4))]);
         let error = reader.walk().expect_err("the loop refuses");
         assert!(error.to_string().contains("loop"), "{:?}", error);
+    }
+
+    #[test]
+    fn walk_past_the_entry_cap_refuses() {
+        // A fixture tree that crosses MAX_ENTRIES is not buildable:
+        // 200000 FIDs at ~40 bytes each need ~8 MiB of directory data,
+        // past the MAX_DIR_BYTES cap, so the counter is tested directly
+        // instead — a walk_dir call whose out vector is already at the
+        // cap refuses on the first child, naming the cap.
+        let reader = open_root(&root_data());
+        let root = reader.root();
+        let mut out = Vec::new();
+        for index in 0..MAX_ENTRIES {
+            out.push((format!("/fill{index}"), root.clone()));
+        }
+        let error = reader
+            .walk_dir(&root, "/", 0, &mut out)
+            .expect_err("the capped walk refuses");
+        let text = error.to_string();
+        assert!(text.contains(&MAX_ENTRIES.to_string()), "{text}");
+        assert!(text.contains("cap"), "{text}");
     }
 
     #[test]

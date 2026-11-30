@@ -1017,6 +1017,12 @@ fn parse_nm_entry(
             ))
         })?
         .to_vec();
+    if let Some(&bad) = bytes.iter().find(|byte| matches!(**byte, b'\\' | b':' | 0)) {
+        return Err(CoreError::invalid(format!(
+            "susp NM record carries the illegal name byte 0x{bad:02x}: refusing a name \
+             with a backslash, colon or NUL byte"
+        )));
+    }
     let continues = flags & NM_CONTINUE != 0;
     names.push(AltName { bytes, continues });
     if !continues {
@@ -1138,6 +1144,15 @@ fn assemble_target(area: &[u8]) -> Result<String> {
             target.push(b'/');
         }
         target.extend_from_slice(part);
+    }
+    if let Some(&first) = target.first()
+        && matches!(first, b'\\' | b'?' | b':')
+    {
+        return Err(CoreError::invalid(format!(
+            "symbolic link target starts with `{}`: refusing a separator that \
+             misdirects host-side path handling",
+            first as char
+        )));
     }
     String::from_utf8(target).map_err(|_| {
         CoreError::invalid(format!(
@@ -1947,6 +1962,47 @@ mod tests {
         let attrs =
             parse_attrs(&sl(0, &[(COMP_PARENT, b"..")]), false, false).expect("the parent parses");
         assert_eq!(attrs.symlink_target.as_deref(), Some(".."));
+    }
+
+    #[test]
+    fn sl_target_starting_with_a_separator_refuses() {
+        // `\`, `?` and `:` as the target's first byte each misdirect
+        // host-side path handling, so the target refuses instead of
+        // listing a target nobody may resolve.
+        for (bad, label) in [
+            (&b"\\drive\\path"[..], "backslash"),
+            (&b"?query"[..], "question"),
+            (&b":path"[..], "colon"),
+        ] {
+            let error = parse_attrs(&sl(0, &[(0, bad)]), false, false)
+                .expect_err("a separator-leading target refuses");
+            let text = error.to_string();
+            assert!(text.contains("starts with"), "{label}: {text}");
+            assert!(text.contains("symbolic link"), "{label}: {text}");
+        }
+        // The same bytes past the first position stay harmless.
+        let attrs = parse_attrs(&sl(0, &[(0, b"a\\b?c:d")]), false, false)
+            .expect("separators inside the target are fine");
+        assert_eq!(attrs.symlink_target.as_deref(), Some("a\\b?c:d"));
+    }
+
+    #[test]
+    fn nm_name_with_an_illegal_byte_refuses() {
+        // `\`, `:` and NUL are name separators a hostile image could
+        // use to make one name resolve as another, so every byte
+        // refuses, wherever it sits in the part.
+        for bad in [&b"\\evil"[..], &b"co:lon"[..], &b"nul\0byte"[..]] {
+            let error =
+                parse_attrs(&nm(0, bad), false, false).expect_err("an illegal name byte refuses");
+            let text = error.to_string();
+            assert!(text.contains("illegal name byte"), "{text}");
+            assert!(text.contains("susp NM record"), "{text}");
+        }
+        // A multi-part join is checked part by part.
+        let mut head = nm(NM_CONTINUE, b"first");
+        head.extend_from_slice(&nm(0, b"se:cond"));
+        let error = parse_attrs(&head, false, false).expect_err("the bad part refuses");
+        assert!(error.to_string().contains("illegal name byte"), "{error}");
     }
 
     #[test]
