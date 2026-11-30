@@ -60,6 +60,11 @@ pub(crate) struct RunContext<'a> {
     /// Run-wide options (verify, retry policy): carried here so step
     /// signatures stay stable as slices add knobs.
     pub(crate) options: RunOptions,
+    /// The plan's `runtime_validation` choice, read by the copy step
+    /// when its walk finishes (see [`media_validation`], S40 slice 5
+    /// part a). It rides the context instead of a new parameter
+    /// through the write arm's signatures.
+    pub(crate) runtime_validation: bool,
 }
 
 impl<'a> RunContext<'a> {

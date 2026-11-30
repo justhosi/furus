@@ -20,6 +20,7 @@ pub mod badblocks;
 pub(crate) mod bootloader;
 pub(crate) mod decompress;
 pub mod event;
+pub(crate) mod media_validation;
 pub mod mkfs;
 pub mod mklabel;
 pub mod mkpart;
@@ -218,6 +219,7 @@ pub fn run(
         reporter,
         cancelled,
         options: *options,
+        runtime_validation: plan.options.runtime_validation,
     };
     let mut steps = Vec::new();
     for (index, step) in plan.steps.iter().enumerate() {

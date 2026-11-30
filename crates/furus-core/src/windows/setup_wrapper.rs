@@ -56,7 +56,14 @@ const BUILD_FLOOR: u32 = 26000;
 /// digest, only when the bypass is on): keeping the gate inside
 /// [`apply_with`] means tests drive the exact production sequence, and
 /// the pinned assets always resolve in a real run.
-pub(crate) fn apply(reporter: &mut dyn Reporter, root: &Path, arch: WindowsArch) -> Result<()> {
+///
+/// Returns the media-relative paths the flow rewrote — empty when a
+/// gate skipped it (see [`apply_with`]).
+pub(crate) fn apply(
+    reporter: &mut dyn Reporter,
+    root: &Path,
+    arch: WindowsArch,
+) -> Result<Vec<String>> {
     let payload = match arch {
         WindowsArch::Amd64 => Some(crate::boot::load(Resource::SetupWrapperX64)?),
         WindowsArch::Arm64 => Some(crate::boot::load(Resource::SetupWrapperArm64)?),
@@ -72,12 +79,18 @@ pub(crate) fn apply(reporter: &mut dyn Reporter, root: &Path, arch: WindowsArch)
 /// `payload` must carry exactly the arch's own resource — the check
 /// below refuses a mismatch by name, because a wrong wrapper written
 /// over `setup.exe` would be worse than none.
+///
+/// Returns the media-relative paths the flow rewrote: `setup.exe` and
+/// `setup.dll` once the wrapper landed, plus
+/// `sources/appraiserres.dll` when that swap ran. Every gate's skip
+/// branch returns an empty list, so an empty return means "nothing on
+/// this media was touched".
 pub(crate) fn apply_with(
     reporter: &mut dyn Reporter,
     root: &Path,
     arch: WindowsArch,
     payload: Option<&Payload>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Gate 1 — the build. The applied tree's install payload is the
     // source of truth (the plan carries no build; see
     // `windows_build_at_path`). Unknown or below the floor: one info
@@ -95,7 +108,7 @@ pub(crate) fn apply_with(
                     "windows: skipping the in-place upgrade setup.exe wrapper: image build {build} is below the {BUILD_FLOOR} floor"
                 ),
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
         None => {
             info(
@@ -104,7 +117,7 @@ pub(crate) fn apply_with(
                     "windows: skipping the in-place upgrade setup.exe wrapper: unknown build (the {BUILD_FLOOR} floor applies)"
                 ),
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
     }
     // Gate 2 — the root `setup.exe`. Rufus reads the root file only: an
@@ -120,14 +133,14 @@ pub(crate) fn apply_with(
                 reporter,
                 "windows: root setup.exe is not a regular file; skipping the in-place upgrade wrapper",
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             info(
                 reporter,
                 "windows: no setup.exe at the root of the mounted tree; skipping the in-place upgrade wrapper",
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(error) => return Err(CoreError::io(&setup_exe, error)),
     }
@@ -140,7 +153,7 @@ pub(crate) fn apply_with(
                 reporter,
                 "windows: unsupported image arch x86 -- in-place upgrade wrapper will not be added",
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
     };
     let payload = match payload {
@@ -178,7 +191,7 @@ pub(crate) fn apply_with(
             reporter,
             "windows: the in-place upgrade setup.exe wrapper is already applied (setup.dll is present)",
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Rename the original out of the way first, then write the
     // wrapper: the reverse order would strand the original bytes with
@@ -218,21 +231,28 @@ pub(crate) fn apply_with(
     // media that skipped out above is never touched here. A symlinked
     // component refuses with `InvalidInput` and propagates — never
     // followed.
-    apply_appraiserres(reporter, root)
+    let mut touched = vec!["setup.exe".to_string(), "setup.dll".to_string()];
+    if let Some(dll) = apply_appraiserres(reporter, root)? {
+        touched.push(dll);
+    }
+    Ok(touched)
 }
 
 /// The `appraiserres.dll` half of the bypass: rename the real DLL to
 /// `appraiserres.bak` and create the empty placeholder.
 ///
-/// An empty DLL (whatever produced it — an earlier run's placeholder,
-/// or a media that ships one) is already the applied state: renaming a
-/// 0-byte file over the `.bak` would destroy the real DLL behind it,
-/// so that state is reported and left alone. A DLL that does not
-/// resolve is simply reported — upstream creates the placeholder even
-/// when the DLL is absent, but this flow's only prescribed writes are
-/// the rename-plus-placeholder pair and the already-applied case, and
-/// an ISO without the DLL is not a bypass target's shape.
-fn apply_appraiserres(reporter: &mut dyn Reporter, root: &Path) -> Result<()> {
+/// Returns the media-relative path of the swapped placeholder
+/// (`sources/appraiserres.dll`), or `None` when the half skipped: an
+/// absent or non-regular DLL is reported and left alone, and an empty
+/// DLL (whatever produced it — an earlier run's placeholder, or a
+/// media that ships one) is already the applied state — renaming a
+/// 0-byte file over the `.bak` would destroy the real DLL behind it.
+/// A DLL that does not resolve is simply reported — upstream creates
+/// the placeholder even when the DLL is absent, but this flow's only
+/// prescribed writes are the rename-plus-placeholder pair and the
+/// already-applied case, and an ISO without the DLL is not a bypass
+/// target's shape.
+fn apply_appraiserres(reporter: &mut dyn Reporter, root: &Path) -> Result<Option<String>> {
     // The `appraiserres` half ...
     let dll = find_case_insensitive(root, "sources/appraiserres.dll")?;
     let meta = match std::fs::symlink_metadata(&dll) {
@@ -242,7 +262,7 @@ fn apply_appraiserres(reporter: &mut dyn Reporter, root: &Path) -> Result<()> {
                 reporter,
                 "windows: sources/appraiserres.dll is absent; leaving it as is",
             );
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(CoreError::io(&dll, error)),
     };
@@ -251,14 +271,14 @@ fn apply_appraiserres(reporter: &mut dyn Reporter, root: &Path) -> Result<()> {
             reporter,
             "windows: sources/appraiserres.dll is not a regular file; leaving it as is",
         );
-        return Ok(());
+        return Ok(None);
     }
     if meta.len() == 0 {
         info(
             reporter,
             "windows: the appraiserres bypass is already applied (the placeholder is empty)",
         );
-        return Ok(());
+        return Ok(None);
     }
     let bak = match dll.parent() {
         Some(parent) => parent.join("appraiserres.bak"),
@@ -276,7 +296,7 @@ fn apply_appraiserres(reporter: &mut dyn Reporter, root: &Path) -> Result<()> {
         reporter,
         "windows: renamed sources/appraiserres.dll to sources/appraiserres.bak and created an empty appraiserres.dll placeholder",
     );
-    Ok(())
+    Ok(Some("sources/appraiserres.dll".to_string()))
 }
 
 /// Create (or truncate) `path` and write `bytes` whole, naming the

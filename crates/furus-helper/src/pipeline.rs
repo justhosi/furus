@@ -402,6 +402,7 @@ mod tests {
                 msdos_dir: None,
                 windows_customization: None,
                 wim_image_index: None,
+                runtime_validation: false,
             },
             steps,
             confirm: String::new(),

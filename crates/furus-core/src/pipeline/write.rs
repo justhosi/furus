@@ -49,6 +49,7 @@ use crate::pipeline::decompress::kind_name;
 use crate::pipeline::decompress::tool_for;
 use crate::pipeline::event::Event;
 use crate::pipeline::event::Reporter;
+use crate::pipeline::media_validation;
 use crate::pipeline::opener::MountedPartition;
 use crate::pipeline::steps::RunContext;
 use crate::windows::arch::WindowsArch;
@@ -747,7 +748,11 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64, path: &str) -> Result
 /// it (for the mount and the FAT32 pre-flight).
 /// `windows_customization` is the plan's Windows User Experience
 /// choices: only the `Copy` arm reads it (for the answer file and the
-/// optional CA-2023 loader swap); the `Dd` arm ignores it.
+/// optional CA-2023 loader swap); the `Dd` arm ignores it. The plan's
+/// runtime media-validation flag rides
+/// [`RunContext::runtime_validation`](crate::pipeline::steps::RunContext)
+/// and is read in the copy arm once the walk finishes (see
+/// [`media_validation`]).
 pub(crate) fn run(
     ctx: &mut RunContext<'_>,
     mode: &WriteMode,
@@ -1276,10 +1281,35 @@ fn run_copy_mounted_with(
             // `release` would race a real unmount. A failure here
             // follows the same teardown rule as a failed walk — the
             // mount is released and the WUE error is the one reported.
-            if let Some(cfg) = windows_customization
-                && let Err(error) = apply_windows_customization(ctx, mounted.path(), cfg, arch)
-            {
-                release_after_failure(ctx, mounted, "the windows customization");
+            let modified = if let Some(cfg) = windows_customization {
+                match apply_windows_customization(ctx, mounted.path(), cfg, arch) {
+                    Ok(modified) => modified,
+                    Err(error) => {
+                        release_after_failure(ctx, mounted, "the windows customization");
+                        return Err(error);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            // Runtime media validation (S40, slice 5 part a): the
+            // loader install and the record update land while the
+            // mount is still held, after the customization so a
+            // swapped `_EX` loader is what the validation pass moves
+            // to `_original` — the same order upstream runs the two
+            // passes in. The pass itself no-ops when validation is off
+            // and the media ships no record.
+            let cancelled = ctx.cancelled;
+            if let Err(error) = media_validation::apply(
+                mounted.path(),
+                Some(arch),
+                ctx.runtime_validation,
+                &modified,
+                &|resource| crate::boot::load(resource),
+                &mut *ctx.reporter,
+                cancelled,
+            ) {
+                release_after_failure(ctx, mounted, "the media validation");
                 return Err(error);
             }
             mounted.release()?;
@@ -1310,12 +1340,19 @@ fn run_copy_mounted_with(
 /// it to Windows To Go). `None` was handled by the caller, and a cfg
 /// that renders no XML writes no file — a plan that only asks for
 /// CA-2023 bootloaders changes exactly one file, the fallback loader.
+///
+/// Returns the media-relative paths the step rewrote (the answer
+/// file, the `_EX` loader destination, the setup wrapper pair and the
+/// `appraiserres.dll` placeholder, whichever applied): the runtime
+/// media-validation pass must hash those bytes fresh instead of
+/// trusting any shipped digest (S40 slice 5 part a).
 fn apply_windows_customization(
     ctx: &mut RunContext<'_>,
     root: &Path,
     cfg: &WindowsCustomization,
     arch: WindowsArch,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut modified = Vec::new();
     // The plan carries no image architecture: `arch` was detected
     // from the image's EFI loader before the walk, with amd64 as the
     // explicit fallback (also the generator's normalisation for x86).
@@ -1330,18 +1367,21 @@ fn apply_windows_customization(
         };
         refuse_symlink_chain(root, &path, "write", "autounattend.xml")?;
         std::fs::write(&path, xml.as_bytes()).map_err(|error| CoreError::io(&path, error))?;
+        modified.push("autounattend.xml".to_string());
         ctx.reporter.event(Event::Message {
             level: "info",
             text: "windows: wrote /autounattend.xml".to_string(),
         });
     }
-    if cfg.use_ca_2023_bootloaders {
-        replace_with_ex_loader(ctx, root, arch)?;
+    if cfg.use_ca_2023_bootloaders
+        && let Some(dest) = replace_with_ex_loader(ctx, root, arch)?
+    {
+        modified.push(dest);
     }
     if cfg.bypass_tpm_secure_boot_ram {
-        setup_wrapper::apply(ctx.reporter, root, arch)?;
+        modified.extend(setup_wrapper::apply(ctx.reporter, root, arch)?);
     }
-    Ok(())
+    Ok(modified)
 }
 
 /// Replace the firmware fallback loader (`EFI/Boot/<arch>.EFI`) with a
@@ -1353,7 +1393,15 @@ fn apply_windows_customization(
 /// A symlinked candidate (or one behind a symlinked ancestor) is
 /// skipped, never followed; every path written is guarded from the
 /// mount root down. Real I/O errors propagate.
-fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path, arch: WindowsArch) -> Result<()> {
+///
+/// Returns the media-relative path of the loader that was replaced
+/// (`None` when no candidate applied), for the media-validation
+/// record.
+fn replace_with_ex_loader(
+    ctx: &mut RunContext<'_>,
+    root: &Path,
+    arch: WindowsArch,
+) -> Result<Option<String>> {
     const CANDIDATES: [&str; 3] = [
         "efi/microsoft/boot/bootmgfw_ex.efi",
         "EFI/MICROSOFT/BOOT/BOOTMGFW_EX.EFI",
@@ -1381,7 +1429,7 @@ fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path, arch: WindowsAr
                 arch.firmware_loader_name()
             ),
         });
-        return Ok(());
+        return Ok(None);
     };
     // Resolve the mixed-case `EFI/Boot` directory against the actual
     // destination instead of writing a second, differently-cased copy
@@ -1416,7 +1464,12 @@ fn replace_with_ex_loader(ctx: &mut RunContext<'_>, root: &Path, arch: WindowsAr
             dest.file_name().unwrap_or_default().to_string_lossy()
         ),
     });
-    Ok(())
+    Ok(Some(
+        dest.strip_prefix(root)
+            .unwrap_or(&dest)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    ))
 }
 
 /// Is `path` a regular file we may read as an `_EX` loader, with no
@@ -1920,6 +1973,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -1964,6 +2018,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -1998,6 +2053,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2124,6 +2180,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter,
             cancelled,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2345,6 +2402,7 @@ mod tests {
                 logger: Logger::new(Level::Info),
                 reporter: &mut reporter,
                 cancelled: &never,
+                runtime_validation: false,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,
@@ -2392,6 +2450,7 @@ mod tests {
                 logger: Logger::new(Level::Info),
                 reporter: &mut reporter,
                 cancelled: &never,
+                runtime_validation: false,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,

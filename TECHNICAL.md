@@ -4506,3 +4506,76 @@ and no new crate, keeping the JSON contract exactly as part a shipped it.
   3-finding GUI cap are display budget, not truth — the full vec is always
   in `--json`, and both "N more" lines say the truncation happened rather
   than hiding it.
+
+## S40 (Rufus 4.16 parity) — slice 5/9, part a: runtime media validation
+
+Rufus 4.16 keeps a `md5sum.txt` record true across its media edits
+(`UpdateMD5Sum`, upstream `src/hash.c`, decompiled `0x140045a90`) and — when
+the user asks for validation — installs the pinned uefi-md5sum EFI loader as
+the firmware fallback so the stick verifies itself on every boot. This slice
+lands that pass over the copied tree, in
+`crates/furus-core/src/pipeline/media_validation.rs` (the pipeline wiring:
+`RunContext.runtime_validation` from `plan.options.runtime_validation`, the
+copy step calling `media_validation::apply` after the customization pass while
+the mount is still held, with the production payload seam
+`&|r| crate::boot::load(r)`).
+
+### Format and tolerant parsing
+
+The record is the classic `md5sum` layout with Rufus's one extension — an
+optional `# md5sum_totalbytes = 0x…` header whose value is the sum of the
+sizes of the files the list references — all held by the pure format layer
+`crates/furus-core/src/md5sum.rs` (renderer, tolerant parser, streaming
+`md5_file_digest`). Parsing never fails a media: CRLF endings, blank lines,
+comments, garbage lines, short or non-hex digests are skipped per line;
+absolute paths, `..`/`.` components, backslashes and empty components are
+rejected outright so a hostile ISO cannot address outside the mount. Parsing
+is decoupled from the tree: entries arrive size 0 and the pass fills sizes
+from the walk. The digest region is validated over bytes before any `&str`
+slicing: a line whose first 32 bytes are not all ASCII hex (a multi-byte
+character striding byte 32, e.g. a lossy `U+FFFD` from a foreign record) is
+skipped like any other garbage, never a slice panic.
+
+### The pass
+
+- **When it runs**: validation on, or a shipped record exists (`md5sum.txt`
+  or the Debian-style `MD5SUMS`, probed case-insensitively); a record above
+  the 64 MiB cap upstream enforces no-ops the pass with a warning, said out
+  loud instead of silently. The cap is checked on the metadata and
+  re-checked on the actual bounded read (`take(cap + 1)`), so a record
+  growing past the cap mid-read still cannot be pulled into memory whole.
+- **Loader install** (validation on): the image-arch payload always lands at
+  `efi/boot/boot<arch>.efi`, the media's loader renamed to
+  `boot<arch>_original.efi` first — a rename failure skips that loader (the
+  upstream `MoveFileEx` + `continue`), a payload write failure renames back
+  and fails the run. Any other `boot<suffix>.efi` the media implies gets its
+  own payload the same way; an existing `_original` file means a previous run
+  applied the pass, so the loader is left alone (idempotent rerun). The arch
+  map is amd64→x64, arm64→aa64, and x86 **down-mapped to ia32** (furus has no
+  separate i386 image arch, mirroring the WUE down-map); the ia64 and ebc
+  suffixes have no pinned payload here and are left untouched. All loader
+  writes go through the same symlink-refusing guard as every other write
+  into the mounted tree.
+- **Record update**: a fresh walk of the destination tree (symlinks skipped
+  entirely — never descended, never listed) drives the list; a shipped
+  entry for a still-present file keeps its shipped digest, everything the
+  customization modified and every installed payload is hashed fresh,
+  streaming, cancellation checked per chunk, progress on the `"write"` step
+  (one final progress line even when every file reused a shipped digest
+  and nothing was hashed).
+  A shipped line naming a loader the pass just moved is rewritten to the
+  `_original` path (the digest still describes those bytes). The record
+  renders in path order and is written to `md5sum.txt` at the root, header
+  omitted when the total is zero (as upstream does).
+
+### Deliberate deviations from Rufus's own update pass
+
+- **Sorted output** — Rufus rewrites in extraction order; furus renders in
+  path order (deterministic, and the loader parses the whole file either way).
+- **Fresh walk reusing shipped digests** — Rufus rewrites its record in place
+  and keeps lines for files that may have vanished; furus rebuilds from the
+  tree, so stale entries drop and case differences in the shipped spelling
+  still match (case-insensitive keys).
+- **`MD5SUMS` accepted** — Rufus reads only `md5sum.txt`; a media shipping
+  the Debian spelling gets the same treatment, the rendered record is always
+  `md5sum.txt` and a shipped `MD5SUMS` is left untouched beside it.

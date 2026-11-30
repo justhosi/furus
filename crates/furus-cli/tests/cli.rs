@@ -764,6 +764,7 @@ fn plan_windows_customization_round_trips_into_the_plan() {
                 ..furus_proto::WindowsCustomization::default()
             }),
             wim_image_index: None,
+            runtime_validation: false,
         },
         "only the four requested WUE fields are set; the rest stay default"
     );

@@ -378,6 +378,18 @@ pub struct Options {
     /// executor keeps its old fallback (the WIM's boot index, then 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wim_image_index: Option<u32>,
+    /// Verify the copied Windows media at boot with the pinned
+    /// uefi-md5sum EFI loader, appended in S40 as the last field (Rufus
+    /// 4.16's runtime media validation). `false` (the value on every
+    /// pre-S40 plan) serializes to nothing, so old plans keep their
+    /// confirm hash — see the versioning contract in the crate
+    /// documentation. With the flag off and no shipped `md5sum.txt` on
+    /// the image, the media is written byte-identically to a run
+    /// without the feature; when the image does ship a record, that
+    /// record is still updated for the files furus modified (matching
+    /// Rufus's own update pass).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub runtime_validation: bool,
 }
 
 /// Partition table scheme.
@@ -627,6 +639,7 @@ mod tests {
                 msdos_dir: None,
                 windows_customization: None,
                 wim_image_index: None,
+                runtime_validation: false,
             },
             steps: vec![
                 Step::Wipe,
@@ -732,6 +745,40 @@ mod tests {
         assert!(
             with_text.contains(r#""wim_image_index":2"#),
             "the 1-based index rides in options: {with_text}"
+        );
+    }
+
+    #[test]
+    fn runtime_validation_absent_keeps_the_pre_s40_bytes() {
+        // S40 appended `Options.runtime_validation` under the
+        // optionally-serialized rule: `false` serializes to nothing, so
+        // a pre-S40 plan's canonical JSON (and therefore its confirm
+        // hash) is byte-for-byte what it was before the field existed.
+        // The observable half of that here: the key is absent from the
+        // serialization, the plan round-trips, and setting it changes
+        // the hash (the field is covered by `confirm` when set).
+        let mut plan = sample();
+        plan.confirm = plan.confirm().expect("sample serialises to canonical JSON");
+        let text = serde_json::to_string(&plan).expect("sample serialises");
+        assert!(
+            !text.contains("runtime_validation"),
+            "false must serialize to nothing: {text}"
+        );
+        let round: Plan = serde_json::from_str(&text).expect("sample round-trips");
+        assert_eq!(round, plan);
+        assert!(!round.options.runtime_validation);
+
+        let mut with_validation = plan.clone();
+        with_validation.options.runtime_validation = true;
+        let fresh = with_validation.confirm().expect("mutant serialises");
+        assert_ne!(
+            fresh, plan.confirm,
+            "true/false must not hash the same (confirm covers the field when set)"
+        );
+        let with_text = serde_json::to_string(&with_validation).expect("mutant serialises");
+        assert!(
+            with_text.contains(r#""runtime_validation":true"#),
+            "the flag rides in options: {with_text}"
         );
     }
 

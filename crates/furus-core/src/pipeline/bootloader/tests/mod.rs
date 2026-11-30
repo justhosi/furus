@@ -333,6 +333,7 @@ fn run_context_table<'a>(
         logger: crate::log::Logger::new(crate::log::Level::Info),
         reporter,
         cancelled: &|| false,
+        runtime_validation: false,
         options: crate::pipeline::RunOptions {
             verify: false,
             badblocks: false,

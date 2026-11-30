@@ -147,6 +147,7 @@ pub mod i18n;
 pub mod image;
 pub mod iso;
 pub mod log;
+pub mod md5sum;
 pub mod part;
 pub mod partition;
 pub mod paths;

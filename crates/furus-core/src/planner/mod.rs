@@ -663,6 +663,9 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             msdos_dir,
             windows_customization: options.windows_customization.clone(),
             wim_image_index: options.wim_image_index,
+            // S40 part a: the flag is threaded straight from the plan
+            // into the copy step; the front ends opt in in part b.
+            runtime_validation: false,
         },
         steps,
         confirm: String::new(),

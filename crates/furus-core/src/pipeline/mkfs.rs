@@ -373,6 +373,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -416,6 +417,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -450,6 +452,7 @@ mod tests {
             logger: Logger::new(Level::Info),
             reporter: &mut bad_reporter,
             cancelled: &never,
+            runtime_validation: false,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,

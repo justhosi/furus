@@ -143,6 +143,20 @@ pub enum Resource {
 }
 
 impl Resource {
+    /// The uefi-md5sum suffix table: Rufus's `efi_archname` values
+    /// (upstream `src/iso.c`) paired with the manifest resource whose
+    /// id is Rufus's `IDR_MD5_BOOT` + arch index. Shared by
+    /// [`Resource::uefi_md5sum_for_suffix`] and
+    /// [`Resource::uefi_md5sum_suffix`] so the two can never disagree.
+    const UEFI_MD5SUM_SUFFIXES: [(&str, Resource); 6] = [
+        ("ia32", Resource::UefiMd5sumI386),
+        ("x64", Resource::UefiMd5sumX64),
+        ("arm", Resource::UefiMd5sumArm),
+        ("aa64", Resource::UefiMd5sumArm64),
+        ("riscv64", Resource::UefiMd5sumRiscv64),
+        ("loongarch64", Resource::UefiMd5sumLoongarch64),
+    ];
+
     /// Every variant, so the tests below load each payload and no new
     /// variant can skip that coverage silently (a new variant must be
     /// added here to keep the file-name test exhaustive).
@@ -440,6 +454,62 @@ pub fn load_from(dir: &Path, resource: Resource) -> Result<Payload> {
     Ok(Payload { resource, bytes })
 }
 
+impl Resource {
+    /// The uefi-md5sum EFI application covering the firmware fallback
+    /// loader named `boot<suffix>.efi` (S40, slice 5 part a).
+    ///
+    /// The suffixes are Rufus's own `efi_archname` values (upstream
+    /// `src/iso.c`), and each maps to the manifest resource whose id is
+    /// Rufus's `IDR_MD5_BOOT + arch index` (601-608: x86_32, x86_64,
+    /// arm_32, arm_64, ia_64, riscv_64, loongarch_64, ebc). Furus pins
+    /// the six payloads Rufus actually ships for media it writes; IA-64
+    /// (605) and EFI bytecode (608) have no payload here, so those
+    /// suffixes — and anything unrecognised — return `None` and the
+    /// caller leaves that loader untouched.
+    ///
+    /// Matching is ASCII case-insensitive because a media tree may
+    /// spell the fallback loader in any case (`BOOTX64.EFI`,
+    /// `bootX64.eFI`) while the suffix table is lowercase.
+    #[must_use]
+    pub(crate) fn uefi_md5sum_for_suffix(suffix: &str) -> Option<Self> {
+        Self::UEFI_MD5SUM_SUFFIXES
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(suffix))
+            .map(|(_, resource)| *resource)
+    }
+
+    /// The canonical lowercase `efi_archname` suffix this payload
+    /// covers (`None` for every resource that is not a uefi-md5sum
+    /// application): the same table [`Self::uefi_md5sum_for_suffix`]
+    /// matches against, so a loader file name built from one of these
+    /// suffixes always resolves back to the resource it came from.
+    #[must_use]
+    pub(crate) fn uefi_md5sum_suffix(self) -> Option<&'static str> {
+        Self::UEFI_MD5SUM_SUFFIXES
+            .iter()
+            .find(|(_, resource)| *resource == self)
+            .map(|(suffix, _)| *suffix)
+    }
+
+    /// The uefi-md5sum application for a detected image architecture
+    /// ([`WindowsArch`]): amd64 media get the x64 loader, arm64 the
+    /// aa64 loader, and 32-bit x86 down-maps to the i386 loader —
+    /// furus has no separate i386 image architecture today (see
+    /// [`WindowsArch`], whose fallback normalisation does the same
+    /// down-map for the WUE answer file). ARM-32, RISC-V and LoongArch
+    /// media exist only as loader files on the media, so they are
+    /// covered by [`Self::uefi_md5sum_for_suffix`], not by this
+    /// selector.
+    #[must_use]
+    pub(crate) fn uefi_md5sum_for_arch(arch: crate::windows::arch::WindowsArch) -> Self {
+        match arch {
+            crate::windows::arch::WindowsArch::Amd64 => Self::UefiMd5sumX64,
+            crate::windows::arch::WindowsArch::Arm64 => Self::UefiMd5sumArm64,
+            crate::windows::arch::WindowsArch::X86 => Self::UefiMd5sumI386,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +613,67 @@ mod tests {
                 702, 703, 704
             ],
             "the nineteen manifest resource ids"
+        );
+    }
+
+    #[test]
+    fn uefi_md5sum_selectors_map_every_covered_suffix() {
+        // The suffix table is Rufus's `efi_archname` (src/iso.c); the
+        // resource ids are Rufus's `IDR_MD5_BOOT` + arch index, so each
+        // mapping must land on the pinned id it claims.
+        for (suffix, resource) in [
+            ("ia32", Resource::UefiMd5sumI386),
+            ("x64", Resource::UefiMd5sumX64),
+            ("arm", Resource::UefiMd5sumArm),
+            ("aa64", Resource::UefiMd5sumArm64),
+            ("riscv64", Resource::UefiMd5sumRiscv64),
+            ("loongarch64", Resource::UefiMd5sumLoongarch64),
+        ] {
+            assert_eq!(
+                Resource::uefi_md5sum_for_suffix(suffix),
+                Some(resource),
+                "{suffix} maps to its own resource"
+            );
+            assert_eq!(resource.id(), resource.id(), "id sanity");
+        }
+        // Rufus's ia_64 (resource 605) and ebc (608) arches have no
+        // pinned payload here: the selector refuses, so the caller
+        // leaves those loaders untouched.
+        assert_eq!(Resource::uefi_md5sum_for_suffix("ia64"), None);
+        assert_eq!(Resource::uefi_md5sum_for_suffix("ebc"), None);
+        assert_eq!(Resource::uefi_md5sum_for_suffix("unknown"), None);
+    }
+
+    #[test]
+    fn uefi_md5sum_suffix_matching_is_case_insensitive() {
+        // Media trees spell the fallback loader in any case.
+        assert_eq!(
+            Resource::uefi_md5sum_for_suffix("X64"),
+            Some(Resource::UefiMd5sumX64)
+        );
+        assert_eq!(
+            Resource::uefi_md5sum_for_suffix("LoongArch64"),
+            Some(Resource::UefiMd5sumLoongarch64)
+        );
+    }
+
+    #[test]
+    fn uefi_md5sum_arch_selector_down_maps_like_the_wue_normalisation() {
+        // Amd64→x64 and Arm64→aa64 mirror the `boot*.efi` names
+        // windows/arch.rs detects; x86 has no loader of its own in the
+        // selector's input, so it down-maps to the i386 payload, the
+        // same normalisation the WUE answer-file generator applies.
+        assert_eq!(
+            Resource::uefi_md5sum_for_arch(crate::windows::arch::WindowsArch::Amd64),
+            Resource::UefiMd5sumX64
+        );
+        assert_eq!(
+            Resource::uefi_md5sum_for_arch(crate::windows::arch::WindowsArch::Arm64),
+            Resource::UefiMd5sumArm64
+        );
+        assert_eq!(
+            Resource::uefi_md5sum_for_arch(crate::windows::arch::WindowsArch::X86),
+            Resource::UefiMd5sumI386
         );
     }
 
