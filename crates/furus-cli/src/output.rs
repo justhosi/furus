@@ -353,6 +353,11 @@ pub(crate) fn print_human_plan(built: &Plan) {
         human_lead(built.options.persistence),
         human_lead(built.options.show_all),
     );
+    // S40 part b: the runtime-validation choice is only a line when it
+    // was asked for; the off case keeps the pre-S40 human bytes exactly.
+    if built.options.runtime_validation {
+        println!("runtime-validation: yes");
+    }
     if let Some(ref wue) = built.options.windows_customization
         && !wue.is_empty()
     {

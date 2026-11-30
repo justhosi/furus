@@ -309,6 +309,11 @@ pub(crate) enum Command {
         /// at 1 (see `furus analyze`).
         #[arg(long, value_name = "N", value_parser = parse_wim_image_index)]
         win_image_index: Option<u32>,
+        /// Verify the copied Windows media at boot with the pinned
+        /// uefi-md5sum EFI loader (Rufus 4.16's runtime media validation,
+        /// S40 part b).
+        #[arg(long)]
+        runtime_validation: bool,
     },
 
     /// Execute a previously saved plan file.
@@ -342,6 +347,12 @@ pub(crate) enum Command {
         /// indices start at 1 (see `furus analyze`).
         #[arg(long, value_name = "N", value_parser = parse_wim_image_index)]
         win_image_index: Option<u32>,
+        /// Turn on runtime media validation for the saved plan (the
+        /// `plan --runtime-validation` choice without re-planning). The
+        /// plan file's own confirm hash is still verified first; the
+        /// override is then sealed the same way `plan` does.
+        #[arg(long)]
+        runtime_validation: bool,
     },
 
     /// Print the log file location and the last N log lines.

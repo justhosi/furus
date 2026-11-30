@@ -94,6 +94,11 @@ pub struct AdvancedConfig {
     /// Quick format (unchecked by default in Furus terms: full format off).
     #[serde(default = "default_true")]
     pub quick_format: bool,
+    /// Verify the copied Windows media at boot with the pinned
+    /// uefi-md5sum EFI loader (Rufus 4.16's runtime media validation).
+    /// A GUI default sourced into the form; the CLI plans it explicitly
+    /// with `--runtime-validation`.
+    pub enable_runtime_validation: bool,
 }
 
 impl Default for AdvancedConfig {
@@ -102,6 +107,7 @@ impl Default for AdvancedConfig {
             verify: false,
             badblocks: false,
             quick_format: true,
+            enable_runtime_validation: false,
         }
     }
 }
@@ -347,6 +353,7 @@ mod tests {
                 verify: true,
                 badblocks: true,
                 quick_format: false,
+                enable_runtime_validation: true,
             },
             gui: GuiConfig {
                 hash_md5: false,
@@ -529,6 +536,57 @@ mod tests {
             Config::load(&path).expect("reload").config.gui,
             want,
             "the [gui] table survives atomic save"
+        );
+    }
+
+    #[test]
+    fn advanced_toml_without_runtime_validation_key_loads_defaults() {
+        // Forward compatibility: a config written before the key existed
+        // must still load, and the new field falls back to `false`
+        // (the `#[serde(default)]` on the whole struct plus the field's
+        // own default in `AdvancedConfig::default`).
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let path = scratch.path().join("furus.toml");
+        std::fs::write(
+            &path,
+            "[advanced]\nverify = true\nbadblocks = true\nquick_format = false\n",
+        )
+        .expect("seed old advanced table");
+        let loaded = Config::load(&path).expect("load");
+        assert_eq!(loaded.warning, None);
+        assert_eq!(
+            loaded.config.advanced,
+            AdvancedConfig {
+                verify: true,
+                badblocks: true,
+                quick_format: false,
+                enable_runtime_validation: false,
+            },
+            "an old TOML without the key loads with the flag off"
+        );
+    }
+
+    #[test]
+    fn advanced_runtime_validation_round_trips() {
+        // Backward compatibility: a config with the key set is honoured
+        // on load and survives an atomic save/reload untouched.
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let path = scratch.path().join("furus.toml");
+        std::fs::write(&path, "[advanced]\nenable_runtime_validation = true\n")
+            .expect("seed new advanced table");
+        let loaded = Config::load(&path).expect("load");
+        assert_eq!(loaded.warning, None);
+        assert!(loaded.config.advanced.enable_runtime_validation);
+
+        loaded.config.save(&path).expect("save");
+        let reloaded = Config::load(&path).expect("reload");
+        assert!(
+            reloaded.config.advanced.enable_runtime_validation,
+            "the key survives an atomic save"
+        );
+        assert_eq!(
+            reloaded.config.advanced, loaded.config.advanced,
+            "the [advanced] table round-trips as a whole"
         );
     }
 

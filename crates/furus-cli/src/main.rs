@@ -336,6 +336,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             win_sku_si_policy,
             win_image_index,
             msdos_dir,
+            runtime_validation,
         } => {
             // Gate first, before grading or image inspection: in every
             // mode (JSON or human) an invalid cluster must exit 1 and
@@ -490,6 +491,10 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     // (see `cmd_plan`); `build` re-derives it from this
                     // field when a front end carries it in.
                     wim_image_index: None,
+                    // S40 part b: Rufus 4.16's runtime media validation
+                    // rides into the sealed plan options; `false` keeps
+                    // the pre-S40 bytes.
+                    runtime_validation: *runtime_validation,
                 },
                 *win_image_index,
             )
@@ -498,7 +503,15 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             plan,
             reset_usb,
             win_image_index,
-        } => cmd_write(json, plan, paths, *reset_usb, *win_image_index),
+            runtime_validation,
+        } => cmd_write(
+            json,
+            plan,
+            paths,
+            *reset_usb,
+            *win_image_index,
+            *runtime_validation,
+        ),
         Command::Log { lines } => cmd_log(json, *lines),
     }
 }

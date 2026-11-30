@@ -104,6 +104,12 @@ pub struct GuiState {
     pub raw_image_label: Option<String>,
     pub quick_format: bool,
     pub extended_label: bool,
+    /// Rufus 4.16's runtime media validation: verify the copied Windows
+    /// media at boot with the pinned uefi-md5sum EFI loader. Seeded from
+    /// `Config.advanced.enable_runtime_validation` at startup (S40 part
+    /// b), toggled by the advanced-section checkbox, never persisted
+    /// back by the GUI: the checkbox is a per-run choice.
+    pub runtime_validation: bool,
     pub bad_blocks_passes: u8,
     /// Copy an ISO tree rather than writing its sectors.
     pub iso_mode: bool,
@@ -635,6 +641,9 @@ impl GuiState {
             confirmed_serial: None,
             windows_customization,
             wim_image_index,
+            // S40 part b: the advanced checkbox's choice rides into the
+            // sealed plan; `false` keeps the pre-S40 bytes.
+            runtime_validation: self.runtime_validation,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
@@ -682,6 +691,7 @@ impl Default for GuiState {
             raw_image_label: None,
             quick_format: true,
             extended_label: false,
+            runtime_validation: false,
             bad_blocks_passes: 0,
             iso_mode: false,
             bootloader: BootloaderOpt::Auto,

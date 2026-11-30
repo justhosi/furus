@@ -521,6 +521,7 @@ pub(crate) fn cmd_write(
     paths: &HostPaths,
     reset_usb: bool,
     win_image_index: Option<u32>,
+    runtime_validation: bool,
 ) -> Result<Exit, Fail> {
     // Bounded read, schema version and confirm hash first: a hostile
     // plan file is refused before anything is inspected or opened.
@@ -532,6 +533,20 @@ pub(crate) fn cmd_write(
     // `usage` exit mapping).
     if let Some(index) = win_image_index {
         planner::set_wim_image_index(&mut parsed, index).map_err(|err| Fail {
+            exit: Exit::Usage,
+            kind: "invalid_plan",
+            message: err.to_string(),
+        })?;
+    }
+    // S40 part b: `--runtime-validation` turns runtime media validation
+    // on for the saved plan (the `plan --runtime-validation` choice
+    // without re-planning), sealing it the same way. The flag is
+    // deliberately gated on itself: absent, the saved choice stands, so
+    // the flag can never clear a `true` a plan already carries. Like
+    // the index override, this keeps the `invalid_plan` class of this
+    // stage (there is nothing to validate; the re-seal is the job).
+    if runtime_validation {
+        planner::set_runtime_validation(&mut parsed, true).map_err(|err| Fail {
             exit: Exit::Usage,
             kind: "invalid_plan",
             message: err.to_string(),

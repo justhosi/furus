@@ -4579,3 +4579,65 @@ skipped like any other garbage, never a slice panic.
 - **`MD5SUMS` accepted** — Rufus reads only `md5sum.txt`; a media shipping
   the Debian spelling gets the same treatment, the rendered record is always
   `md5sum.txt` and a shipped `MD5SUMS` is left untouched beside it.
+
+### slice 5/9 part b: config, CLI and GUI wiring
+
+The validation pass itself lives in the copy step (part a); part b is how the
+three front ends choose it and how the choice reaches the sealed plan.
+
+- **Config key** — `AdvancedConfig.enable_runtime_validation`
+  (`furus-core/src/config.rs`), default `false`. The whole struct is
+  `#[serde(default)]`, so a `[advanced]` table written before the key
+  existed loads unchanged with the flag off (forward compatibility, tested
+  by `advanced_toml_without_runtime_validation_key_loads_defaults`), and a
+  table carrying `enable_runtime_validation = true` round-trips through an
+  atomic save untouched (backward compatibility,
+  `advanced_runtime_validation_round_trips`). It is a GUI seed only: the
+  CLI never reads it, it plans the choice explicitly (below).
+- **Planner** — `planner::Options.runtime_validation: bool`
+  (`furus-core/src/planner/mod.rs`). The field rides unchanged into the
+  built plan's `Options`; `false` serializes to nothing, so a plan built
+  without the flag keeps the exact pre-S40 bytes *and* pre-S40 confirm
+  hash, and turning the flag on moves the hash (the flag is part of the
+  canonical options). `planner::set_runtime_validation(&mut plan, enabled)`
+  flips the flag and **re-seals** the plan by recomputing
+  `plan.confirm` from the new canonical serialization — the only sanctioned
+  way to change the flag on an already-sealed plan, so a caller can never
+  hand out a plan whose confirm hash does not describe its options.
+- **CLI** — `--runtime-validation` on both commands
+  (`furus-cli/src/cli.rs`):
+  - `plan` passes the flag into `planner::Options` before `build`; the
+    sealed plan carries the choice (and its confirm hash reflects it).
+  - `write` (`furus-cli/src/commands/mod.rs`, `cmd_write`) applies the
+    override **after** the plan file's own confirm hash has been verified:
+    the saved plan is authenticated first, then
+    `set_runtime_validation(&mut parsed, true)` re-seals it, the re-seal
+    being this stage's declared job (same `invalid_plan` failure class).
+    The flag is deliberately gated on itself — `if runtime_validation` —
+    so an absent flag never touches the plan: it can only ever turn
+    validation on, never clear a `true` a plan already carries (mirrors
+    the `win_image_index` override's one-way shape).
+  - Human output (`furus-cli/src/output.rs`, `print_human_plan`) prints
+    `runtime-validation: yes` **only when the flag is on**; the off case
+    prints nothing, so disabled output stays byte-identical to the
+    pre-S40 bytes. JSON output needs no line — the flag is in the plan
+    serialization itself.
+- **GUI** — `GuiState.runtime_validation` (`furus-gui/src/state.rs`)
+  seeded at startup from `Config.advanced.enable_runtime_validation`
+  (`furus-gui/src/main.rs`, `Session::with_prefs` — the startup
+  constructor; `Session::new` is the test shim that delegates to it),
+  surfaced as the advanced
+  section's "Verify copied media at boot (uefi-md5sum)" checkbox
+  (`furus-gui/ui/main.slint`, English literal — no i18n msgid was minted
+  for it), routed through Rust like every other toggle
+  (`on_runtime_validation_toggled`). `build_plan` copies the state field
+  into `planner::Options.runtime_validation`, so the per-run choice rides
+  into the sealed plan and its confirm hash. The checkbox is
+  **deliberately not persisted on toggle**: the GUI writes no config back,
+  the config value is only a seed — each run starts from the saved
+  default and the user re-chooses (tests:
+  `config_seeds_runtime_validation_into_the_session_state`,
+  `runtime_validation_toggle_reaches_the_plan_and_off_keeps_the_key_absent`
+  — the latter asserting the on-plan serializes
+  `"runtime_validation":true` and the off-plan keeps the key absent
+  entirely).

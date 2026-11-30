@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use furus_gui::checksum::{ChecksumOutcome, ChecksumResult, Digests};
+use furus_gui::config_bridge::GuiPrefs;
 use furus_gui::devices::{DeviceUpdate, Discovery};
 use furus_gui::i18n_bridge::LocaleCatalog;
 use furus_gui::run::{DeviceFacts, LogEntry, Run, RunState};
@@ -50,6 +51,34 @@ fn planned_gui() -> (GuiState, ImageFile) {
     gui.select_device(&device, "not mounted");
     gui.select_image(&image.0, false).expect("inspect fixture");
     (gui, image)
+}
+
+/// S40 part b: a config file with
+/// `[advanced] enable_runtime_validation = true`, loaded through the
+/// normal `GuiPrefs::load` path (temp file, removed afterwards).
+struct RuntimeValidationPrefs(std::path::PathBuf);
+
+impl RuntimeValidationPrefs {
+    fn enabled() -> Self {
+        let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "furus-gui-slice5b-config-{}-{serial}.toml",
+            std::process::id()
+        ));
+        fs::write(&path, "[advanced]\nenable_runtime_validation = true\n")
+            .expect("seed config file");
+        Self(path)
+    }
+
+    fn load(&self) -> GuiPrefs {
+        GuiPrefs::load(&self.0).expect("load config").0
+    }
+}
+
+impl Drop for RuntimeValidationPrefs {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn progress_event(step: usize, op: &str, done: u64, total: Option<u64>) -> Event {
@@ -839,6 +868,67 @@ fn wue_qol_and_sku_si_policy_flags_reach_the_plan_value() {
         .expect("defaults need no host facts");
     assert!(!defaults.qol_tweaks);
     assert!(!defaults.apply_sku_si_policy);
+}
+
+/// S40 part b: the `[advanced] enable_runtime_validation = true` config
+/// seed reaches the GUI's headless state through the normal startup
+/// constructor, so the checkbox opens checked without any GUI-only
+/// persistence.
+#[test]
+fn config_seeds_runtime_validation_into_the_session_state() {
+    let config = RuntimeValidationPrefs::enabled();
+    let session = Session::with_prefs(
+        Discovery {
+            devices: Vec::new(),
+            warning: None,
+        },
+        Arc::new(LocaleCatalog::embedded(None)),
+        config.load(),
+    );
+    assert!(
+        session.state.runtime_validation,
+        "the config seed reaches the state"
+    );
+
+    // The default config leaves the toggle off.
+    let session = Session::with_prefs(
+        Discovery {
+            devices: Vec::new(),
+            warning: None,
+        },
+        Arc::new(LocaleCatalog::embedded(None)),
+        GuiPrefs::defaults(furus_core::paths::default_config_path()),
+    );
+    assert!(!session.state.runtime_validation);
+}
+
+/// S40 part b: toggling the checkbox on reaches the sealed plan
+/// (`options.runtime_validation`, serialized in the JSON), off keeps the
+/// pre-S40 bytes (the key absent entirely).
+#[test]
+fn runtime_validation_toggle_reaches_the_plan_and_off_keeps_the_key_absent() {
+    let (mut gui, _image) = planned_gui();
+
+    // Toggled on: the choice rides into the sealed plan.
+    gui.runtime_validation = true;
+    let plan = gui.build_plan().expect("plan builds");
+    assert!(plan.options.runtime_validation);
+    let text = serde_json::to_string(&plan).expect("plan serialises");
+    assert!(
+        text.contains(r#""runtime_validation":true"#),
+        "the toggled-on plan serialises the flag: {text}"
+    );
+
+    // Off (the default): the key is absent entirely.
+    let (mut gui, _image) = planned_gui();
+    assert!(!gui.runtime_validation);
+    let plan = gui.build_plan().expect("plan builds");
+    assert!(!plan.options.runtime_validation);
+    let text = serde_json::to_string(&plan).expect("plan serialises");
+    assert!(
+        !text.contains("runtime_validation"),
+        "the off plan keeps the pre-S40 bytes: {text}"
+    );
 }
 
 #[test]

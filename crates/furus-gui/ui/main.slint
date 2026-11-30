@@ -47,6 +47,9 @@ export component MainWindow inherits Window {
     in-out property <string> volume-label;
     in-out property <bool> extended-label-checked;
     in-out property <bool> quick-format-checked;
+    // S40 part b: Rufus 4.16's runtime media validation (the toggle is
+    // a per-run choice; Rust owns the seed and the plan value).
+    in-out property <bool> runtime-validation-checked;
     in-out property <bool> bad-blocks-checked;
     in property <[string]> passes-model;
     in-out property <string> passes-current;
@@ -136,6 +139,9 @@ export component MainWindow inherits Window {
     callback label-edited(string);
     callback extended-label-toggled();
     callback quick-format-toggled();
+    // S40 part b: the runtime-validation checkbox routes through Rust
+    // like every other toggle.
+    callback runtime-validation-toggled();
     callback bad-blocks-toggled();
     callback passes-selected(string);
     callback start-clicked();
@@ -359,6 +365,15 @@ export component MainWindow inherits Window {
                 checked <=> root.quick-format-checked;
                 enabled: root.form-enabled;
                 toggled => { root.quick-format-toggled(); }
+            }
+            // S40 part b: runtime media validation (Rufus 4.16). English
+            // literal like the "Advanced options" row above; no i18n
+            // msgid was minted for it.
+            CheckBox {
+                text: "Verify copied media at boot (uefi-md5sum)";
+                checked <=> root.runtime-validation-checked;
+                enabled: root.form-enabled;
+                toggled => { root.runtime-validation-toggled(); }
             }
             HorizontalLayout {
                 spacing: 8px;

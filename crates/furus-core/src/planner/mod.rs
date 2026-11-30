@@ -209,6 +209,14 @@ pub struct Options {
     /// place. An index here on a non-Windows plan is refused by
     /// [`build`] with the same usage error.
     pub wim_image_index: Option<u32>,
+    /// Verify the copied Windows media at boot with the pinned
+    /// uefi-md5sum EFI loader (Rufus 4.16's runtime media validation).
+    /// Rides unchanged into the built plan's `Options`; `false`
+    /// serializes to nothing there, so a plan built without it keeps
+    /// the pre-S40 confirm hash. The front ends opt in per run: the
+    /// CLI's `--runtime-validation` flag, the GUI's advanced checkbox
+    /// (seeded from `Config.advanced.enable_runtime_validation`).
+    pub runtime_validation: bool,
 }
 
 /// The platform-supplied facts about the selected target path.
@@ -663,9 +671,9 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
             msdos_dir,
             windows_customization: options.windows_customization.clone(),
             wim_image_index: options.wim_image_index,
-            // S40 part a: the flag is threaded straight from the plan
-            // into the copy step; the front ends opt in in part b.
-            runtime_validation: false,
+            // S40 part b: the flag is threaded from the front ends
+            // (planner::Options); `false` keeps the pre-S40 bytes.
+            runtime_validation: options.runtime_validation,
         },
         steps,
         confirm: String::new(),
@@ -712,6 +720,21 @@ pub fn set_wim_image_index(plan: &mut Plan, index: u32) -> Result<(), PlanError>
     Ok(())
 }
 
+/// Re-seal a built plan with the runtime media validation choice (S40
+/// part b): the CLI's `write --runtime-validation` overrides a saved
+/// plan after its own confirm hash was verified, sealing it the same
+/// way [`build`] does. There is nothing to validate (a plan's
+/// `runtime_validation` is legal in any shape); the re-seal is the
+/// whole job, because the boolean rides into the plan's canonical
+/// options JSON when set and therefore changes the confirm hash.
+pub fn set_runtime_validation(plan: &mut Plan, enabled: bool) -> Result<(), PlanError> {
+    plan.options.runtime_validation = enabled;
+    plan.confirm = plan
+        .confirm()
+        .map_err(|err| PlanError::Confirm(format!("failed to compute plan confirm hash: {err}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -732,6 +755,7 @@ mod tests {
     use super::PlanError;
     use super::build;
     use super::device_ref;
+    use super::set_runtime_validation;
     use super::set_wim_image_index;
     use super::steps;
     use super::write_mode;
@@ -804,6 +828,7 @@ mod tests {
             bootloader: BootloaderOpt::Auto,
             windows_customization: None,
             wim_image_index: None,
+            runtime_validation: false,
         }
     }
 
@@ -1183,6 +1208,86 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "--win-image-index only applies to --bootloader windows"
+        );
+    }
+
+    #[test]
+    fn build_carries_runtime_validation_into_the_sealed_plan() {
+        // S40 part b: a front end opting in (`--runtime-validation`, the
+        // GUI checkbox) rides the flag through `build` into the plan
+        // options, where it joins the canonical JSON the confirm hash
+        // seals — the sealed bytes carry the key when set.
+        let mut options = test_options(false);
+        options.runtime_validation = true;
+        let plan = build(test_device(), test_image(ImageKind::Iso), &options)
+            .expect("the plan seals with the flag on");
+        assert!(plan.options.runtime_validation);
+        let sealed = plan.to_json().expect("the sealed plan serialises");
+        assert!(
+            sealed.contains(r#""runtime_validation":true"#),
+            "the sealed JSON carries the key: {sealed}"
+        );
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the sealed plan serialises"),
+            "build sealed the hash over the flag-bearing options"
+        );
+
+        // The default keeps the pre-S40 bytes: `false` serialises to
+        // nothing, so no plan built without the flag carries the key.
+        let plain = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plain plan seals");
+        assert!(!plain.options.runtime_validation);
+        let text = plain.to_json().expect("the plain plan serialises");
+        assert!(
+            !text.contains("runtime_validation"),
+            "the flag off means no key: {text}"
+        );
+    }
+
+    #[test]
+    fn set_runtime_validation_flips_a_built_plan_and_reseals() {
+        // The write-side override (`write --runtime-validation`) flips
+        // the choice on an already-built plan and re-seals exactly the
+        // way `build` does: the recomputed confirm hash matches the
+        // stored one, so the plan stays verifiable after the edit.
+        let mut plan = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plan seals");
+        assert!(!plan.options.runtime_validation);
+        let before = plan.confirm.clone();
+        set_runtime_validation(&mut plan, true).expect("the plan takes the flag");
+        assert!(plan.options.runtime_validation);
+        assert_ne!(
+            plan.confirm, before,
+            "the flag joins the canonical options, so the hash moves"
+        );
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the resealed plan serialises"),
+            "the re-seal recomputed the confirm hash"
+        );
+
+        // Flipping back off restores the pre-S40 shape (and its hash):
+        // `false` serialises to nothing again.
+        let plain = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plain plan seals");
+        set_runtime_validation(&mut plan, false).expect("the plan takes the flag off");
+        assert!(!plan.options.runtime_validation);
+        assert_eq!(
+            plan.confirm, plain.confirm,
+            "off again means the pre-S40 confirm hash"
         );
     }
 

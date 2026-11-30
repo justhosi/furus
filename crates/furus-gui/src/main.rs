@@ -1016,6 +1016,11 @@ impl Session {
             let summary = mount_summary(&first);
             session.state.select_device(&first, summary);
         }
+        // S40 part b: the runtime-validation checkbox starts from the
+        // config's `[advanced]` table. The checkbox stays a per-run
+        // choice: nothing here is written back by the GUI.
+        session.state.runtime_validation =
+            session.prefs.config().advanced.enable_runtime_validation;
         session
     }
 
@@ -1380,6 +1385,9 @@ fn render(session: &Session, ui: &MainWindow) {
     ));
     ui.set_extended_label_checked(state.extended_label);
     ui.set_quick_format_checked(state.quick_format);
+    // S40 part b: the runtime-validation checkbox mirrors the state
+    // field; the callback copies it back (no persistence).
+    ui.set_runtime_validation_checked(state.runtime_validation);
 
     let bad_blocks = state.bad_blocks_passes > 0;
     ui.set_bad_blocks_checked(bad_blocks);
@@ -1806,6 +1814,19 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = session.borrow_mut();
                 guard.state.quick_format = ui.get_quick_format_checked();
+                guard.note = None;
+                drop(guard);
+                render(&session.borrow(), &ui);
+            }
+        });
+    }
+    {
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_runtime_validation_toggled(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = session.borrow_mut();
+                guard.state.runtime_validation = ui.get_runtime_validation_checked();
                 guard.note = None;
                 drop(guard);
                 render(&session.borrow(), &ui);
