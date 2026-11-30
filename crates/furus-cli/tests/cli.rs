@@ -3909,6 +3909,122 @@ fn write_runtime_validation_turns_on_a_saved_plan_and_leaves_the_file() {
     );
 }
 
+/// S40 slice 6 part b: `plan --extended-label` seals Rufus 4.16's
+/// extended volume label files into the plan options; the sealed plan
+/// serialises `extended_label: true`. A plan built without the flag
+/// keeps the pre-S40 bytes: the key is absent entirely. The human
+/// rendering prints the `extended-label: yes` line only when the flag
+/// is on.
+#[test]
+fn plan_extended_label_round_trips_and_stays_absent_by_default() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.push("--extended-label".to_string());
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let raw: serde_json::Value = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        raw["options"]["extended_label"], true,
+        "the sealed flag round-trips: {raw}"
+    );
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    assert!(parsed.options.extended_label);
+
+    // Without the flag the key is absent: the optionally-serialized rule
+    // keeps the pre-S40 confirm bytes.
+    let plain = plan_run(&iso, "/dev/null", true);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(
+        !plain.stdout.contains("extended_label"),
+        "no flag means no key: {}",
+        plain.stdout
+    );
+
+    // The human rendering agrees: the yes line only when the flag is on.
+    let mut args = plan_args(&iso, "/dev/null", true, false);
+    args.push("--extended-label".to_string());
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("extended-label: yes"), "{}", out.stdout);
+    let plain = run_plan(&iso, "/dev/null", true, false);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(
+        !plain.stdout.contains("extended-label"),
+        "the off case keeps the original human bytes: {}",
+        plain.stdout
+    );
+}
+
+/// S40 slice 6 part b: `write --extended-label` turns the extended
+/// volume label files on for a saved plan (the `plan --extended-label`
+/// choice without re-planning), sealing it in memory only: the pipeline
+/// runs unchanged and the plan file's bytes stay untouched. Without the
+/// flag a saved `true` stands (the flag can never clear it), and a plan
+/// built without the flag carries no key at all.
+#[test]
+fn write_extended_label_turns_on_a_saved_plan_and_leaves_the_file() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let image_path = dir.path().join("image.iso");
+    raw_image(&image_path, 32 * 1024 + 17);
+
+    // A plain plan (no extended label), saved verbatim.
+    let plan_out = plan_run(&image_path, "/dev/null", true);
+    assert_eq!(plan_out.code, 0, "{}", plan_out.stderr);
+    assert!(
+        !plan_out.stdout.contains("extended_label"),
+        "no flag means no key: {}",
+        plan_out.stdout
+    );
+    let plain_file = runnable_plan(dir.path(), &plan_out.stdout, "plain.json");
+
+    let seam_path = seam(&dir.path().join("stick.img"), 64 * 1024 * 1024, 0xAA);
+    let before = std::fs::read(&plain_file).expect("plan bytes");
+
+    // With the flag the run is accepted end to end: the re-seal happens
+    // in memory, the pipeline lands the same bytes, and the saved plan
+    // file is byte-identical afterwards.
+    let out = run(&[
+        "write",
+        "--plan",
+        plain_file.to_str().expect("path"),
+        "--device-file",
+        seam_path.to_str().expect("path"),
+        "--extended-label",
+    ]);
+    assert_eq!(out.code, 0, "{:?}", out);
+    assert_eq!(
+        std::fs::read(&plain_file).expect("plan bytes"),
+        before,
+        "the flag does not rewrite the saved plan"
+    );
+
+    // The gating rule: without the flag a saved `true` stands (the flag
+    // only ever turns the feature on), so a plan built with
+    // `plan --extended-label` still runs when `write` is called bare,
+    // and the file keeps its bytes.
+    let mut args = plan_args(&dir.path().join("image.iso"), "/dev/null", true, true);
+    args.push("--extended-label".to_string());
+    let flagged = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(flagged.code, 0, "{}", flagged.stderr);
+    let flagged_file = runnable_plan(dir.path(), &flagged.stdout, "flagged.json");
+    let flagged_bytes = std::fs::read(&flagged_file).expect("plan bytes");
+    let out = run(&[
+        "write",
+        "--plan",
+        flagged_file.to_str().expect("path"),
+        "--device-file",
+        seam_path.to_str().expect("path"),
+    ]);
+    assert_eq!(out.code, 0, "{:?}", out);
+    assert_eq!(
+        std::fs::read(&flagged_file).expect("plan bytes"),
+        flagged_bytes,
+        "absent flag leaves the saved choice and the file alone"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // log
 // ---------------------------------------------------------------------------

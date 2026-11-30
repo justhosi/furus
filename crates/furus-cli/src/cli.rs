@@ -314,6 +314,10 @@ pub(crate) enum Command {
         /// S40 part b).
         #[arg(long)]
         runtime_validation: bool,
+        /// Write the `autorun.inf` + icon Rufus writes for an extended
+        /// volume label (Rufus 4.16's extended label option, S40 part b).
+        #[arg(long)]
+        extended_label: bool,
     },
 
     /// Execute a previously saved plan file.
@@ -353,6 +357,12 @@ pub(crate) enum Command {
         /// override is then sealed the same way `plan` does.
         #[arg(long)]
         runtime_validation: bool,
+        /// Turn on the extended volume label files for the saved plan
+        /// (the `plan --extended-label` choice without re-planning). The
+        /// plan file's own confirm hash is still verified first; the
+        /// override is then sealed the same way `plan` does.
+        #[arg(long)]
+        extended_label: bool,
     },
 
     /// Print the log file location and the last N log lines.

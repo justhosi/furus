@@ -169,6 +169,48 @@ fn runtime_validation_parses_on_plan_and_write_and_defaults_to_off() {
     assert!(!*runtime_validation);
 }
 
+/// S40 slice 6 part b: `--extended-label` parses on `plan` and on
+/// `write` (the only two commands that carry the Rufus 4.16 extended
+/// volume label choice), and defaults to off when absent.
+#[test]
+fn extended_label_parses_on_plan_and_write_and_defaults_to_off() {
+    let cli = Cli::try_parse_from([
+        "furus",
+        "plan",
+        "--image",
+        "i.iso",
+        "--device",
+        "/dev/null",
+        "--extended-label",
+    ])
+    .expect("plan parses with the flag");
+    let Command::Plan { extended_label, .. } = &cli.command else {
+        panic!("expected the plan subcommand");
+    };
+    assert!(*extended_label);
+
+    let cli = Cli::try_parse_from(["furus", "write", "--plan", "plan.json", "--extended-label"])
+        .expect("write parses with the flag");
+    let Command::Write { extended_label, .. } = &cli.command else {
+        panic!("expected the write subcommand");
+    };
+    assert!(*extended_label);
+
+    let cli = Cli::try_parse_from(["furus", "plan", "--image", "i.iso", "--device", "/dev/null"])
+        .expect("plan parses without the flag");
+    let Command::Plan { extended_label, .. } = &cli.command else {
+        panic!("expected the plan subcommand");
+    };
+    assert!(!*extended_label);
+
+    let cli = Cli::try_parse_from(["furus", "write", "--plan", "plan.json"])
+        .expect("write parses without the flag");
+    let Command::Write { extended_label, .. } = &cli.command else {
+        panic!("expected the write subcommand");
+    };
+    assert!(!*extended_label);
+}
+
 /// S40: the timezone / QoL / SkuSiPolicy flags parse on `plan` only
 /// (`write` accepts no Windows User Experience overrides, matching every
 /// other `--win-*` flag except `--win-image-index`), and default to off /

@@ -644,9 +644,9 @@ impl GuiState {
             // S40 part b: the advanced checkbox's choice rides into the
             // sealed plan; `false` keeps the pre-S40 bytes.
             runtime_validation: self.runtime_validation,
-            // S40 slice 6 part b: the extended-label checkbox lands
-            // here; `false` keeps the pre-S40 bytes.
-            extended_label: false,
+            // S40 slice 6 part b: the extended-label checkbox's choice
+            // rides into the sealed plan; `false` keeps the pre-S40 bytes.
+            extended_label: self.extended_label,
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
@@ -1373,6 +1373,36 @@ mod tests {
             .select_image(&image.0, true)
             .expect("re-analyse the image");
         assert_eq!(state.wim_image_index, None);
+    }
+
+    /// S40 slice 6 part b: toggling the extended-label checkbox on
+    /// reaches the sealed plan (`options.extended_label`, serialized in
+    /// the JSON), off keeps the pre-S40 bytes (the key absent entirely).
+    #[test]
+    fn extended_label_toggle_reaches_the_plan_and_off_keeps_the_key_absent() {
+        let image = ImageFile::iso();
+
+        // Toggled on: the choice rides into the sealed plan.
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        state.extended_label = true;
+        let plan = state.build_plan().expect("plan with the flag");
+        assert!(plan.options.extended_label);
+        let serialized = serde_json::to_string(&plan).expect("the plan serialises");
+        assert!(
+            serialized.contains(r#""extended_label":true"#),
+            "the toggled-on plan serialises the flag: {serialized}"
+        );
+
+        // Off (the default): the key is absent entirely.
+        let mut state = analyzed_state_with_label(&image, false, "LINUX");
+        assert!(!state.extended_label);
+        let plan = state.build_plan().expect("plan without the flag");
+        assert!(!plan.options.extended_label);
+        let serialized = serde_json::to_string(&plan).expect("the plan serialises");
+        assert!(
+            !serialized.contains("extended_label"),
+            "the off plan keeps the pre-S40 bytes: {serialized}"
+        );
     }
 
     #[test]

@@ -337,6 +337,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             win_image_index,
             msdos_dir,
             runtime_validation,
+            extended_label,
         } => {
             // Gate first, before grading or image inspection: in every
             // mode (JSON or human) an invalid cluster must exit 1 and
@@ -497,7 +498,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     runtime_validation: *runtime_validation,
                     // S40 slice 6 part b: the CLI's `--extended-label`
                     // flag lands here; `false` keeps the pre-S40 bytes.
-                    extended_label: false,
+                    extended_label: *extended_label,
                 },
                 *win_image_index,
             )
@@ -507,6 +508,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             reset_usb,
             win_image_index,
             runtime_validation,
+            extended_label,
         } => cmd_write(
             json,
             plan,
@@ -514,6 +516,7 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             *reset_usb,
             *win_image_index,
             *runtime_validation,
+            *extended_label,
         ),
         Command::Log { lines } => cmd_log(json, *lines),
     }

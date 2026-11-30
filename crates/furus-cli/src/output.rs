@@ -358,6 +358,11 @@ pub(crate) fn print_human_plan(built: &Plan) {
     if built.options.runtime_validation {
         println!("runtime-validation: yes");
     }
+    // S40 slice 6 part b: same shape for the extended-label choice —
+    // only a line when it was asked for.
+    if built.options.extended_label {
+        println!("extended-label: yes");
+    }
     if let Some(ref wue) = built.options.windows_customization
         && !wue.is_empty()
     {

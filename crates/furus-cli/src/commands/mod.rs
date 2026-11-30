@@ -522,6 +522,7 @@ pub(crate) fn cmd_write(
     reset_usb: bool,
     win_image_index: Option<u32>,
     runtime_validation: bool,
+    extended_label: bool,
 ) -> Result<Exit, Fail> {
     // Bounded read, schema version and confirm hash first: a hostile
     // plan file is refused before anything is inspected or opened.
@@ -547,6 +548,20 @@ pub(crate) fn cmd_write(
     // stage (there is nothing to validate; the re-seal is the job).
     if runtime_validation {
         planner::set_runtime_validation(&mut parsed, true).map_err(|err| Fail {
+            exit: Exit::Usage,
+            kind: "invalid_plan",
+            message: err.to_string(),
+        })?;
+    }
+    // S40 slice 6 part b: `--extended-label` turns the extended volume
+    // label files on for the saved plan (the `plan --extended-label`
+    // choice without re-planning), sealing it the same way. The flag is
+    // deliberately gated on itself, like `--runtime-validation`: absent,
+    // the saved choice stands, so the flag can never clear a `true` a
+    // plan already carries. There is nothing to validate; the re-seal is
+    // the whole job.
+    if extended_label {
+        planner::set_extended_label(&mut parsed, true).map_err(|err| Fail {
             exit: Exit::Usage,
             kind: "invalid_plan",
             message: err.to_string(),

@@ -4724,3 +4724,52 @@ step stored):
   `false`-serializes-to-nothing rule (pre-S40 plans keep their
   confirm hash); the CLI/GUI flags that turn it on are part b.
 
+### slice 6/9 part b: CLI and GUI wiring
+
+The `planner::Options.extended_label` field from part a now has front
+ends that turn it on:
+
+- **CLI** — both `plan` and `write` gained `--extended-label`
+  (`crates/furus-cli/src/cli.rs`), mirroring `--runtime-validation`:
+  on `plan` it seeds the planner option so the sealed plan carries
+  `extended_label: true` in its canonical options JSON (which moves
+  the confirm hash); `false` serialises to nothing, keeping the
+  pre-S40 bytes. The human rendering prints an
+  `extended-label: yes` line only when the flag is set
+  (`output.rs::print_human_plan`), same shape as
+  `runtime-validation: yes`.
+- **`write --extended-label` (turn-on-only override)** — after the
+  saved plan's own confirm hash is verified,
+  `cmd_write` calls the new `planner::set_extended_label(&mut plan,
+  true)`, which flips the option and re-seals the confirm hash the
+  same way `build` does. The flag is deliberately gated on itself:
+  absent, the saved choice stands, so the flag can never clear a
+  `true` a plan already carries, and there is nothing to validate —
+  a plan's `extended_label` is legal in any shape, because upstream
+  gates the pass on the checkbox alone. The re-seal happens in
+  memory; the plan file's bytes are never rewritten.
+- **GUI** — the checkbox already existed (bound to `IDC_EXTENDED_LABEL`,
+  text "Create extended label and icon files"), but the `GuiState`
+  field was never passed to the planner: `build_plan_inner` hardcoded
+  `extended_label: false`. It now passes
+  `extended_label: self.extended_label` so the checkbox's per-run
+  choice rides into the sealed plan. Like `runtime_validation`, the
+  GUI toggle is **not persisted back** (no config write); it is a
+  per-run choice. `planner::Options`' doc comment now describes both
+  front ends instead of deferring part b.
+- **Upstream finding** — Rufus gates `SetAutorun` **only** on the
+  `IDC_EXTENDED_LABEL` checkbox, with no filesystem or image-type
+  restriction (it runs inside the file-copy path); furus matches.
+- **Tests** — `planner::set_extended_label_flips_a_built_plan_and_reseals`
+  (core: flip on moves the confirm hash, flip off restores the
+  pre-S40 hash); `extended_label_parses_on_plan_and_write_and_defaults_to_off`
+  (CLI parse, mirrors the runtime-validation parse test);
+  `plan_extended_label_round_trips_and_stays_absent_by_default` and
+  `write_extended_label_turns_on_a_saved_plan_and_leaves_the_file`
+  (CLI integration, mirrors the runtime-validation pair);
+  `extended_label_toggle_reaches_the_plan_and_off_keeps_the_key_absent`
+  (GUI headless state, mirrors
+  `runtime_validation_toggle_reaches_the_plan_and_off_keeps_the_key_absent`
+  in `main_tests.rs`, reusing the `analyzed_state_with_label` helper).
+
+

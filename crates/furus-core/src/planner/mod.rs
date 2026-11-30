@@ -223,8 +223,9 @@ pub struct Options {
     /// at the media root, unless the image already ships the file.
     /// Rides unchanged into the built plan's `Options`; `false`
     /// serializes to nothing there, so a plan built without it keeps
-    /// the pre-S40 confirm hash. The front ends opt in per run (the
-    /// CLI/GUI flag work is slice 6 part b).
+    /// the pre-S40 confirm hash. The front ends opt in per run: the
+    /// CLI's `--extended-label` flag, the GUI's extended-label
+    /// checkbox (never persisted back by the GUI).
     pub extended_label: bool,
 }
 
@@ -746,6 +747,22 @@ pub fn set_runtime_validation(plan: &mut Plan, enabled: bool) -> Result<(), Plan
     Ok(())
 }
 
+/// Re-seal a built plan with the extended volume label choice (S40
+/// slice 6 part b): the CLI's `write --extended-label` overrides a
+/// saved plan after its own confirm hash was verified, sealing it the
+/// same way [`build`] does. There is nothing to validate (a plan's
+/// `extended_label` is legal in any shape — upstream gates the pass on
+/// the checkbox alone); the re-seal is the whole job, because the
+/// boolean rides into the plan's canonical options JSON when set and
+/// therefore changes the confirm hash.
+pub fn set_extended_label(plan: &mut Plan, enabled: bool) -> Result<(), PlanError> {
+    plan.options.extended_label = enabled;
+    plan.confirm = plan
+        .confirm()
+        .map_err(|err| PlanError::Confirm(format!("failed to compute plan confirm hash: {err}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -766,6 +783,7 @@ mod tests {
     use super::PlanError;
     use super::build;
     use super::device_ref;
+    use super::set_extended_label;
     use super::set_runtime_validation;
     use super::set_wim_image_index;
     use super::steps;
@@ -1334,6 +1352,49 @@ mod tests {
         .expect("the plain plan seals");
         set_runtime_validation(&mut plan, false).expect("the plan takes the flag off");
         assert!(!plan.options.runtime_validation);
+        assert_eq!(
+            plan.confirm, plain.confirm,
+            "off again means the pre-S40 confirm hash"
+        );
+    }
+
+    #[test]
+    fn set_extended_label_flips_a_built_plan_and_reseals() {
+        // Slice 6 part b: the write-side override (`write
+        // --extended-label`) flips the choice on an already-built plan
+        // and re-seals exactly the way `build` does: the recomputed
+        // confirm hash matches the stored one, so the plan stays
+        // verifiable after the edit.
+        let mut plan = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plan seals");
+        assert!(!plan.options.extended_label);
+        let before = plan.confirm.clone();
+        set_extended_label(&mut plan, true).expect("the plan takes the flag");
+        assert!(plan.options.extended_label);
+        assert_ne!(
+            plan.confirm, before,
+            "the flag joins the canonical options, so the hash moves"
+        );
+        assert_eq!(
+            plan.confirm,
+            plan.confirm().expect("the resealed plan serialises"),
+            "the re-seal recomputed the confirm hash"
+        );
+
+        // Flipping back off restores the pre-S40 shape (and its hash):
+        // `false` serialises to nothing again.
+        let plain = build(
+            test_device(),
+            test_image(ImageKind::Iso),
+            &test_options(false),
+        )
+        .expect("the plain plan seals");
+        set_extended_label(&mut plan, false).expect("the plan takes the flag off");
+        assert!(!plan.options.extended_label);
         assert_eq!(
             plan.confirm, plain.confirm,
             "off again means the pre-S40 confirm hash"
