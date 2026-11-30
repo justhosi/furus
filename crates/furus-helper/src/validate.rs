@@ -702,6 +702,18 @@ fn check_steps(plan: &Plan) -> Result<(), Reject> {
                 format!("{error} - rebuild the plan"),
             ));
         }
+        // S40: the answer file's `<TimeZone>` element. The code stays
+        // the generic `invalid_step` (the value is a step argument, not
+        // an account or locale), while the message carries the
+        // validator's own wording.
+        if let Some(ref tz) = wue.time_zone
+            && let Err(error) = furus_core::windows::wue::validate_windows_timezone(tz)
+        {
+            return Err(reject(
+                "invalid_step",
+                format!("{error} - rebuild the plan"),
+            ));
+        }
     }
     // The MS-DOS directory rides in the plan options for the `msdos`
     // bootloader only: an `msdos` plan without it, or any other plan
@@ -1373,6 +1385,9 @@ mod tests {
                 disable_data_collection: true,
                 disable_bitlocker: true,
                 use_ca_2023_bootloaders: true,
+                time_zone: Some("Iran Standard Time".to_string()),
+                qol_tweaks: true,
+                apply_sku_si_policy: true,
             }),
         );
         validate(&plan, &env).expect("a valid WUE plan is accepted");
@@ -1410,6 +1425,36 @@ mod tests {
             refused_message(validate(&plan, &env)).contains("ASCII"),
             "the message explains why the tag was refused"
         );
+    }
+
+    #[test]
+    fn an_invalid_windows_time_zone_is_refused_as_an_invalid_step() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                time_zone: Some("Iran < Standard Time".to_string()),
+                ..WindowsCustomization::default()
+            }),
+        );
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_step");
+        assert!(
+            refused_message(validate(&plan, &env)).contains("time zone"),
+            "the message explains why the zone was refused"
+        );
+    }
+
+    #[test]
+    fn a_valid_windows_time_zone_passes_the_preflight_gate() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_wue(
+            &fixture,
+            Some(WindowsCustomization {
+                time_zone: Some("UTC".to_string()),
+                ..WindowsCustomization::default()
+            }),
+        );
+        validate(&plan, &env).expect("a valid Windows time zone is accepted");
     }
 
     #[test]

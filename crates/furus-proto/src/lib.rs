@@ -52,7 +52,8 @@
 //!   Adding a variant to an enum, adding/removing/reordering fields, or
 //!   changing any field's meaning all require a bump for the same reason.
 //!   **Exception (S37):** a field appended *last* to a struct and tagged
-//!   `#[serde(default, skip_serializing_if = "Option::is_none")]` is
+//!   `#[serde(default, skip_serializing_if = "Option::is_none")]` (or the
+//!   `is_false` equivalent for a `false`-default bool) is
 //!   backward-compatible without a bump — an old plan deserializes the
 //!   missing key as `None` and re-serializes to exactly the same bytes, so
 //!   its confirm hash is unchanged. S37 appends
@@ -275,6 +276,35 @@ pub struct WindowsCustomization {
     /// standard ones.
     #[serde(default)]
     pub use_ca_2023_bootloaders: bool,
+    /// Windows time zone key name (e.g. `"Iran Standard Time"`) for the
+    /// answer file's `<TimeZone>` element; `None` leaves the stock setup
+    /// time zone prompt. Appended in S40 as the last field under the
+    /// optionally-serialized rule: `None` serializes to nothing, so
+    /// pre-S40 plans keep their confirm hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// Quality-of-life tweaks: disable OneDrive/Outlook/Teams during
+    /// specialize, then Fast Startup, Copilot, search box, ads, News and
+    /// the classic context menu on first logon (Rufus 4.16's QoL set).
+    /// Appended in S40; `false` serializes to nothing, so pre-S40 plans
+    /// keep their confirm hash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qol_tweaks: bool,
+    /// Copy the image's `SkuSiPolicy.p7b` onto the EFI partition at first
+    /// logon (Rufus 4.16's `UNATTEND_APPLY_SKUSIPOLICY`, KB5042562).
+    /// Appended in S40; `false` serializes to nothing, so pre-S40 plans
+    /// keep their confirm hash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub apply_sku_si_policy: bool,
+}
+
+/// `skip_serializing_if` helper for the appended `false`-default fields:
+/// a `false` field serializes to nothing, so a plan built before the
+/// field existed re-serializes to exactly the same canonical bytes (and
+/// the same confirm hash) — see the versioning contract in the crate
+/// documentation.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl WindowsCustomization {
@@ -291,6 +321,9 @@ impl WindowsCustomization {
             && !self.disable_data_collection
             && !self.disable_bitlocker
             && !self.use_ca_2023_bootloaders
+            && self.time_zone.is_none()
+            && !self.qol_tweaks
+            && !self.apply_sku_si_policy
     }
 }
 
@@ -842,6 +875,29 @@ mod tests {
                 ..WindowsCustomization::default()
             });
         });
+        // S40: the appended WUE fields are covered by confirm when set —
+        // a tampered plan must not add a time zone / QoL / SkuSiPolicy
+        // tweak without invalidating its stored confirm. The base plan
+        // carries no customization object, so each check adds one with
+        // only the field under test set.
+        check("time_zone", &|p| {
+            p.options.windows_customization = Some(WindowsCustomization {
+                time_zone: Some("UTC".to_string()),
+                ..WindowsCustomization::default()
+            });
+        });
+        check("qol_tweaks", &|p| {
+            p.options.windows_customization = Some(WindowsCustomization {
+                qol_tweaks: true,
+                ..WindowsCustomization::default()
+            });
+        });
+        check("apply_sku_si_policy", &|p| {
+            p.options.windows_customization = Some(WindowsCustomization {
+                apply_sku_si_policy: true,
+                ..WindowsCustomization::default()
+            });
+        });
         check("steps", &|p| p.steps.truncate(1));
         check("step payload", &|p| {
             if let Step::Write { mode } = &mut p.steps[4] {
@@ -985,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn present_windows_customization_round_trips_all_seven_fields() {
+    fn present_windows_customization_round_trips_all_fields() {
         let mut plan = sample();
         plan.options.windows_customization = Some(WindowsCustomization {
             bypass_tpm_secure_boot_ram: true,
@@ -995,6 +1051,9 @@ mod tests {
             disable_data_collection: true,
             disable_bitlocker: true,
             use_ca_2023_bootloaders: true,
+            time_zone: Some("Iran Standard Time".to_string()),
+            qol_tweaks: true,
+            apply_sku_si_policy: true,
         });
         plan.confirm = plan.confirm().expect("sample serialises to canonical JSON");
         let text = plan.to_json().expect("plan serialises");
@@ -1013,6 +1072,9 @@ mod tests {
         assert!(wue.disable_data_collection);
         assert!(wue.disable_bitlocker);
         assert!(wue.use_ca_2023_bootloaders);
+        assert_eq!(wue.time_zone.as_deref(), Some("Iran Standard Time"));
+        assert!(wue.qol_tweaks);
+        assert!(wue.apply_sku_si_policy);
     }
 
     #[test]
@@ -1056,6 +1118,55 @@ mod tests {
             regional_locale: Some("en-US".to_string()),
             ..WindowsCustomization::default()
         }));
+        // S40 appends three more choices; each alone makes the struct
+        // non-empty so the pre-flight gate still runs over it.
+        assert!(one_bool(WindowsCustomization {
+            time_zone: Some("UTC".to_string()),
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            qol_tweaks: true,
+            ..WindowsCustomization::default()
+        }));
+        assert!(one_bool(WindowsCustomization {
+            apply_sku_si_policy: true,
+            ..WindowsCustomization::default()
+        }));
+    }
+
+    #[test]
+    fn appended_s40_fields_absent_from_old_plans_keep_their_confirm_hash() {
+        // The append-only rule for the three S40 fields: a plan carrying
+        // the S37-era seven-field `windows_customization` (no `time_zone`,
+        // `qol_tweaks` or `apply_sku_si_policy` keys) must re-serialize to
+        // exactly the same canonical bytes under this build — the two new
+        // bools are skipped when false and the new Option when None — so
+        // its stored confirm hash still verifies.
+        let old = r#"{"version":6,"created_by":"old","device":{"path":"/dev/sdb","block_device":true,"size_bytes":null,"serial":null,"model":null,"sysfs":null},"image":{"path":"x.iso","size_bytes":1,"sha256":"0","kind":"iso"},"options":{"scheme":"mbr","target":"uefi","filesystem":"fat32","label":null,"cluster_bytes":null,"quick_format":true,"bad_blocks":false,"verify":false,"persistence":false,"show_all":false,"confirmed_serial":null,"msdos_dir":null,"windows_customization":{"bypass_tpm_secure_boot_ram":false,"bypass_microsoft_account":false,"disable_data_collection":false,"disable_bitlocker":false,"use_ca_2023_bootloaders":true}},"steps":[{"op":"wipe"}],"confirm":""}"#;
+        let plan: Plan = serde_json::from_str(old).expect("old plan parses");
+        let wue = plan
+            .options
+            .windows_customization
+            .as_ref()
+            .expect("the S37 object is present");
+        assert_eq!(wue.time_zone, None);
+        assert!(!wue.qol_tweaks);
+        assert!(!wue.apply_sku_si_policy);
+        let stored = plan.confirm().expect("old plan serialises");
+
+        let mut neutral = plan.clone();
+        neutral.confirm.clear();
+        let canonical = serde_json::to_string(&neutral).expect("re-serialises");
+        assert_eq!(canonical, old, "the canonical bytes are identical");
+        assert!(
+            !canonical.contains("time_zone")
+                && !canonical.contains("qol_tweaks")
+                && !canonical.contains("apply_sku_si_policy"),
+            "unset S40 fields must serialize to nothing: {canonical}"
+        );
+
+        let reread: Plan = serde_json::from_str(&canonical).expect("canonical bytes parse");
+        assert_eq!(reread.confirm().expect("reread serialises"), stored);
     }
 
     #[test]

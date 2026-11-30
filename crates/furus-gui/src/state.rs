@@ -18,6 +18,7 @@ use furus_core::part::plan::{DataType, LayoutKind};
 use furus_core::planner::{self, BootloaderOpt, DeviceProbe, PlanError};
 use furus_core::report::ImageReport;
 use furus_core::windows::wue::host_locale_to_windows_tag;
+use furus_core::windows::wue::host_timezone_to_windows_name;
 use furus_linux::Device;
 use furus_proto::WindowsCustomization;
 use furus_proto::{Filesystem, ImageRef, Layout, Plan, Scheme, Step, Target};
@@ -115,6 +116,11 @@ pub struct GuiState {
     /// locale" does not lose the value needed when the user checks it
     /// again; cleared only by a fresh image analysis.
     pub host_locale_tag: Option<String>,
+    /// Host Windows time zone name captured when a Windows image was
+    /// analysed (mirrors [`GuiState::host_locale_tag`]). Kept apart from
+    /// `windows_customization.time_zone` so unchecking "match timezone"
+    /// does not lose the value; cleared only by a fresh image analysis.
+    pub host_time_zone: Option<String>,
     /// 1-based WIM edition index chosen from the analysed image's
     /// `report.wim_images` (`None` = the WIM's boot index). Only ever
     /// written through `select_wim_image` and only consumed by plan
@@ -168,6 +174,7 @@ impl GuiState {
         // turns out to be Windows (see `apply_image_metadata`).
         self.windows_customization = WindowsCustomization::default();
         self.host_locale_tag = None;
+        self.host_time_zone = None;
         // The edition list of the previous image can never match the
         // next one; drop the selection with the rest of the form.
         self.wim_image_index = None;
@@ -222,6 +229,10 @@ impl GuiState {
         // the checkbox value, so toggling "match locale" off and on again
         // restores the same tag instead of inventing a new one.
         self.host_locale_tag = defaults.regional_locale.clone();
+        // Same for the host time zone (S40): captured from the host
+        // environment, never from a checkbox, so "match timezone" can be
+        // toggled freely without losing the name.
+        self.host_time_zone = is_windows.then(host_timezone_to_windows_name).flatten();
         self.windows_customization = defaults;
         // A fresh report carries a fresh edition list: the selection from
         // the previous image can never describe these editions.
@@ -349,6 +360,9 @@ impl GuiState {
         if let Some(locale) = &wue.regional_locale {
             tweaks.push(format!("locale={locale}"));
         }
+        if let Some(zone) = &wue.time_zone {
+            tweaks.push(format!("time-zone={zone}"));
+        }
         if wue.disable_data_collection {
             tweaks.push("disable-privacy".to_string());
         }
@@ -357,6 +371,12 @@ impl GuiState {
         }
         if wue.use_ca_2023_bootloaders {
             tweaks.push("ca-2023".to_string());
+        }
+        if wue.qol_tweaks {
+            tweaks.push("qol-tweaks".to_string());
+        }
+        if wue.apply_sku_si_policy {
+            tweaks.push("sku-si-policy".to_string());
         }
         (!tweaks.is_empty()).then(|| tweaks.join(", "))
     }
@@ -666,6 +686,7 @@ impl Default for GuiState {
             bootloader: BootloaderOpt::Auto,
             windows_customization: WindowsCustomization::default(),
             host_locale_tag: None,
+            host_time_zone: None,
             wim_image_index: None,
             status: "Select a device and boot image.".to_string(),
             last_error: None,
@@ -677,8 +698,11 @@ impl Default for GuiState {
 ///
 /// Source of truth is the host environment via `host_locale_to_windows_tag`:
 /// when no POSIX locale can be mapped the form leaves the locale unset
-/// rather than inventing a tag. Every other default is an opt-in the user
-/// may clear in the S37 modal before START.
+/// rather than inventing a tag. The S40 choices default to Rufus 4.16's
+/// fresh-install option mask `0x15` (`0x1|0x4|0x10`): no time zone is
+/// set, and the QoL (`0x1000`) and SkuSiPolicy (`0x400`) options stay
+/// off. Every default is a suggestion the user may clear in the S37
+/// modal before START.
 fn windows_defaults() -> WindowsCustomization {
     WindowsCustomization {
         bypass_tpm_secure_boot_ram: true,
@@ -688,6 +712,11 @@ fn windows_defaults() -> WindowsCustomization {
         disable_data_collection: true,
         disable_bitlocker: true,
         use_ca_2023_bootloaders: false,
+        // Rufus 4.16's fresh-install mask 0x15 leaves the three S40
+        // choices unset: no `<TimeZone>`, QoL and SkuSiPolicy unchecked.
+        time_zone: None,
+        qol_tweaks: false,
+        apply_sku_si_policy: false,
     }
 }
 
@@ -813,6 +842,7 @@ mod tests {
     use furus_core::planner::{BootloaderOpt, PlanError};
     use furus_core::report::{ImageReport, Labels, WimImage};
     use furus_core::windows::wue::host_locale_to_windows_tag;
+    use furus_core::windows::wue::host_timezone_to_windows_name;
     use furus_linux::{Device, Partition, Transport};
     use furus_proto::{
         BootloaderMode, Filesystem, ImageKind, Layout, Scheme, Step, Target, WindowsCustomization,
@@ -1051,6 +1081,11 @@ mod tests {
             "the host tag is reused verbatim, never invented from the checkbox"
         );
         assert_eq!(state.host_locale_tag, host_locale_to_windows_tag());
+        assert_eq!(
+            state.host_time_zone,
+            host_timezone_to_windows_name(),
+            "the host zone is captured verbatim, never invented from the checkbox"
+        );
         let host_tag = state.host_locale_tag.clone();
         // Unchecking "match locale" changes only the plan value; the
         // captured host tag must survive so re-checking restores it.
@@ -1072,6 +1107,7 @@ mod tests {
         state.begin_image_analysis(&image.0);
         assert_eq!(state.windows_customization, WindowsCustomization::default());
         assert_eq!(state.host_locale_tag, None);
+        assert_eq!(state.host_time_zone, None);
         assert!(state.windows_options_summary().is_none());
 
         // A non-Windows image keeps the empty default and the old plan hash.
@@ -1085,6 +1121,7 @@ mod tests {
         );
         assert_eq!(state.windows_customization, WindowsCustomization::default());
         assert_eq!(state.host_locale_tag, None);
+        assert_eq!(state.host_time_zone, None);
         assert!(state.windows_options_summary().is_none());
         let plan = state.build_plan().expect("linux plan");
         assert_eq!(plan.options.windows_customization, None);
@@ -1114,13 +1151,16 @@ mod tests {
             disable_data_collection: true,
             disable_bitlocker: true,
             use_ca_2023_bootloaders: true,
+            time_zone: Some("UTC".to_string()),
+            qol_tweaks: true,
+            apply_sku_si_policy: true,
         };
         state.windows_customization = all.clone();
         assert_eq!(
             state.windows_options_summary().as_deref(),
             Some(
-                "bypass-tpm, bypass-nro, local-user=alice, locale=en-US, \
-                 disable-privacy, disable-bitlocker, ca-2023"
+                "bypass-tpm, bypass-nro, local-user=alice, locale=en-US, time-zone=UTC, \
+                 disable-privacy, disable-bitlocker, ca-2023, qol-tweaks, sku-si-policy"
             )
         );
 

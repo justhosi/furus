@@ -52,7 +52,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use furus_core::planner::BootloaderOpt;
-use furus_core::windows::wue::{validate_locale_tag, validate_username};
+use furus_core::windows::wue::{validate_locale_tag, validate_username, validate_windows_timezone};
 use furus_gui::analyzer::{AnalysisCoordinator, AnalysisResult, AnalyzerSender, AnalyzerWorker};
 use furus_gui::checksum::{
     ChecksumCoordinator, ChecksumOutcome, ChecksumResult, ChecksumSender, ChecksumWorker,
@@ -661,6 +661,14 @@ fn wue_username_prefill() -> String {
         .unwrap_or_else(|| "User".to_string())
 }
 
+/// Whether "Match host timezone" re-opens checked. Only a stored zone
+/// that is exactly the captured host zone means matching was on: a
+/// user-typed zone must re-open unchecked so OK keeps it instead of
+/// silently replacing it with the host zone (or erroring without one).
+fn wue_match_time_zone_checked(stored: &Option<String>, host: &Option<String>) -> bool {
+    stored.is_some() && stored == host
+}
+
 /// One WUE form snapshot, read from Slint on OK and mapped to the plan
 /// value by [`WueForm::into_customization`]. Keeping the mapping pure makes
 /// validation timing and the host-locale toggle testable without a window.
@@ -671,6 +679,13 @@ struct WueForm {
     create_local: bool,
     username: String,
     match_locale: bool,
+    match_time_zone: bool,
+    /// Whatever the user typed into the timezone field. Meaningless
+    /// while `match_time_zone` is on (the field is disabled then) and
+    /// never erased by toggling the checkbox.
+    time_zone: String,
+    qol_tweaks: bool,
+    sku_si_policy: bool,
     disable_privacy: bool,
     disable_bitlocker: bool,
     ca_2023: bool,
@@ -684,20 +699,26 @@ impl WueForm {
             create_local: ui.get_wue_create_local_account(),
             username: ui.get_wue_local_username().to_string(),
             match_locale: ui.get_wue_match_locale(),
+            match_time_zone: ui.get_wue_match_time_zone(),
+            time_zone: ui.get_wue_time_zone().to_string(),
+            qol_tweaks: ui.get_wue_qol_tweaks(),
+            sku_si_policy: ui.get_wue_sku_si_policy(),
             disable_privacy: ui.get_wue_disable_privacy(),
             disable_bitlocker: ui.get_wue_disable_bitlocker(),
             ca_2023: ui.get_wue_ca_2023(),
         }
     }
 
-    /// Validate the two text values with the shared core validators and
-    /// build the value stored in `GuiState`. `host_locale_tag` is the tag
-    /// captured when the Windows image was analysed; the checkbox never
-    /// invents a locale of its own, and unchecking it does not clear the
-    /// captured tag (the caller keeps it in `GuiState`).
+    /// Validate the three text values with the shared core validators and
+    /// build the value stored in `GuiState`. `host_locale_tag` and
+    /// `host_time_zone` are the values captured when the Windows image
+    /// was analysed; the checkboxes never invent a locale or zone of
+    /// their own, and unchecking either does not clear what the user
+    /// typed (the caller keeps it in `GuiState`).
     fn into_customization(
         self,
         host_locale_tag: Option<&str>,
+        host_time_zone: Option<&str>,
     ) -> Result<WindowsCustomization, String> {
         // Trim once at acceptance, then validate and store the trimmed
         // value: the SAM validator deliberately refuses padded raw input.
@@ -722,6 +743,28 @@ impl WueForm {
         } else {
             None
         };
+        // Same precedence as the locale checkbox: matching wins over the
+        // typed value, and the typed value is validated (never guessed).
+        let time_zone = if self.match_time_zone {
+            let Some(zone) = host_time_zone else {
+                return Err(
+                    "No Windows time zone was detected from this host; leave this option unchecked."
+                        .to_string(),
+                );
+            };
+            validate_windows_timezone(zone)
+                .map_err(|error| format!("Invalid Windows time zone: {error}"))?;
+            Some(zone.to_string())
+        } else {
+            let typed = self.time_zone.trim();
+            if typed.is_empty() {
+                None
+            } else {
+                validate_windows_timezone(typed)
+                    .map_err(|error| format!("Invalid Windows time zone: {error}"))?;
+                Some(typed.to_string())
+            }
+        };
         Ok(WindowsCustomization {
             bypass_tpm_secure_boot_ram: self.bypass_tpm,
             bypass_microsoft_account: self.bypass_nro,
@@ -730,6 +773,9 @@ impl WueForm {
             disable_data_collection: self.disable_privacy,
             disable_bitlocker: self.disable_bitlocker,
             use_ca_2023_bootloaders: self.ca_2023,
+            time_zone,
+            qol_tweaks: self.qol_tweaks,
+            apply_sku_si_policy: self.sku_si_policy,
         })
     }
 }
@@ -1832,6 +1878,22 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             ui.set_wue_disable_privacy(wue.disable_data_collection);
             ui.set_wue_disable_bitlocker(wue.disable_bitlocker);
             ui.set_wue_ca_2023(wue.use_ca_2023_bootloaders);
+            // S40: the timezone field shows the stored plan value (the
+            // host name when matching was on); the placeholder carries
+            // the captured host zone so the user sees what matching
+            // would fill in. Unchecking never erases what they typed.
+            ui.set_wue_time_zone(SharedString::from(
+                wue.time_zone.clone().unwrap_or_default(),
+            ));
+            ui.set_wue_match_time_zone(wue_match_time_zone_checked(
+                &wue.time_zone,
+                &guard.state.host_time_zone,
+            ));
+            ui.set_wue_host_time_zone(SharedString::from(
+                guard.state.host_time_zone.clone().unwrap_or_default(),
+            ));
+            ui.set_wue_qol_tweaks(wue.qol_tweaks);
+            ui.set_wue_sku_si_policy(wue.apply_sku_si_policy);
             drop(guard);
             ui.set_wue_error(SharedString::from(""));
             ui.set_wue_visible(true);
@@ -1856,11 +1918,19 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
                 return;
             };
             let form = WueForm::from_ui(&ui);
-            // The host tag was captured at image-selection time and lives
-            // outside `windows_customization`, so it survives an unchecked
-            // "match locale" round trip.
-            let host_locale_tag = session.borrow().state.host_locale_tag.clone();
-            let customization = match form.into_customization(host_locale_tag.as_deref()) {
+            // The host tag and host zone were captured at image-selection
+            // time and live outside `windows_customization`, so they
+            // survive unchecked checkboxes and re-opening of the form.
+            let (host_locale_tag, host_time_zone) = {
+                let guard = session.borrow();
+                (
+                    guard.state.host_locale_tag.clone(),
+                    guard.state.host_time_zone.clone(),
+                )
+            };
+            let customization = match form
+                .into_customization(host_locale_tag.as_deref(), host_time_zone.as_deref())
+            {
                 Ok(customization) => customization,
                 Err(message) => {
                     // A bad value leaves the modal open and plans nothing.

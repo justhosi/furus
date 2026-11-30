@@ -15,7 +15,7 @@ use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Pr
 use super::{
     CancelBridge, Session, WueForm, caption, checksum_digests, checksum_progress, checksum_status,
     confirmation_facts, log_lines, mount_source_matches, mount_summary_from_table, run_view,
-    startup_refusal, status_with_device_warning, unescape_mount_field,
+    startup_refusal, status_with_device_warning, unescape_mount_field, wue_match_time_zone_checked,
 };
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -643,7 +643,7 @@ fn wue_locale_toggle_off_then_on_restores_the_captured_host_tag() {
 
     // OK with the checkbox off: the plan value is cleared.
     let off = WueForm::default()
-        .into_customization(state.host_locale_tag.as_deref())
+        .into_customization(state.host_locale_tag.as_deref(), None)
         .expect("unchecked locale needs no tag");
     assert_eq!(off.regional_locale, None);
     assert_eq!(
@@ -660,7 +660,7 @@ fn wue_locale_toggle_off_then_on_restores_the_captured_host_tag() {
         match_locale: true,
         ..WueForm::default()
     }
-    .into_customization(state.host_locale_tag.as_deref())
+    .into_customization(state.host_locale_tag.as_deref(), None)
     .expect("re-checked locale uses the captured tag");
     assert_eq!(on.regional_locale.as_deref(), Some("fa-IR"));
     assert_eq!(state.host_locale_tag.as_deref(), Some("fa-IR"));
@@ -674,7 +674,7 @@ fn wue_form_validates_username_and_locale_before_any_plan_value_is_built() {
         ..WueForm::default()
     };
     let error = invalid_user
-        .into_customization(Some("en-US"))
+        .into_customization(Some("en-US"), None)
         .expect_err("reserved names are refused by the shared validator");
     assert!(
         error.contains("local account username"),
@@ -688,7 +688,7 @@ fn wue_form_validates_username_and_locale_before_any_plan_value_is_built() {
         ..WueForm::default()
     };
     let built = valid_user
-        .into_customization(Some("en-US"))
+        .into_customization(Some("en-US"), None)
         .expect("trimmed username and host tag are accepted");
     assert_eq!(built.local_account_username.as_deref(), Some("alice"));
     assert_eq!(built.regional_locale.as_deref(), Some("en-US"));
@@ -700,10 +700,145 @@ fn wue_form_validates_username_and_locale_before_any_plan_value_is_built() {
     };
     assert!(
         no_tag
-            .into_customization(None)
+            .into_customization(None, None)
             .expect_err("no host locale available")
             .contains("No regional locale")
     );
+}
+
+/// The S40 "match timezone" checkbox follows the locale precedent exactly:
+/// matching fills the plan value from the name captured at image-analysis
+/// time (never from what the field contains), and an unavailable host zone
+/// is an inline error, not a guess. With the checkbox off, whatever the
+/// user typed is validated and used — unchecking never erases it.
+#[test]
+fn wue_timezone_match_uses_the_captured_zone_and_typing_reaches_the_plan() {
+    // Matching on with a captured host zone fills it verbatim.
+    let on = WueForm {
+        match_time_zone: true,
+        time_zone: "typed-but-ignored".to_string(),
+        ..WueForm::default()
+    }
+    .into_customization(None, Some("Iran Standard Time"))
+    .expect("a captured host zone satisfies match timezone");
+    assert_eq!(on.time_zone.as_deref(), Some("Iran Standard Time"));
+
+    // Matching on without a captured zone is an inline error.
+    let no_zone = WueForm {
+        match_time_zone: true,
+        ..WueForm::default()
+    };
+    assert!(
+        no_zone
+            .into_customization(None, None)
+            .expect_err("no host time zone available")
+            .contains("No Windows time zone"),
+        "the inline error names the missing zone"
+    );
+
+    // Matching off: the typed value wins (trimmed), even when a host
+    // zone was captured — the checkbox is not consulted.
+    let typed = WueForm {
+        time_zone: "  Pacific Standard Time  ".to_string(),
+        ..WueForm::default()
+    }
+    .into_customization(Some("fa-IR"), Some("Iran Standard Time"))
+    .expect("a valid typed zone is accepted");
+    assert_eq!(typed.time_zone.as_deref(), Some("Pacific Standard Time"));
+    assert_eq!(
+        typed.regional_locale.as_deref(),
+        None,
+        "matching off leaves the locale unset even when a host tag is supplied"
+    );
+
+    // An empty typed field with matching off plans no <TimeZone> at all.
+    let empty = WueForm::default()
+        .into_customization(None, Some("Iran Standard Time"))
+        .expect("an empty typed field is no zone");
+    assert_eq!(empty.time_zone, None);
+
+    // An invalid typed value surfaces the validator's message in the
+    // modal's inline error field and blocks START; nothing panics.
+    let overlong = "x".repeat(129);
+    for bad in ["a\nb", "Iran < Standard Time", overlong.as_str()] {
+        let invalid = WueForm {
+            time_zone: bad.to_string(),
+            ..WueForm::default()
+        };
+        let error = invalid
+            .into_customization(None, None)
+            .expect_err("invalid typed time zones are refused");
+        assert!(
+            error.contains("Invalid Windows time zone"),
+            "unexpected inline error for {bad:?}: {error}"
+        );
+    }
+}
+
+/// The "match timezone" checkbox re-opens checked only when the stored
+/// zone is exactly the captured host zone. A user-typed zone must come
+/// back unchecked (field enabled) so OK preserves it instead of
+/// silently replacing it with the host zone — or erroring when no
+/// host zone was ever captured.
+#[test]
+fn wue_match_time_zone_checkbox_reopens_checked_only_for_the_host_zone() {
+    let host = Some("Iran Standard Time".to_string());
+
+    // A stored zone equal to the host zone re-opens checked: matching
+    // was on when the plan value was stored.
+    assert!(wue_match_time_zone_checked(
+        &Some("Iran Standard Time".to_string()),
+        &host
+    ));
+
+    // A user-typed zone differs from the host zone: the checkbox
+    // re-opens off, and OK keeps the typed value verbatim.
+    let typed = Some("Pacific Standard Time".to_string());
+    assert!(
+        !wue_match_time_zone_checked(&typed, &host),
+        "a typed zone must re-open the form unchecked"
+    );
+    let kept = WueForm {
+        time_zone: typed.clone().unwrap_or_default(),
+        ..WueForm::default()
+    }
+    .into_customization(None, host.as_deref())
+    .expect("the typed zone survives re-opening and OK");
+    assert_eq!(kept.time_zone.as_deref(), Some("Pacific Standard Time"));
+
+    // No stored zone at all: unchecked.
+    assert!(!wue_match_time_zone_checked(&None, &host));
+
+    // A stored zone with nothing captured from the host can only be a
+    // typed value (the two are never equal), so it stays unchecked and
+    // OK can never error on a host zone that does not exist.
+    assert!(!wue_match_time_zone_checked(
+        &Some("Iran Standard Time".to_string()),
+        &None
+    ));
+}
+
+/// The S40 checkboxes reach the plan value untouched; the Rufus 4.16
+/// fresh-install defaults keep them off, so a stock Windows plan serialises
+/// neither tweak.
+#[test]
+fn wue_qol_and_sku_si_policy_flags_reach_the_plan_value() {
+    let built = WueForm {
+        qol_tweaks: true,
+        sku_si_policy: true,
+        ..WueForm::default()
+    }
+    .into_customization(None, None)
+    .expect("checkbox-only forms need no host facts");
+    assert!(built.qol_tweaks);
+    assert!(built.apply_sku_si_policy);
+    assert_eq!(built.time_zone, None);
+
+    let defaults = WueForm::default()
+        .into_customization(None, None)
+        .expect("defaults need no host facts");
+    assert!(!defaults.qol_tweaks);
+    assert!(!defaults.apply_sku_si_policy);
 }
 
 #[test]

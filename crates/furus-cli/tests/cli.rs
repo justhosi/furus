@@ -46,6 +46,24 @@ fn run(args: &[&str]) -> Run {
     run_args(args)
 }
 
+/// Spawn the binary with extra environment variables (used to inject a
+/// deterministic `TZ` for `--win-match-timezone`; the test process's own
+/// environment is never touched — `std::env::set_var` is `unsafe` and
+/// denied workspace-wide).
+fn run_args_env(args: &[&str], extra_env: &[(&str, &str)]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_furus"));
+    command.args(args);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let out = command.output().expect("spawn furus binary");
+    Run {
+        code: out.status.code().expect("killed by a signal"),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
 /// Run with `XDG_STATE_HOME` pointed into `dir` (log tests) and everything
 /// else inherited.
 fn run_with_state(dir: &std::path::Path, args: &[&str]) -> Run {
@@ -836,6 +854,186 @@ fn plan_win_locale_alone_suffices_and_wins_over_match_locale() {
         .as_ref()
         .expect("wue in plan");
     assert_eq!(wue.regional_locale.as_deref(), Some("de-DE"));
+}
+
+/// S40: the new Windows User Experience flags seal into the plan like the
+/// S37 ones. A plan with none of them serialises no `time_zone`,
+/// `qol_tweaks` or `apply_sku_si_policy` key at all, so pre-S40 confirm
+/// bytes are untouched.
+#[test]
+fn plan_windows_timezone_qol_and_sku_si_flags_round_trip() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    // The three flags together (with the timezone trimmed once at
+    // acceptance) round-trip into the plan and the human rendering.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(
+        [
+            "--win-qol-tweaks",
+            "--win-sku-si-policy",
+            "--win-timezone",
+            "  Iran Standard Time  ",
+        ]
+        .map(str::to_owned),
+    );
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let raw: serde_json::Value = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        raw["options"]["windows_customization"]["time_zone"], "Iran Standard Time",
+        "the trimmed zone round-trips: {raw}"
+    );
+    assert_eq!(raw["options"]["windows_customization"]["qol_tweaks"], true);
+    assert_eq!(
+        raw["options"]["windows_customization"]["apply_sku_si_policy"],
+        true
+    );
+    let human_args = args
+        .iter()
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect::<Vec<_>>();
+    let human = run_args(&human_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(human.code, 0, "{}", human.stderr);
+    assert!(
+        human.stdout.contains("time-zone=Iran Standard Time")
+            && human.stdout.contains("qol-tweaks")
+            && human.stdout.contains("sku-si-policy"),
+        "the zone and 4.16 tweaks are listed: {}",
+        human.stdout
+    );
+
+    // The toggles alone are enough to make the customization object
+    // non-empty; no timezone means no `time_zone` key.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-qol-tweaks", "--win-sku-si-policy"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let raw: serde_json::Value = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(raw["options"]["windows_customization"]["qol_tweaks"], true);
+    assert!(
+        !out.stdout.contains("time_zone"),
+        "no timezone flag means no key: {}",
+        out.stdout
+    );
+
+    // An S37-only plan emits none of the three new keys, keeping the
+    // pre-S40 canonical bytes (and confirm hash) identical.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-bypass-tpm", "--win-ca-2023"].map(str::to_owned));
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        !out.stdout.contains("time_zone")
+            && !out.stdout.contains("qol_tweaks")
+            && !out.stdout.contains("apply_sku_si_policy"),
+        "unset S40 fields must serialize to nothing: {}",
+        out.stdout
+    );
+}
+
+/// S40: `--win-timezone` is shape-validated at acceptance. A bad value is
+/// a usage refusal quoting the offending text; control characters are
+/// refused with a generic message and never echoed raw.
+#[test]
+fn plan_refuses_invalid_windows_timezones() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+    for (value, needle) in [
+        (
+            "Iran < Standard Time",
+            "invalid --win-timezone 'Iran < Standard Time'",
+        ),
+        ("  ", "must not be empty"),
+        (
+            "a\nb",
+            "windows time zone must not contain control characters",
+        ),
+    ] {
+        let mut args = plan_args(&iso, "/dev/null", true, true);
+        args.extend(["--win-timezone".to_owned(), value.to_owned()]);
+        let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(out.code, 1, "{value:?}: {:?}", out);
+        let err: serde_json::Value = serde_json::from_str(&out.stdout).expect("error json");
+        assert_eq!(err["error"], "usage", "{value:?}");
+        let message = err["message"].as_str().expect("msg");
+        assert!(message.contains(needle), "{value:?}: {message}");
+        if value.contains('\n') {
+            assert!(
+                !message.contains('\n'),
+                "control characters are never echoed: {message}"
+            );
+        }
+    }
+}
+
+/// S40: `--win-match-timezone` maps the host zone through the same pure
+/// resolver the GUI uses, and an explicit `--win-timezone` wins without
+/// consulting the environment at all. `TZ` is injected into the spawned
+/// binary only, so the assertions are deterministic regardless of this
+/// machine's `/etc/localtime`.
+#[test]
+fn plan_win_timezone_explicit_wins_and_match_maps_the_host_zone() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let iso = fixture(&dir.path().join("fixture.iso"));
+
+    // Explicit zone beats matching, whatever the host resolves to.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(
+        [
+            "--win-match-timezone",
+            "--win-timezone",
+            "Pacific Standard Time",
+        ]
+        .map(str::to_owned),
+    );
+    let out = run_args(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        parsed
+            .options
+            .windows_customization
+            .expect("wue in plan")
+            .time_zone
+            .as_deref(),
+        Some("Pacific Standard Time"),
+    );
+
+    // Matching maps a known IANA zone to its Windows key name.
+    let mut args = plan_args(&iso, "/dev/null", true, true);
+    args.extend(["--win-match-timezone"].map(str::to_owned));
+    let out = run_args_env(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[("TZ", "Asia/Tehran")],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let parsed: Plan = serde_json::from_str(&out.stdout).expect("plan json");
+    assert_eq!(
+        parsed
+            .options
+            .windows_customization
+            .expect("wue in plan")
+            .time_zone
+            .as_deref(),
+        Some("Iran Standard Time"),
+    );
+
+    // A host zone that cannot be mapped to a Windows name is a usage
+    // refusal naming --win-match-timezone, never a silent omission.
+    let out = run_args_env(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[("TZ", "Mars/Olympus")],
+    );
+    assert_eq!(out.code, 1, "{:?}", out);
+    let err: serde_json::Value = serde_json::from_str(&out.stdout).expect("error json");
+    assert_eq!(err["error"], "usage");
+    let message = err["message"].as_str().expect("msg");
+    assert!(
+        message.contains("--win-match-timezone") && message.contains("--win-timezone"),
+        "the refusal names both flags: {message}"
+    );
 }
 
 /// S40: `--win-image-index` seals the 1-based WIM edition index into a

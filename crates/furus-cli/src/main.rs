@@ -38,8 +38,10 @@ use clap::Parser;
 use furus_core::error::CoreError;
 use furus_core::planner;
 use furus_core::windows::wue::host_locale_to_windows_tag;
+use furus_core::windows::wue::host_timezone_to_windows_name;
 use furus_core::windows::wue::validate_locale_tag;
 use furus_core::windows::wue::validate_username;
+use furus_core::windows::wue::validate_windows_timezone;
 use furus_linux::MountTable;
 use furus_linux::SwapEntry;
 use furus_linux::SysfsRoot;
@@ -325,9 +327,13 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             win_local_user,
             win_match_locale,
             win_locale,
+            win_match_timezone,
+            win_timezone,
             win_disable_privacy,
             win_disable_bitlocker,
             win_ca_2023,
+            win_qol_tweaks,
+            win_sku_si_policy,
             win_image_index,
             msdos_dir,
         } => {
@@ -375,14 +381,19 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             };
             let username = win_local_user.as_deref().map(str::trim);
             let locale = win_locale.as_deref().map(str::trim);
+            let timezone = win_timezone.as_deref().map(str::trim);
             let any_win_flag = *win_bypass_tpm
                 || *win_bypass_nro
                 || username.is_some()
                 || *win_match_locale
                 || locale.is_some()
+                || *win_match_timezone
+                || timezone.is_some()
                 || *win_disable_privacy
                 || *win_disable_bitlocker
-                || *win_ca_2023;
+                || *win_ca_2023
+                || *win_qol_tweaks
+                || *win_sku_si_policy;
             let windows_customization = if any_win_flag {
                 let local_account_username = match username {
                     Some(name) => {
@@ -409,6 +420,35 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                 } else {
                     None
                 };
+                // An explicit zone wins over --win-match-timezone, the
+                // same precedence --win-locale has over
+                // --win-match-locale: the host environment is not
+                // consulted at all in that case, so the result stays
+                // deterministic for the same flags.
+                let time_zone = if let Some(zone) = timezone {
+                    // Control characters are never echoed back: the
+                    // refusal stays generic so nothing unprintable can
+                    // reach the terminal or the JSON error object.
+                    if zone.chars().any(char::is_control) {
+                        return Err(usage(
+                            "windows time zone must not contain control characters".to_owned(),
+                        ));
+                    }
+                    validate_windows_timezone(zone)
+                        .map_err(|err| usage(format!("invalid --win-timezone '{zone}': {err}")))?;
+                    Some(zone.to_owned())
+                } else if *win_match_timezone {
+                    match host_timezone_to_windows_name() {
+                        Some(zone) => Some(zone),
+                        None => {
+                            return Err(usage(
+                                "cannot map the host time zone for --win-match-timezone; use --win-timezone to set the Windows time zone explicitly".to_owned(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 Some(WindowsCustomization {
                     bypass_tpm_secure_boot_ram: *win_bypass_tpm,
                     bypass_microsoft_account: *win_bypass_nro,
@@ -417,6 +457,9 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     disable_data_collection: *win_disable_privacy,
                     disable_bitlocker: *win_disable_bitlocker,
                     use_ca_2023_bootloaders: *win_ca_2023,
+                    time_zone,
+                    qol_tweaks: *win_qol_tweaks,
+                    apply_sku_si_policy: *win_sku_si_policy,
                 })
             } else {
                 None

@@ -329,6 +329,9 @@ pub(crate) fn print_human_plan(built: &Plan) {
         if let Some(ref locale) = wue.regional_locale {
             tweaks.push(format!("locale={locale}"));
         }
+        if let Some(ref zone) = wue.time_zone {
+            tweaks.push(format!("time-zone={zone}"));
+        }
         if wue.disable_data_collection {
             tweaks.push("disable-privacy".to_owned());
         }
@@ -337,6 +340,12 @@ pub(crate) fn print_human_plan(built: &Plan) {
         }
         if wue.use_ca_2023_bootloaders {
             tweaks.push("ca-2023".to_owned());
+        }
+        if wue.qol_tweaks {
+            tweaks.push("qol-tweaks".to_owned());
+        }
+        if wue.apply_sku_si_policy {
+            tweaks.push("sku-si-policy".to_owned());
         }
         println!("Windows customization: {}", tweaks.join(", "));
     }

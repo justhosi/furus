@@ -4122,3 +4122,96 @@ requested index and the count; there is no silent clamp.
 `boot.sdi` through `find_case_insensitive`, because NTFS mounted by
 `ntfs3`/`ntfs-3g` on Linux exposes Windows media with whatever case the
 media used. Candidate order and refusal wording are unchanged.
+
+## S40 (Rufus 4.16 parity) — slice 3/9, parts a and b: Windows User Experience
+
+Rufus 4.16 grew three Windows-customization controls that furus did not
+have: a time-zone picker, a "quality of life" tweak bundle, and the
+`SkuSiPolicy.p7b` copy. All three are appended **last** on
+`WindowsCustomization` with `serde` defaults, so a plan written before
+this slice re-serializes byte-identically and keeps its confirm hash;
+`PLAN_VERSION` stays 6.
+
+**Time zone.** `validate_windows_timezone` refuses empty values, values
+longer than 128 characters, control characters, and the `< > & " '` set that
+would break the answer file. Host detection is a three-step fall-through:
+`TZ`, then the `zoneinfo/` suffix of `/etc/localtime`'s target, then the
+first line of `/etc/timezone`. The parsing is split into the pure
+`resolve_host_iana_zone(tz, localtime_target, etc_timezone)` because
+`std::env::set_var` is `unsafe` in edition 2024 and this workspace denies
+`unsafe`; the public `host_timezone_to_windows_name()` only gathers the
+three real inputs and calls it. A relative symlink target is rejected,
+and a target naming the `posix`/`right` subtree directory itself yields
+`None` (a target *inside* it still resolves, because that is a real zone
+file). The IANA-to-Windows table is static data generated from CLDR
+`windowsZones.xml`: 142 Windows key names covering 447 distinct IANA
+ids, each mentioned once — no crate, no runtime download (Decision A12).
+When a zone is set, one `<TimeZone>` element is emitted under
+`oobeSystem` → `Microsoft-Windows-Shell-Setup`; a zone carrying markup is
+refused before rendering.
+
+**BitLocker — deviation from the S40 brief, following the binary.**
+The brief asked for
+`reg add "HKLM\SYSTEM\CurrentControlSet\Control\BitLocker" /v
+TCGSecurityActivationDisabled ...` in `specialize`. The decompiled
+`0x140063ac0.c` does not contain that command: Rufus 4.16 emits
+`<TCGSecurityActivationDisabled>1</TCGSecurityActivationDisabled>` inside
+the `Microsoft-Windows-EnhancedStorage-Adm` component and
+`<PreventDeviceEncryption>true</PreventDeviceEncryption>` inside
+`Microsoft-Windows-SecureStartup-FilterDriver`, both under `oobeSystem`.
+`wue.rs` follows the binary. The pre-existing `specialize`
+`PreventDeviceEncryption` registry command is kept as well.
+
+**Quality-of-life tweaks (`MSG_324`, option bit `0x1000`).** A 17-command
+`FirstLogonCommands` block reproduces the 4.16 set, including the two
+additions: the classic Windows 10 context menu CLSID
+`{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}` and
+`PreventDeviceMetadataFromNetwork=1`. Rufus gates the block on the raw
+option mask; furus opens `Microsoft-Windows-Shell-Setup` whenever the
+block or the time zone needs it, because emitting `FirstLogonCommands`
+outside a component would be malformed XML. The behavioural difference is
+that furus never writes an orphan block — the same commands, well formed.
+
+**Local account.** The account commands are
+`net user "<user>" /logonpasswordchg:yes` followed by
+`net accounts /maxpwage:unlimited`, in Rufus's order. `validate_username`
+now also refuses `%` and `&`: `cmd` expands `%VAR%` inside double quotes,
+and `&` would terminate the command if a quote were ever lost. The `.`
+inside a name stays allowed (S37).
+
+**SkuSiPolicy (`MSG_323`, option bit `0x400`).** The `oobeSystem` command
+`cmd /c mountvol S: /S && copy %WINDIR%\system32\SecureBootUpdates\SkuSiPolicy.p7b
+S:\EFI\Microsoft\Boot && mountvol S: /D` is emitted with `&&` escaped as
+`&amp;&amp;`.
+
+**Pre-existing fix.** `RunSynchronousCommand` wrote `<CommandLine>`;
+Unattend's schema requires `<Path>`. Slices 1–2 shipped the wrong element
+name in tests that never asserted it; this slice fixes the element and
+the counts that depended on it.
+
+**CLI.** Four `plan`-only flags, matching every other `--win-*` flag:
+`--win-timezone <WIN_TZ>`, `--win-match-timezone`, `--win-qol-tweaks`,
+`--win-sku-si-policy`. An explicit timezone wins over the host match; a
+host that cannot be mapped under `--win-match-timezone` is a usage error
+naming the flag, and a bad explicit value is refused without echoing
+control characters. The human summary gained `time-zone=`,
+`qol-tweaks` and `sku-si-policy`.
+
+**GUI.** `GuiState` captures `host_time_zone` next to `host_locale_tag`
+when the image is Windows and clears it when analysis restarts. The WUE
+modal gained a "Match host timezone" checkbox plus a time zone field
+(disabled while matching, host placeholder shown), and checkboxes for the
+QoL bundle and `SkuSiPolicy.p7b`. `WueForm::into_customization` follows
+the locale precedent: match uses the captured name, otherwise the typed
+value is trimmed and validated, empty means `None`, and an invalid value
+reports inline instead of panicking. Both new toggles default to off and
+the time zone to `None` because the Rufus 4.16 fresh-install default mask
+(`_DAT_1401a39b8`) is `0x15`: bit `0x1000` and bit `0x400` are not set.
+
+**Tests.** 20 new `wue` tests (validation, zone resolution, XML shape and
+escaping, command exactness, QoL/one-drive/bitlocker gating), two helper
+pre-flight tests, CLI parse/integration tests (including a spawned binary
+with an injected `TZ`, because `set_var` is unavailable), and headless
+GUI tests for the form. Host resolution is covered through the pure
+resolver plus that spawned binary; the remaining gap is that no test
+mounts a real `tzdata`-less system.

@@ -270,6 +270,17 @@ pub(crate) enum Command {
         /// --win-match-locale; trimmed, then shape-validated.
         #[arg(long, value_name = "BCP47")]
         win_locale: Option<String>,
+        /// Set the installed Windows time zone from the current host
+        /// zone (Windows User Experience). An explicit --win-timezone
+        /// wins when both are given.
+        #[arg(long)]
+        win_match_timezone: bool,
+        /// Windows time zone key name for the installed system, e.g.
+        /// `Iran Standard Time` (Windows User Experience). Takes
+        /// precedence over --win-match-timezone; trimmed, then
+        /// shape-validated.
+        #[arg(long, value_name = "WIN_TZ")]
+        win_timezone: Option<String>,
         /// Disable Windows data collection and skip the setup privacy
         /// questions (Windows User Experience).
         #[arg(long)]
@@ -282,6 +293,16 @@ pub(crate) enum Command {
         /// of the standard ones (Windows User Experience).
         #[arg(long)]
         win_ca_2023: bool,
+        /// Apply Rufus 4.16's quality-of-life tweaks: skip
+        /// OneDrive/Outlook/Teams during specialize, then Fast Startup,
+        /// Copilot, the search box, ads, News and the classic context
+        /// menu on first logon (Windows User Experience).
+        #[arg(long)]
+        win_qol_tweaks: bool,
+        /// Copy the image's `SkuSiPolicy.p7b` onto the EFI partition at
+        /// first logon (Windows User Experience, KB5042562).
+        #[arg(long)]
+        win_sku_si_policy: bool,
         /// 1-based edition index inside the image's install WIM for a
         /// `--bootloader windows` plan (Windows To Go). Refused with any
         /// other bootloader; `0` is refused because image indices start

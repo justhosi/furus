@@ -108,3 +108,63 @@ fn win_image_index_parses_on_plan_and_write_and_refuses_zero() {
         "the refusal names the 1-based rule: {err}"
     );
 }
+
+/// S40: the timezone / QoL / SkuSiPolicy flags parse on `plan` only
+/// (`write` accepts no Windows User Experience overrides, matching every
+/// other `--win-*` flag except `--win-image-index`), and default to off /
+/// `None` when absent.
+#[test]
+fn win_timezone_qol_and_sku_si_flags_parse_on_plan_only() {
+    let cli = Cli::try_parse_from([
+        "furus",
+        "plan",
+        "--image",
+        "i.iso",
+        "--device",
+        "/dev/null",
+        "--win-match-timezone",
+        "--win-qol-tweaks",
+        "--win-sku-si-policy",
+        "--win-timezone",
+        "Iran Standard Time",
+    ])
+    .expect("plan parses with the S40 flags");
+    let Command::Plan {
+        win_match_timezone,
+        win_timezone,
+        win_qol_tweaks,
+        win_sku_si_policy,
+        ..
+    } = &cli.command
+    else {
+        panic!("expected the plan subcommand");
+    };
+    assert!(*win_match_timezone);
+    assert_eq!(win_timezone.as_deref(), Some("Iran Standard Time"));
+    assert!(*win_qol_tweaks);
+    assert!(*win_sku_si_policy);
+
+    let cli = Cli::try_parse_from(["furus", "plan", "--image", "i.iso", "--device", "/dev/null"])
+        .expect("plan parses without the S40 flags");
+    let Command::Plan {
+        win_match_timezone,
+        win_timezone,
+        win_qol_tweaks,
+        win_sku_si_policy,
+        ..
+    } = &cli.command
+    else {
+        panic!("expected the plan subcommand");
+    };
+    assert!(!*win_match_timezone);
+    assert_eq!(*win_timezone, None);
+    assert!(!*win_qol_tweaks);
+    assert!(!*win_sku_si_policy);
+
+    let err = Cli::try_parse_from(["furus", "write", "--plan", "plan.json", "--win-qol-tweaks"])
+        .expect_err("write refuses plan-only WUE flags");
+    assert!(
+        err.to_string().contains("--win-qol-tweaks"),
+        "the refusal names the flag: {err}"
+    );
+}

@@ -112,6 +112,11 @@ export component MainWindow inherits Window {
     in-out property <bool> wue-create-local-account;
     in-out property <string> wue-local-username;
     in-out property <bool> wue-match-locale;
+    in-out property <bool> wue-match-time-zone;
+    in-out property <string> wue-time-zone;
+    in property <string> wue-host-time-zone;
+    in-out property <bool> wue-qol-tweaks;
+    in-out property <bool> wue-sku-si-policy;
     in-out property <bool> wue-disable-privacy;
     in-out property <bool> wue-disable-bitlocker;
     in-out property <bool> wue-ca-2023;
@@ -719,6 +724,26 @@ export component MainWindow inherits Window {
                 CheckBox {
                     text: "Set regional options to the same values as this user's";
                     checked <=> root.wue-match-locale;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: "Match host timezone";
+                        checked <=> root.wue-match-time-zone;
+                    }
+                    LineEdit {
+                        text <=> root.wue-time-zone;
+                        enabled: !root.wue-match-time-zone;
+                        placeholder-text: root.wue-host-time-zone;
+                    }
+                }
+                CheckBox {
+                    text: "Improve Windows setup / usability";
+                    checked <=> root.wue-qol-tweaks;
+                }
+                CheckBox {
+                    text: "Copy SkuSiPolicy.p7b";
+                    checked <=> root.wue-sku-si-policy;
                 }
                 CheckBox {
                     text: "Disable data collection (Skip privacy questions)";
