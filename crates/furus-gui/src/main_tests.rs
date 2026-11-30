@@ -15,8 +15,9 @@ use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Pr
 
 use super::{
     CancelBridge, Session, WueForm, caption, checksum_digests, checksum_progress, checksum_status,
-    confirmation_facts, log_lines, mount_source_matches, mount_summary_from_table, run_view,
-    startup_refusal, status_with_device_warning, unescape_mount_field, wue_match_time_zone_checked,
+    confirmation_facts, device_label, log_lines, mount_source_matches, mount_summary_from_table,
+    run_view, startup_refusal, status_with_device_warning, unescape_mount_field,
+    wue_match_time_zone_checked,
 };
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -145,6 +146,16 @@ fn fixture_device(name: &str) -> Device {
             fstype: Some("vfat".to_string()),
         }],
     }
+}
+
+/// The same stick with the removable bit cleared: a fixed/internal disk
+/// that only a show-all re-filter lists (slice 7b).
+fn fixed_fixture_device(name: &str) -> Device {
+    let mut device = fixture_device(name);
+    device.removable = false;
+    device.usb = false;
+    device.transport = Transport::Sata;
+    device
 }
 
 /// The removal path end to end: `DeviceListState` clears its identity and
@@ -362,6 +373,176 @@ fn show_all_warning_remains_in_rendered_status_without_a_transient_note() {
     assert!(status.contains("Select a device"));
     assert!(status.contains("WARNING: Show all exposes internal disks"));
     assert!(status.contains("destroy its data"));
+}
+
+/// Slice 7b: the "show all devices" toggle re-filters the last raw
+/// snapshot through the same filter the CLI's `--show-all` uses. A
+/// fixed disk appears only when it is on (carrying the destruction
+/// warning), and toggling it off must never keep a now-hidden device
+/// selected: the selection is cleared and the note explains the reset.
+#[test]
+fn show_all_toggle_reveals_and_hides_fixed_disks_and_never_keeps_a_hidden_selection() {
+    let stick = fixture_device("sdb");
+    let fixed = fixed_fixture_device("sda");
+    let mut session = Session::new(Discovery {
+        devices: vec![fixed.clone(), stick.clone()],
+        warning: None,
+    });
+    // The raw snapshot is re-filtered with show-all off at startup: the
+    // fixed disk is hidden even though the snapshot carries it.
+    assert_eq!(
+        session
+            .device_list
+            .devices()
+            .iter()
+            .map(|device| device.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sdb"],
+        "the fixed disk is hidden with show-all off"
+    );
+    assert_eq!(session.device_list.warning(), None);
+    assert!(!session.state.show_all);
+
+    session.set_show_all(true);
+    assert_eq!(
+        session
+            .device_list
+            .devices()
+            .iter()
+            .map(|device| device.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sda", "sdb"],
+        "the fixed disk is revealed in snapshot order"
+    );
+    assert_eq!(
+        session.device_list.warning(),
+        Some(furus_gui::devices::INTERNAL_DISK_WARNING),
+        "the destruction warning rides the re-filter"
+    );
+
+    let label = device_label(&fixed);
+    assert!(
+        session.select_device(&label).is_some(),
+        "the revealed fixed disk is selectable"
+    );
+    let selected = session.state.device.as_ref().expect("selected");
+    assert_eq!(selected.path, "/dev/sda");
+    assert!(!selected.removable, "the selection is a fixed disk");
+
+    // Toggling off removes the selected fixed disk from the filtered
+    // list; the selection must be cleared, not silently kept.
+    session.set_show_all(false);
+    assert_eq!(
+        session
+            .device_list
+            .devices()
+            .iter()
+            .map(|device| device.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sdb"],
+    );
+    assert_eq!(session.device_list.selected_identity(), None);
+    assert!(session.state.device.is_none());
+    assert!(matches!(
+        session.state.build_plan(),
+        Err(GuiError::NoDevice)
+    ));
+    let note = session.note.as_deref().expect("the reset is explained");
+    assert!(note.contains("Show all devices"), "{note}");
+    assert!(note.contains("deselected"), "{note}");
+}
+
+/// Slice 7b: a selection that survives the re-filter is untouched —
+/// no deselect note, no clearing, and the typed serial (set here for a
+/// removable device) is preserved across the toggle.
+#[test]
+fn show_all_toggle_off_keeps_a_surviving_removable_selection() {
+    let stick = fixture_device("sdb");
+    let mut session = Session::new(Discovery {
+        devices: vec![stick],
+        warning: None,
+    });
+    assert!(
+        session.state.device.is_some(),
+        "the first discovered device is auto-selected"
+    );
+    session.state.serial_confirmation = "serial-sdb".to_string();
+
+    session.set_show_all(true);
+    assert_eq!(
+        session
+            .state
+            .device
+            .as_ref()
+            .map(|device| device.path.as_str()),
+        Some("/dev/sdb"),
+        "the removable device survives the wider filter"
+    );
+    session.set_show_all(false);
+    assert_eq!(
+        session
+            .state
+            .device
+            .as_ref()
+            .map(|device| device.path.as_str()),
+        Some("/dev/sdb"),
+        "the removable device survives the stricter filter"
+    );
+    assert_eq!(session.state.serial_confirmation, "serial-sdb");
+    assert!(
+        session.note.is_none(),
+        "no deselect note when nothing was deselected"
+    );
+}
+
+/// Slice 7b end to end at session level: START refuses a fixed device
+/// with a clear serial message and never opens the confirmation gate;
+/// after the typed serial is accepted (the modal's OK equivalent),
+/// START plans and the plan carries `show_all` plus the typed serial.
+#[test]
+fn start_refuses_a_fixed_device_until_the_serial_is_confirmed() {
+    let fixed = fixed_fixture_device("sda");
+    let mut session = Session::new(Discovery {
+        devices: vec![fixed],
+        warning: None,
+    });
+    session.set_show_all(true);
+    let label = device_label(&fixed_fixture_device("sda"));
+    session
+        .select_device(&label)
+        .expect("the fixed disk is selectable after the toggle");
+    let image = ImageFile::raw();
+    session
+        .state
+        .select_image(&image.0, false)
+        .expect("inspect fixture");
+
+    session.start();
+    let note = session
+        .note
+        .as_deref()
+        .expect("START leaves an inline note");
+    assert!(note.contains("Planning refused"), "{note}");
+    assert!(
+        note.contains("serial"),
+        "the refusal names the field: {note}"
+    );
+    assert!(
+        matches!(session.run.state(), RunState::Idle),
+        "an unconfirmed fixed device never opens the confirmation gate"
+    );
+
+    // The modal's OK equivalent: the accepted typed serial reaches the
+    // state and the next START plans.
+    session.state.serial_confirmation = "serial-sda".to_string();
+    session.start();
+    assert!(
+        matches!(session.run.state(), RunState::Confirming),
+        "the confirmed fixed device opens the destructive gate"
+    );
+    let plan = session.run.plan().expect("START prepared a plan");
+    assert_eq!(plan.options.confirmed_serial.as_deref(), Some("serial-sda"));
+    assert!(plan.options.show_all);
 }
 
 #[test]

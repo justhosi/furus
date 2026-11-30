@@ -47,6 +47,7 @@ fn compiled_helper_refusal_drives_the_gui_parser_and_run_state_machine() {
         serial: Some("QA-MISSING-123".to_string()),
         sysfs: format!("/sys/class/block/furus-qa-missing-{suffix}"),
         mount_summary: "not mounted".to_string(),
+        removable: true,
     });
     gui.image = Some(BootSelection {
         image: ImageRef {

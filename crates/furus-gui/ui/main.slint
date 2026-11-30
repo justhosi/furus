@@ -25,6 +25,9 @@ export component MainWindow inherits Window {
     in property <[string]> device-model;
     in-out property <string> device-current;
     in property <string> device-info;
+    // Slice 7b: reveals fixed/internal disks in the device list. Rust
+    // re-filters the snapshot and owns the warning and the plan value.
+    in-out property <bool> show-all-checked;
     in property <[string]> boot-model;
     in-out property <string> boot-current;
     in property <bool> select-enabled;
@@ -131,8 +134,22 @@ export component MainWindow inherits Window {
     in-out property <bool> wue-ca-2023;
     in-out property <string> wue-error;
 
+    // ---- Slice 7b typed-serial confirmation modal (presentation only) ----
+    // Rust owns the comparison (exact, case-sensitive) and validates on
+    // OK; these properties only carry the display facts and the typed
+    // text back and forth.
+    in property <bool> serial-visible: false;
+    in property <string> serial-device-path;
+    in property <string> serial-device-serial;
+    in property <string> serial-warning;
+    in-out property <string> serial-typed;
+    in property <string> serial-error;
+
     // ---- UI -> Rust (every state change goes back through GuiState) ----
     callback device-selected(string);
+    // Slice 7b: the show-all checkbox routes through Rust like every
+    // other toggle.
+    callback show-all-toggled();
     callback boot-selected(string);
     callback select-clicked();
     callback checksum-clicked();
@@ -163,6 +180,9 @@ export component MainWindow inherits Window {
     callback checksum-close-clicked();
     callback wue-cancel-clicked();
     callback wue-ok-clicked();
+    // Slice 7b: the typed-serial confirmation modal's two choices.
+    callback serial-cancel-clicked();
+    callback serial-ok-clicked();
     callback locale-selected(string);
     callback hash-md5-toggled();
     callback hash-sha1-toggled();
@@ -212,6 +232,16 @@ export component MainWindow inherits Window {
         Text {
             text: root.device-info;
             overflow: elide;
+        }
+
+        // Slice 7b: reveals internal fixed disks in the device list. The
+        // re-filtering, the destruction warning and the plan's show_all
+        // flag all live in Rust; this checkbox only reports the choice.
+        CheckBox {
+            text: "Show all devices";
+            checked <=> root.show-all-checked;
+            enabled: root.form-enabled;
+            toggled => { root.show-all-toggled(); }
         }
 
         HorizontalLayout {
@@ -814,6 +844,86 @@ export component MainWindow inherits Window {
                     Button {
                         text: "OK";
                         clicked => { root.wue-ok-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slice 7b: typed-serial confirmation for a non-removable (fixed)
+    // device. Same persistent-scrim + centered card shape as the
+    // confirm/checksum/WUE modals: a `visible:` flag keeps a
+    // content-sized, bounded card and the full-size TouchArea traps
+    // clicks so they cannot reach the form behind the modal. Rust owns
+    // the exact case-sensitive serial comparison and validates on OK;
+    // this layer has no business rules.
+    Rectangle {
+        visible: root.serial-visible;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #000000aa;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        Rectangle {
+            width: min(parent.width - 48px, 560px);
+            height: serial-content.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 8px;
+            clip: true;
+
+            serial-content := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: "CONFIRM INTERNAL DISK";
+                    color: Palette.foreground;
+                    font-weight: 700;
+                    font-size: 16px;
+                }
+                Text {
+                    text: root.serial-warning;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.serial-device-path + " — serial: " + root.serial-device-serial;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Type the device's serial exactly (case-sensitive) to confirm:";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                LineEdit {
+                    text <=> root.serial-typed;
+                }
+                Text {
+                    text: root.serial-error;
+                    visible: root.serial-error != "";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.serial-cancel-clicked(); }
+                    }
+                    Button {
+                        text: "OK";
+                        clicked => { root.serial-ok-clicked(); }
                     }
                 }
             }

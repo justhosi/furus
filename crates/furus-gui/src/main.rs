@@ -59,6 +59,7 @@ use furus_gui::checksum::{
 };
 use furus_gui::clipboard::ClipboardOutcome;
 use furus_gui::config_bridge::GuiPrefs;
+use furus_gui::devices::{INTERNAL_DISK_WARNING, discover_candidates};
 use furus_gui::i18n_bridge::LocaleCatalog;
 use furus_gui::ipc::{IpcError, PkexecTransport, open_helper_with_cancel, start_with_fallback};
 use furus_gui::picker::PickerOutcome;
@@ -791,6 +792,90 @@ impl WueForm {
     }
 }
 
+/// Prefill and open the S37 Windows User Experience modal from the
+/// state's stored customization (extracted from `on_start_clicked` so
+/// the slice 7b serial-confirmation modal can continue into the same
+/// flow). The state already holds Rufus-aligned defaults from image
+/// analysis; the modal is a suggestion form the user may clear.
+fn open_wue_modal(session: &SessionHandle, ui: &MainWindow) {
+    let guard = session.borrow();
+    let wue = &guard.state.windows_customization;
+    ui.set_wue_bypass_tpm(wue.bypass_tpm_secure_boot_ram);
+    ui.set_wue_bypass_nro(wue.bypass_microsoft_account);
+    ui.set_wue_create_local_account(wue.local_account_username.is_some());
+    ui.set_wue_local_username(SharedString::from(
+        wue.local_account_username
+            .clone()
+            .unwrap_or_else(wue_username_prefill),
+    ));
+    ui.set_wue_match_locale(wue.regional_locale.is_some());
+    ui.set_wue_disable_privacy(wue.disable_data_collection);
+    ui.set_wue_disable_bitlocker(wue.disable_bitlocker);
+    ui.set_wue_ca_2023(wue.use_ca_2023_bootloaders);
+    // S40: the timezone field shows the stored plan value (the
+    // host name when matching was on); the placeholder carries
+    // the captured host zone so the user sees what matching
+    // would fill in. Unchecking never erases what they typed.
+    ui.set_wue_time_zone(SharedString::from(
+        wue.time_zone.clone().unwrap_or_default(),
+    ));
+    ui.set_wue_match_time_zone(wue_match_time_zone_checked(
+        &wue.time_zone,
+        &guard.state.host_time_zone,
+    ));
+    ui.set_wue_host_time_zone(SharedString::from(
+        guard.state.host_time_zone.clone().unwrap_or_default(),
+    ));
+    ui.set_wue_qol_tweaks(wue.qol_tweaks);
+    ui.set_wue_sku_si_policy(wue.apply_sku_si_policy);
+    drop(guard);
+    ui.set_wue_error(SharedString::from(""));
+    ui.set_wue_visible(true);
+}
+
+/// Continue the START flow once the device gate is clear (no serial
+/// confirmation needed): a Windows image opens the WUE form first,
+/// everything else plans straight away through `Session::start`.
+fn continue_start(session: &SessionHandle, ui: &MainWindow) {
+    let is_windows = session
+        .borrow()
+        .state
+        .image
+        .as_ref()
+        .is_some_and(|image| image.is_windows);
+    if is_windows {
+        open_wue_modal(session, ui);
+        render(&session.borrow(), ui);
+    } else {
+        session.borrow_mut().start();
+        render(&session.borrow(), ui);
+    }
+}
+
+/// Open the slice 7b typed-serial confirmation modal for the selected
+/// non-removable device: it shows the device path, the serial that must
+/// be retyped exactly and the destruction consequence. The comparison
+/// itself is `state::confirm_serial` (exact, case-sensitive).
+fn open_serial_modal(session: &SessionHandle, ui: &MainWindow) {
+    let guard = session.borrow();
+    let Some(device) = guard.state.device.as_ref() else {
+        return;
+    };
+    ui.set_serial_device_path(SharedString::from(device.path.clone()));
+    ui.set_serial_device_serial(SharedString::from(
+        device
+            .serial
+            .clone()
+            .unwrap_or_else(|| "no serial".to_string()),
+    ));
+    ui.set_serial_warning(SharedString::from(INTERNAL_DISK_WARNING.to_string()));
+    // A previous attempt's typing is shown so the user can correct it.
+    ui.set_serial_typed(SharedString::from(guard.state.serial_confirmation.clone()));
+    drop(guard);
+    ui.set_serial_error(SharedString::from(""));
+    ui.set_serial_visible(true);
+}
+
 fn log_line(entry: &LogEntry) -> String {
     format!("[{}] {}", entry.level.as_str(), entry.message)
 }
@@ -960,6 +1045,17 @@ struct Session {
     state: GuiState,
     analyzer: AnalysisCoordinator,
     device_list: furus_gui::devices::DeviceListState,
+    /// Slice 7b: the last raw candidate snapshot (the CLI's show-all
+    /// filter already applied, so fixed disks are present and builtins
+    /// are not), so a checkbox toggle can re-filter it through
+    /// [`discover_candidates`] without waiting for the next publication.
+    raw_devices: Vec<Device>,
+    /// Session-owned sequence for the device-list staleness guard. The
+    /// worker's own counter only orders its publications, while the
+    /// toggle path interleaves re-filters of the same raw snapshot, so
+    /// one session counter keeps the guard monotonic across both
+    /// sources; every accepted update is renumbered on arrival.
+    device_sequence: u64,
     note: Option<String>,
     run: Run,
     cancel_bridge: CancelBridge,
@@ -990,6 +1086,16 @@ impl Session {
     }
 
     /// Production/startup constructor: supply the loaded bridge and prefs.
+    ///
+    /// `discovery` carries the **raw** candidate snapshot: the enumerated
+    /// devices with the CLI's show-all filter already applied (fixed
+    /// disks revealed, builtins/virtuals dropped — see
+    /// [`discover_candidates`]). The displayed list is re-filtered from
+    /// it through the current `show_all` (off for a fresh session), so a
+    /// later toggle re-filters the same snapshot immediately instead of
+    /// waiting for the next watcher publication. `discovery.warning` is
+    /// a discovery-failure message and survives the re-filter; the
+    /// show-all destruction warning is produced by the re-filter itself.
     fn with_prefs(
         discovery: furus_gui::devices::Discovery,
         bridge: Arc<LocaleCatalog>,
@@ -999,8 +1105,15 @@ impl Session {
             .locale()
             .map(str::to_string)
             .unwrap_or_else(|| bridge.lang().to_string());
-        let mut device_list =
-            furus_gui::devices::DeviceListState::new(discovery.devices, discovery.warning);
+        // A fresh session starts with show-all off, so the displayed
+        // list hides fixed disks even though the raw snapshot carries
+        // them; `shown.warning` is then `None` and only a discovery
+        // failure surfaces.
+        let shown = discover_candidates(discovery.devices.clone(), false);
+        let mut device_list = furus_gui::devices::DeviceListState::new(
+            shown.devices,
+            shown.warning.or(discovery.warning),
+        );
         let first = device_list.devices().first().cloned();
         if let Some(device) = &first {
             device_list.initialize_selection(Some(device.identity()));
@@ -1010,6 +1123,8 @@ impl Session {
             state: GuiState::default(),
             analyzer: AnalysisCoordinator::default(),
             device_list,
+            raw_devices: discovery.devices,
+            device_sequence: 0,
             note,
             run: Run::new(),
             cancel_bridge: CancelBridge::default(),
@@ -1067,9 +1182,39 @@ impl Session {
     }
 
     fn apply_devices(&mut self, update: furus_gui::devices::DeviceUpdate) -> bool {
-        if !self.device_list.apply(update) {
+        // The raw snapshot is remembered so a show-all toggle can
+        // re-filter the same facts immediately (slice 7b).
+        self.raw_devices = update.devices.clone();
+        self.push_devices(update.devices, update.error, update.epoch)
+    }
+
+    /// Apply one raw snapshot through the current show-all filter and
+    /// the epoch/sequence guard, then sync the planning selection and
+    /// the transient note. Every accepted update is renumbered with the
+    /// session-owned counter (see the `device_sequence` field).
+    fn push_devices(&mut self, raw: Vec<Device>, error: Option<String>, epoch: u64) -> bool {
+        let shown = discover_candidates(raw, self.state.show_all);
+        self.device_sequence += 1;
+        let accepted = self.device_list.apply(furus_gui::devices::DeviceUpdate {
+            epoch,
+            sequence: self.device_sequence,
+            devices: shown.devices,
+            warning: shown.warning,
+            error,
+        });
+        if !accepted {
+            self.device_sequence -= 1;
             return false;
         }
+        self.sync_selected_device();
+        self.note = self.device_list.error().map(str::to_string);
+        true
+    }
+
+    /// Sync the planning selection with the (possibly re-filtered) list:
+    /// a selection that no longer exists is cleared, and `clear_device`
+    /// explains the reset in the status text.
+    fn sync_selected_device(&mut self) {
         let selected = self.device_list.selected_identity().map(str::to_string);
         match selected.and_then(|identity| {
             self.device_list
@@ -1081,8 +1226,34 @@ impl Session {
             None if self.state.device.is_some() => self.state.clear_device(),
             None => {}
         }
-        self.note = self.device_list.error().map(str::to_string);
-        true
+    }
+
+    /// Toggle "show all devices" (slice 7b) and re-filter the last raw
+    /// snapshot immediately, so fixed/internal disks appear (carrying
+    /// the destruction warning) or disappear without waiting for the
+    /// next watcher publication. A selection the stricter filter removes
+    /// is cleared and the reset is explained in the status note — the
+    /// device never stays selected silently.
+    fn set_show_all(&mut self, show_all: bool) {
+        if self.state.show_all == show_all {
+            return;
+        }
+        self.state.show_all = show_all;
+        let had_selection = self.state.device.is_some();
+        // Re-filter the raw snapshot as the newest update of the current
+        // epoch; the device list's own selection rules do the clearing.
+        // The watcher error, if any, is preserved.
+        self.push_devices(
+            self.raw_devices.clone(),
+            self.device_list.error().map(str::to_string),
+            self.device_list.epoch(),
+        );
+        if had_selection && self.state.device.is_none() {
+            self.note = Some(
+                "'Show all devices' is off: the selected device is no longer listed and was deselected."
+                    .to_string(),
+            );
+        }
     }
 
     fn select_image(&mut self, path: PathBuf, sender: &AnalyzerSender) {
@@ -1365,6 +1536,10 @@ fn render(session: &Session, ui: &MainWindow) {
         ),
         None => "No removable device selected.".to_string(),
     }));
+    // Slice 7b: the show-all checkbox mirrors the state field; the
+    // callback re-filters the raw snapshot (a per-run choice, never
+    // persisted).
+    ui.set_show_all_checked(state.show_all);
 
     ui.set_boot_model(model(BOOT_LABELS.iter().copied()));
     ui.set_boot_current(SharedString::from(boot_label(&state.bootloader)));
@@ -1474,8 +1649,17 @@ fn render(session: &Session, ui: &MainWindow) {
 
 fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
+    // Slice 7b: both the initial snapshot and the watcher carry the raw
+    // candidate list (the CLI's show-all filter with `show_all: true`),
+    // so toggling the checkbox can re-filter the *same* snapshot
+    // immediately. `Session::with_prefs` re-filters it with the current
+    // `show_all` (off at startup) and every later publication is
+    // re-filtered the same way in `Session::apply_devices`.
     let discovery = match sysfs::enumerate(&SysfsRoot::new("/sys")) {
-        Ok(found) => furus_gui::devices::discover_candidates(found, false),
+        Ok(found) => furus_gui::devices::Discovery {
+            devices: discover_candidates(found, true).devices,
+            warning: None,
+        },
         Err(error) => furus_gui::devices::Discovery {
             devices: Vec::new(),
             warning: Some(format!("Device discovery failed: {error}")),
@@ -1580,7 +1764,10 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             }
         }
     });
-    let worker = match furus_gui::devices::start_live_watcher(false, Arc::clone(&epoch), {
+    // Slice 7b: the watcher enumerates with the show-all filter so every
+    // publication carries fixed disks too; the session re-filters each
+    // snapshot with the current `show_all` (see `push_devices`).
+    let worker = match furus_gui::devices::start_live_watcher(true, Arc::clone(&epoch), {
         move |update| updates_tx.send(update).is_ok()
     }) {
         Ok((_initial, worker)) => Some(worker),
@@ -1631,6 +1818,23 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
                     epoch.store(next_epoch, Ordering::Release);
                 }
                 render(&session, &ui);
+            }
+        });
+    }
+    {
+        // Slice 7b: "show all devices" re-filters the last raw snapshot
+        // through the same filter the CLI's --show-all uses, so fixed
+        // disks appear (with the destruction warning) or disappear
+        // immediately; a selection the stricter filter removes is
+        // cleared by `Session::set_show_all` and explained in the note.
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_show_all_toggled(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = session.borrow_mut();
+                guard.set_show_all(ui.get_show_all_checked());
+                drop(guard);
+                render(&session.borrow(), &ui);
             }
         });
     }
@@ -1925,6 +2129,13 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            // Slice 7b: a non-removable (fixed) device is confirmed by
+            // typing its serial before anything is planned; on OK the
+            // flow continues exactly as this handler would have.
+            if session.borrow().state.serial_confirmation_required() {
+                open_serial_modal(&session, &ui);
+                return;
+            }
             let is_windows = session
                 .borrow()
                 .state
@@ -1940,41 +2151,8 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             }
 
             // S37 slice 5: a Windows image shows the WUE form first and
-            // plans nothing until OK has validated the choices. The state
-            // already holds Rufus-aligned defaults from image analysis.
-            let guard = session.borrow();
-            let wue = &guard.state.windows_customization;
-            ui.set_wue_bypass_tpm(wue.bypass_tpm_secure_boot_ram);
-            ui.set_wue_bypass_nro(wue.bypass_microsoft_account);
-            ui.set_wue_create_local_account(wue.local_account_username.is_some());
-            ui.set_wue_local_username(SharedString::from(
-                wue.local_account_username
-                    .clone()
-                    .unwrap_or_else(wue_username_prefill),
-            ));
-            ui.set_wue_match_locale(wue.regional_locale.is_some());
-            ui.set_wue_disable_privacy(wue.disable_data_collection);
-            ui.set_wue_disable_bitlocker(wue.disable_bitlocker);
-            ui.set_wue_ca_2023(wue.use_ca_2023_bootloaders);
-            // S40: the timezone field shows the stored plan value (the
-            // host name when matching was on); the placeholder carries
-            // the captured host zone so the user sees what matching
-            // would fill in. Unchecking never erases what they typed.
-            ui.set_wue_time_zone(SharedString::from(
-                wue.time_zone.clone().unwrap_or_default(),
-            ));
-            ui.set_wue_match_time_zone(wue_match_time_zone_checked(
-                &wue.time_zone,
-                &guard.state.host_time_zone,
-            ));
-            ui.set_wue_host_time_zone(SharedString::from(
-                guard.state.host_time_zone.clone().unwrap_or_default(),
-            ));
-            ui.set_wue_qol_tweaks(wue.qol_tweaks);
-            ui.set_wue_sku_si_policy(wue.apply_sku_si_policy);
-            drop(guard);
-            ui.set_wue_error(SharedString::from(""));
-            ui.set_wue_visible(true);
+            // plans nothing until OK has validated the choices.
+            open_wue_modal(&session, &ui);
         });
     }
     {
@@ -2025,6 +2203,58 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             // Existing flow: START plans and opens CONFIRM DESTRUCTIVE WRITE.
             session.borrow_mut().start();
             render(&session.borrow(), &ui);
+        });
+    }
+    {
+        // Slice 7b: dismissing the serial-confirmation modal changes no
+        // planning state; `render` never touches `serial-visible`, so the
+        // explicit hide here is authoritative (same pattern as the WUE
+        // cancel).
+        let weak = ui.as_weak();
+        ui.on_serial_cancel_clicked(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_serial_visible(false);
+                ui.set_serial_error(SharedString::from(""));
+            }
+        });
+    }
+    {
+        // The typed serial is accepted only when `state::confirm_serial`
+        // — the exact, case-sensitive comparison the CLI's
+        // `--confirm-serial` and `furus_core::safety` use — accepts it.
+        // A wrong serial leaves the modal open with an inline error and
+        // plans nothing. On success the typed value is stored (build_plan
+        // derives `confirmed_serial` from it) and the START flow continues
+        // exactly as the START button would have.
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_serial_ok_clicked(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let typed = ui.get_serial_typed().to_string();
+            let gate = {
+                let guard = session.borrow();
+                let Some(device) = guard.state.device.clone() else {
+                    ui.set_serial_visible(false);
+                    return;
+                };
+                GuiState::confirm_serial(guard.state.show_all, &typed, &device)
+            };
+            match gate {
+                Ok(typed) => {
+                    {
+                        let mut guard = session.borrow_mut();
+                        guard.state.serial_confirmation = typed;
+                    }
+                    ui.set_serial_error(SharedString::from(""));
+                    ui.set_serial_visible(false);
+                    continue_start(&session, &ui);
+                }
+                Err(message) => {
+                    ui.set_serial_error(SharedString::from(message));
+                }
+            }
         });
     }
     {

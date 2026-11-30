@@ -5062,3 +5062,178 @@ values, without touching the proto, the planner or the CLI.
   checkboxes was performed (no Wayland display budget in this
   environment). The planner-side persistence semantics (256 MiB ext4
   tail, layout refusals) are S12/slice-1 work and unchanged here.
+
+
+### slice 7/9 part b: show all devices and serial confirmation
+
+The GUI started its watcher and built its initial discovery with
+`Filter { show_all: false }` and hardcoded `show_all: false,
+confirmed_serial: None` in `build_plan_inner`, so a fixed/internal disk
+could never be reached from the form even though the CLI has had
+`--show-all` / `--confirm-serial` (and the proto's
+`Options.show_all` / `Options.confirmed_serial`) all along, and
+`furus_core::safety::judge` rule 11 re-checks both at write time.
+Slice 7b exposes the toggle and the typed-serial confirmation in the
+GUI, with every rule mirrored from existing owners: the device filter
+from `sysfs::filter`, the serial gate from
+`furus_core::safety::removable_confirmed`, and the warning text from
+`furus_gui::devices::INTERNAL_DISK_WARNING`. No proto change, no
+planner change, no CLI change, no new crates.
+
+- **`GuiState` fields** (`crates/furus-gui/src/state.rs`) — added
+  `pub show_all: bool` (default `false`), `pub confirmed_serial:
+  Option<String>` (default `None`), and `pub serial_confirmation:
+  String` (the typed field, default empty). `show_all` is a per-run
+  choice, not a persisted pref: the config's top-level `show_all` key
+  is CLI-owned and the GUI deliberately does not read or write it
+  (the requirement fixed the default at off). `confirmed_serial` is
+  never user-stored: `build_plan_inner` derives it fresh on every
+  plan build, so a stale confirmation can never ride into a plan
+  built for a different device.
+- **`DeviceSelection.removable`** — the display-facts struct now
+  carries the discovery `removable` bit, which is the only fact the
+  GUI needs to tell a fixed disk (only listed under show-all) from a
+  removable device. `GuiState::select_device` fills it and resets
+  `confirmed_serial`/`serial_confirmation` **only when the identity
+  actually changed** (`is_none_or(current.identity !=
+  selection.identity)`): a hotplug snapshot re-selecting the same
+  device must not erase what the user typed into the open modal,
+  while a genuinely different selection starts clean.
+  `clear_device` resets both as well.
+- **The single serial gate** — `GuiState::confirm_serial(show_all,
+  typed, device)` is the one comparison, used by three callers:
+  `build_plan_inner` (which maps `Err` to the new
+  `GuiError::SerialConfirmation`), `serial_confirmation_required()`
+  (the START-button/modal decision), and the modal's OK handler. It
+  mirrors the CLI exactly: `typed` is trimmed once here (the CLI
+  trims once at `--confirm-serial` acceptance), must be non-empty,
+  and must equal the device's own `Device.serial` **exactly and
+  case-sensitively** — the same field `furus-core`'s
+  `Target::serial` (via `furus_linux::inspect`) and therefore the
+  helper's `removable_confirmed` compare against, and the same
+  comparison rule (`safety.rs`'s case-shifted test). A device that
+  reports no serial can never be confirmed. `build_plan_inner`
+  stores `Some(typed)` only for a non-removable device; **a
+  removable device never carries `confirmed_serial`**, whatever the
+  typed field holds. Fail-closed order: without show-all the gate
+  refuses before any comparison is attempted.
+- **`start_enabled` keeps START clickable while the modal can still
+  supply the serial** — `start_enabled()` clones the state and,
+  when `serial_confirmation_required()` is true and the device
+  reports a serial, pre-satisfies the typed field with the device's
+  own serial *on the clone only*, then builds. Without this, the
+  START button (enabled from `build_plan`) would be disabled
+  whenever the gate was unsatisfied and the confirmation modal could
+  never open. Planning itself stays fail-closed: `build_plan` on the
+  real state refuses with `GuiError::SerialConfirmation` until the
+  serial matches. A fixed device with no serial is never enabled.
+- **Show-all re-filtering** (`crates/furus-gui/src/main.rs`) — the
+  startup discovery and the live watcher both now run with the
+  show-all filter (`discover_candidates(found, true)` and
+  `start_live_watcher(true, …)`), so every snapshot carries fixed
+  disks. `Session::with_prefs` re-filters that **raw** snapshot with
+  the current `show_all` (off for a fresh session) before building
+  `DeviceListState`, and `Session::push_devices` re-filters every
+  later watcher publication the same way through the same
+  `discover_candidates`/`sysfs::filter` path the CLI uses — the
+  filter is never reimplemented. The toggle lands immediately:
+  `Session::set_show_all` re-filters the remembered raw snapshot
+  (`Session.raw_devices`) as the newest update of the current epoch
+  instead of waiting for the next publication. The
+  epoch/sequence staleness guard is preserved: each accepted update
+  is renumbered with a session-owned counter (`device_sequence`),
+  because the worker's own counter only orders its publications
+  while the toggle path interleaves re-filters; a rejected update
+  returns the counter.
+- **Toggle never keeps a hidden selection** — the re-filtered list
+  goes through the device list's existing selection rules
+  (`DeviceListState::apply` clears a vanished identity), and
+  `Session::sync_selected_device` (factored from the old
+  `apply_devices` tail) clears the *planning* selection via
+  `GuiState::clear_device`. `set_show_all` additionally sets a
+  transient note — "'Show all devices' is off: the selected device
+  is no longer listed and was deselected." — so the reset is
+  explained, not silent. A selection that survives the stricter
+  filter (a removable stick) is untouched and sets no note. The
+  show-all destruction warning rides the re-filter
+  (`discover_candidates`' `warning`), so the existing
+  `status_with_device_warning` rendering shows
+  `INTERNAL_DISK_WARNING` whenever fixed disks are listed.
+- **Slint** (`crates/furus-gui/ui/main.slint`) — a "Show all
+  devices" `CheckBox` in the device section (below the device-info
+  text; `show-all-checked` in-out property,
+  `show-all-toggled()` callback) and a typed-serial confirmation
+  modal copying the confirm/checksum/WUE persistent-scrim +
+  centered-card pattern verbatim (`serial-visible`,
+  `serial-device-path`, `serial-device-serial`, `serial-warning`,
+  `serial-typed`, `serial-error` properties;
+  `serial-cancel-clicked()`/`serial-ok-clicked()` callbacks). The
+  card shows `INTERNAL_DISK_WARNING` as the consequence text, the
+  device path plus the serial to retype, a `LineEdit` for the typed
+  serial and an inline error field. No colours were added —
+  `Palette.*` only, per the repo's colour rule; English literals
+  like the slice-7a checkbox rows (no i18n msgid was minted).
+- **Modal wiring** (`crates/furus-gui/src/main.rs`) — `on_start_clicked`
+  routes through `serial_confirmation_required()` first and opens
+  the serial modal instead of planning; the WUE prefill was
+  extracted into `open_wue_modal` unchanged, and on serial OK the
+  flow continues through `continue_start` (Windows image → WUE form,
+  everything else → `Session::start()`), exactly as START would
+  have. The OK handler validates through the same
+  `GuiState::confirm_serial` (wrong serial: modal stays open with an
+  inline error, nothing planned; a previous attempt's typing is
+  prefilled on reopen). Cancel hides the modal and changes no
+  planning state. `render` mirrors `set_show_all_checked` only;
+  `serial-visible`/`serial-error` are handler-owned like
+  `wue-visible`/`wue-error` (render never touches them).
+- **Tests** (all headless; no live click-through) —
+  `state::tests::fixed_device_refuses_until_the_serial_is_typed_exactly`
+  (show-all off → fail-closed; no typed serial and a case-shifted
+  serial both refuse with `GuiError::SerialConfirmation`, the
+  message naming the serial field and the case-sensitive rule;
+  a padded `" ABC123 "` is trimmed and succeeds with
+  `plan.options.confirmed_serial == Some("ABC123")` and
+  `options.show_all == true`),
+  `state::tests::removable_device_never_carries_a_confirmed_serial`
+  (a removable device plans with the typed field filled and
+  `show_all == true`, and `confirmed_serial` stays `None` both on
+  and off),
+  `state::tests::selecting_a_different_device_resets_the_typed_confirmation`
+  (same identity re-selected by a hotplug refresh keeps the typing;
+  a different identity starts clean),
+  `state::tests::serial_confirmation_required_tracks_the_gate`
+  (removable never requires it; fixed requires it until show-all +
+  exact typed serial),
+  `state::tests::start_enabled_stays_actionable_only_while_the_modal_can_supply_the_serial`
+  (START stays enabled for an unconfirmed fixed disk that reports a
+  serial while `build_plan` still refuses; a serial-less fixed disk
+  is never enabled),
+  `main_tests::show_all_toggle_reveals_and_hides_fixed_disks_and_never_keeps_a_hidden_selection`
+  (the raw snapshot is re-filtered at startup so the fixed disk is
+  hidden; the toggle reveals it with the warning; the revealed disk
+  is selectable as a fixed device; toggling off clears the
+  `DeviceListState` identity and the planning selection with the
+  explanatory note),
+  `main_tests::show_all_toggle_off_keeps_a_surviving_removable_selection`
+  (a removable selection and its typed field survive both
+  directions with no note), and
+  `main_tests::start_refuses_a_fixed_device_until_the_serial_is_confirmed`
+  (START on an unconfirmed fixed disk refuses with a note naming
+  the serial field and never opens the confirmation gate; after the
+  typed serial is stored, START plans with
+  `options.confirmed_serial == Some("serial-sda")` and
+  `options.show_all == true`). The `helper_wire.rs` fixture
+  `DeviceSelection` literal gained `removable: true` (no behaviour
+  change; the fixture device is a stick).
+- **Limitation** — everything above is verified headlessly
+  (`GuiState` unit tests, `Session`-level tests, and the offscreen
+  render smoke still passing proves the `.slint` file compiles and
+  the window still builds/paints with the new controls present).
+  The serial-confirmation modal's rendering is covered only by
+  compilation (the render smoke does not open it); **no interactive
+  click-through of the checkbox, the modal or the START flow was
+  performed** (no Wayland display budget in this environment). The
+  write-time enforcement is unchanged `furus-core::safety` +
+  `furus-helper` work: the GUI gate is a front-end pre-check, and
+  the helper still re-judges `allow_fixed`/`confirmed_serial` from
+  the sealed plan.

@@ -34,7 +34,7 @@ pub enum WindowsImageOption {
     WindowsToGo,
 }
 
-/// Display facts for the currently selected removable device.
+/// Display facts for the currently selected device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSelection {
     pub identity: String,
@@ -45,6 +45,10 @@ pub struct DeviceSelection {
     pub serial: Option<String>,
     pub sysfs: String,
     pub mount_summary: String,
+    /// The discovery `removable` bit: `false` marks a fixed/internal disk
+    /// that only appears with "show all devices" and needs the typed
+    /// serial confirmation (slice 7b).
+    pub removable: bool,
 }
 
 /// Inspected image facts plus the analyzer's Windows classification.
@@ -67,6 +71,11 @@ pub enum GuiError {
     NoDevice,
     NoImage,
     Plan(PlanError),
+    /// Slice 7b: the selected device is non-removable (fixed) and the
+    /// typed serial confirmation is missing or does not match. The
+    /// message names the serial field and mirrors the gate
+    /// `furus_core::safety` applies at write time.
+    SerialConfirmation(String),
 }
 
 impl fmt::Display for GuiError {
@@ -77,6 +86,7 @@ impl fmt::Display for GuiError {
             Self::NoDevice => formatter.write_str("Select a removable device before planning."),
             Self::NoImage => formatter.write_str("Select a boot image before planning."),
             Self::Plan(error) => error.fmt(formatter),
+            Self::SerialConfirmation(message) => formatter.write_str(message),
         }
     }
 }
@@ -147,6 +157,23 @@ pub struct GuiState {
     /// building when the Windows To Go installer is selected; reset on
     /// every new image analysis so a stale index can never be planned.
     pub wim_image_index: Option<u32>,
+    /// Slice 7b: "show all devices" was checked. Mirrors the CLI's
+    /// `--show-all`: the GUI re-filters the discovered snapshot through
+    /// the same `sysfs::filter` (`crates/furus-gui/src/devices.rs`) and
+    /// the choice rides into the plan's `options.show_all`, which is the
+    /// helper's `allow_fixed` at write time.
+    pub show_all: bool,
+    /// Slice 7b: the serial the user typed to confirm a non-removable
+    /// (fixed) device, set by `build_plan_inner` only when the typed
+    /// field satisfies the same exact case-sensitive gate
+    /// `furus_core::safety` enforces at write time. A removable device
+    /// never carries a confirmed serial, whatever the typed field holds.
+    pub confirmed_serial: Option<String>,
+    /// Slice 7b: whatever the user typed into the serial-confirmation
+    /// field. Compared against the device's own serial by
+    /// [`GuiState::confirm_serial`]; cleared whenever the selection
+    /// changes to a different device.
+    pub serial_confirmation: String,
     status: String,
     last_error: Option<GuiError>,
 }
@@ -154,7 +181,7 @@ pub struct GuiState {
 impl GuiState {
     /// Set the selected device's display facts.
     pub fn select_device(&mut self, device: &Device, mount_summary: impl Into<String>) {
-        self.device = Some(DeviceSelection {
+        let selection = DeviceSelection {
             identity: device.identity(),
             path: device.dev_path.clone(),
             size_bytes: device.size_bytes,
@@ -163,7 +190,21 @@ impl GuiState {
             serial: device.serial.clone(),
             sysfs: device.sysfs.clone(),
             mount_summary: mount_summary.into(),
-        });
+            removable: device.removable,
+        };
+        // The typed serial belongs to the previously confirmed device, so a
+        // genuinely different selection starts with a clean confirmation.
+        // Re-selecting the *same* device (a hotplug snapshot refresh) keeps
+        // what the user typed: the identity is stable across hotplug.
+        let changed = self
+            .device
+            .as_ref()
+            .is_none_or(|current| current.identity != selection.identity);
+        self.device = Some(selection);
+        if changed {
+            self.confirmed_serial = None;
+            self.serial_confirmation = String::new();
+        }
         self.status = format!("Selected {}", device.dev_path);
         self.last_error = None;
     }
@@ -171,6 +212,10 @@ impl GuiState {
     /// Clear the selected device when a hotplug refresh removes it.
     pub fn clear_device(&mut self) {
         self.device = None;
+        // The confirmation belongs to the (now absent) device; nothing
+        // typed for it may survive onto whatever is selected next.
+        self.confirmed_serial = None;
+        self.serial_confirmation = String::new();
         self.status = "Selected device was disconnected.".to_string();
         self.last_error = None;
     }
@@ -353,7 +398,76 @@ impl GuiState {
     #[must_use]
     pub fn start_enabled(&self) -> bool {
         let mut state = self.clone();
+        // Slice 7b: the typed serial is delivered through the
+        // START-opened confirmation modal, so the button must stay
+        // actionable while that one gate is unsatisfied — START opens
+        // the modal instead of planning, and `build_plan` still refuses
+        // with [`GuiError::SerialConfirmation`] until the serial
+        // actually matches. The typed value is pre-satisfied with the
+        // device's own serial for this probe only; nothing is stored.
+        if state.serial_confirmation_required()
+            && let Some(serial) = state
+                .device
+                .as_ref()
+                .and_then(|device| device.serial.clone())
+        {
+            state.serial_confirmation = serial;
+        }
         state.build_plan().is_ok()
+    }
+
+    /// The typed-serial gate (PLAN §6 rule 4) for a non-removable device.
+    ///
+    /// `Ok(typed)` exactly when show-all is on and `typed` (trimmed once
+    /// here, like the CLI's `--confirm-serial` acceptance) is non-empty
+    /// and matches the device's own serial exactly — the same
+    /// case-sensitive comparison `furus_core::safety::judge` applies at
+    /// write time, on the same `Device.serial` field. `Err` carries the
+    /// user-facing refusal, always naming the serial field.
+    pub fn confirm_serial(
+        show_all: bool,
+        typed: &str,
+        device: &DeviceSelection,
+    ) -> Result<String, String> {
+        if !show_all {
+            return Err(
+                "This device is not removable: turn on 'Show all devices' and type its serial to confirm it."
+                    .to_string(),
+            );
+        }
+        let Some(expected) = device.serial.as_deref() else {
+            return Err(
+                "This device is not removable and reports no serial, so it cannot be confirmed."
+                    .to_string(),
+            );
+        };
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Err(
+                "This device is not removable: type its serial exactly in the serial field to confirm it."
+                    .to_string(),
+            );
+        }
+        if typed != expected {
+            return Err(
+                "The typed serial does not match this device's serial (the serial comparison is exact and case-sensitive)."
+                    .to_string(),
+            );
+        }
+        Ok(typed.to_string())
+    }
+
+    /// Whether START must open the typed-serial confirmation modal before
+    /// it can plan: the selected device is non-removable (it only appears
+    /// with show-all) and the typed serial does not already satisfy the
+    /// [`GuiState::confirm_serial`] gate `build_plan` enforces.
+    #[must_use]
+    pub fn serial_confirmation_required(&self) -> bool {
+        let Some(device) = self.device.as_ref() else {
+            return false;
+        };
+        !device.removable
+            && Self::confirm_serial(self.show_all, &self.serial_confirmation, device).is_err()
     }
 
     /// Whether the Windows image option selector should be shown/enabled.
@@ -613,12 +727,16 @@ impl GuiState {
         }
     }
 
-    fn build_plan_inner(&self, bootloader: BootloaderOpt) -> Result<Plan, GuiError> {
-        let device = self.device.as_ref().ok_or(GuiError::NoDevice)?;
+    fn build_plan_inner(&mut self, bootloader: BootloaderOpt) -> Result<Plan, GuiError> {
+        // Clone the selection up front: the gate below stores the derived
+        // confirmation back into `self`, which would conflict with the
+        // borrow otherwise.
+        let device = self.device.as_ref().ok_or(GuiError::NoDevice)?.clone();
         let image = self
             .image
             .as_ref()
-            .ok_or_else(|| self.last_error.clone().unwrap_or(GuiError::NoImage))?;
+            .ok_or_else(|| self.last_error.clone().unwrap_or(GuiError::NoImage))?
+            .clone();
         let Some(sha256) = image.sha256.as_deref() else {
             return Err(GuiError::ImageInspection(
                 "Image SHA-256 is still being computed.".to_string(),
@@ -633,6 +751,21 @@ impl GuiState {
                 "Image SHA-256 is not a valid lowercase hexadecimal digest.".to_string(),
             ));
         }
+        // Slice 7b: the typed-serial gate for a device that only appears
+        // with show-all. `self.confirmed_serial` is derived fresh on every
+        // plan build, so a stale confirmation can never ride into a plan:
+        // a removable device never carries one, and a fixed device carries
+        // the typed serial only after the same exact case-sensitive match
+        // `furus_core::safety::judge` re-applies at write time (rule 11,
+        // through `options.show_all` = `allow_fixed`).
+        self.confirmed_serial = if device.removable {
+            None
+        } else {
+            Some(
+                Self::confirm_serial(self.show_all, &self.serial_confirmation, &device)
+                    .map_err(GuiError::SerialConfirmation)?,
+            )
+        };
         let probe = DeviceProbe {
             path: device.path.clone(),
             exists: true,
@@ -693,8 +826,12 @@ impl GuiState {
             // unsupported image keeps the plan value `false` whatever
             // the state field said.
             persistence: self.persistence && self.persistence_available(),
-            show_all: false,
-            confirmed_serial: None,
+            // Slice 7b: "show all devices" and the typed-serial
+            // confirmation ride into the sealed plan exactly like the
+            // CLI's `--show-all` / `--confirm-serial`; the helper
+            // re-judges them through `furus_core::safety::judge`.
+            show_all: self.show_all,
+            confirmed_serial: self.confirmed_serial.clone(),
             windows_customization,
             wim_image_index,
             // S40 part b: the advanced checkbox's choice rides into the
@@ -706,7 +843,7 @@ impl GuiState {
         };
         let plan =
             planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
-        check_layout(&plan, device)?;
+        check_layout(&plan, &device)?;
         Ok(plan)
     }
 }
@@ -760,6 +897,9 @@ impl Default for GuiState {
             host_locale_tag: None,
             host_time_zone: None,
             wim_image_index: None,
+            show_all: false,
+            confirmed_serial: None,
+            serial_confirmation: String::new(),
             status: "Select a device and boot image.".to_string(),
             last_error: None,
         }
@@ -1052,6 +1192,27 @@ mod tests {
         state
     }
 
+    /// The same stick with the removable bit cleared: a fixed/internal
+    /// disk that only a `show_all` discovery can list (slice 7b).
+    fn fixed_sample_device() -> Device {
+        let mut device = sample_device();
+        device.removable = false;
+        device.usb = false;
+        device.transport = Transport::Sata;
+        device
+    }
+
+    /// A ready-to-plan form around an arbitrary device; the fixture file
+    /// stays alive with the returned state's caller.
+    fn selected_state_with_device(image: &ImageFile, device: &Device) -> GuiState {
+        let mut state = GuiState::default();
+        state.select_device(device, "not mounted");
+        state
+            .select_image(&image.0, false)
+            .expect("inspect test image");
+        state
+    }
+
     /// A selected device plus an inspected image whose analyzer report
     /// carries a chosen ISO volume ID, so `plan()` is immediately live.
     fn analyzed_state_with_label(image: &ImageFile, is_windows: bool, label: &str) -> GuiState {
@@ -1139,6 +1300,146 @@ mod tests {
         assert!(state.device.is_none());
         assert_eq!(state.status_text(), "Selected device was disconnected.");
         assert!(matches!(state.build_plan(), Err(GuiError::NoDevice)));
+    }
+
+    /// Slice 7b: a non-removable (fixed) device is fail-closed until the
+    /// user types the device's own serial exactly; on success the typed
+    /// serial rides into the sealed plan together with `show_all`.
+    #[test]
+    fn fixed_device_refuses_until_the_serial_is_typed_exactly() {
+        let image = ImageFile::raw();
+        let mut state = selected_state_with_device(&image, &fixed_sample_device());
+
+        // Without show-all the gate is unsatisfiable and fails closed
+        // (the error names the serial field, not a generic refusal).
+        let error = state.build_plan().expect_err("no show-all, no plan");
+        assert!(matches!(error, GuiError::SerialConfirmation(_)), "{error}");
+        assert!(error.to_string().contains("serial"), "{error}");
+        assert!(state.confirmed_serial.is_none());
+
+        state.show_all = true;
+        // No typed serial yet.
+        let error = state.build_plan().expect_err("no typed serial");
+        assert!(matches!(error, GuiError::SerialConfirmation(_)), "{error}");
+        assert!(error.to_string().contains("serial"), "{error}");
+        // A case-shifted serial mirrors the CLI's exact comparison.
+        state.serial_confirmation = "abc123".to_string();
+        let error = state.build_plan().expect_err("case-shifted serial");
+        assert!(matches!(error, GuiError::SerialConfirmation(_)), "{error}");
+        assert!(error.to_string().contains("serial"), "{error}");
+        assert!(
+            error.to_string().contains("case-sensitive"),
+            "the mismatch names the comparison rule: {error}"
+        );
+
+        state.serial_confirmation = " ABC123 ".to_string();
+        let plan = state.build_plan().expect("the trimmed serial matches");
+        assert_eq!(plan.options.confirmed_serial.as_deref(), Some("ABC123"));
+        assert!(plan.options.show_all);
+        assert_eq!(state.confirmed_serial.as_deref(), Some("ABC123"));
+    }
+
+    /// Slice 7b: a device that never needed show-all never carries a
+    /// confirmed serial, whatever the typed field holds.
+    #[test]
+    fn removable_device_never_carries_a_confirmed_serial() {
+        let image = ImageFile::raw();
+        let mut state = selected_state_with_device(&image, &sample_device());
+        state.show_all = true;
+        state.serial_confirmation = "ABC123".to_string();
+
+        let plan = state.build_plan().expect("removable device needs no gate");
+        assert_eq!(plan.options.confirmed_serial, None);
+        assert!(state.confirmed_serial.is_none());
+        assert!(plan.options.show_all);
+        // And with show-all off the choice is simply absent.
+        state.show_all = false;
+        let plan = state.build_plan().expect("the default plan");
+        assert_eq!(plan.options.confirmed_serial, None);
+        assert!(!plan.options.show_all);
+    }
+
+    /// The typed confirmation belongs to one device: the same device
+    /// re-selected by a hotplug refresh keeps it, a different identity
+    /// starts clean.
+    #[test]
+    fn selecting_a_different_device_resets_the_typed_confirmation() {
+        let mut state = GuiState::default();
+        state.select_device(&sample_device(), "not mounted");
+        state.serial_confirmation = "ABC123".to_string();
+        state.confirmed_serial = Some("ABC123".to_string());
+
+        // Same identity (hotplug refresh): the typed serial survives.
+        state.select_device(&sample_device(), "mounted now");
+        assert_eq!(state.serial_confirmation, "ABC123");
+        assert_eq!(state.confirmed_serial.as_deref(), Some("ABC123"));
+
+        // A different device: clean confirmation, fail-closed again.
+        let mut other = sample_device();
+        other.name = "sdy".to_string();
+        other.dev_path = "/dev/sdy".to_string();
+        other.serial = Some("ZZZ9".to_string());
+        state.select_device(&other, "not mounted");
+        assert!(state.serial_confirmation.is_empty());
+        assert!(state.confirmed_serial.is_none());
+    }
+
+    #[test]
+    fn serial_confirmation_required_tracks_the_gate() {
+        let mut state = GuiState::default();
+        state.select_device(&sample_device(), "not mounted");
+        assert!(
+            !state.serial_confirmation_required(),
+            "a removable device never needs confirmation"
+        );
+        state.show_all = true;
+        assert!(!state.serial_confirmation_required());
+
+        let mut fixed = GuiState::default();
+        fixed.select_device(&fixed_sample_device(), "not mounted");
+        assert!(
+            fixed.serial_confirmation_required(),
+            "a fixed device with nothing typed needs the modal"
+        );
+        fixed.serial_confirmation = "ABC123".to_string();
+        assert!(
+            fixed.serial_confirmation_required(),
+            "show-all is still off: the gate is unsatisfiable"
+        );
+        fixed.show_all = true;
+        assert!(
+            !fixed.serial_confirmation_required(),
+            "the typed serial satisfies the gate"
+        );
+        fixed.serial_confirmation = "ABC12".to_string();
+        assert!(fixed.serial_confirmation_required(), "a mismatch does not");
+    }
+
+    /// START must be able to open the serial modal while the gate is
+    /// unsatisfied, but planning itself stays fail-closed; a fixed
+    /// device that reports no serial can never be enabled.
+    #[test]
+    fn start_enabled_stays_actionable_only_while_the_modal_can_supply_the_serial() {
+        let image = ImageFile::raw();
+        let mut state = selected_state_with_device(&image, &fixed_sample_device());
+        state.show_all = true;
+        assert!(
+            state.start_enabled(),
+            "START opens the serial confirmation modal"
+        );
+        assert!(
+            matches!(state.build_plan(), Err(GuiError::SerialConfirmation(_))),
+            "planning itself stays fail-closed"
+        );
+
+        let mut no_serial = fixed_sample_device();
+        no_serial.serial = None;
+        let mut state = selected_state_with_device(&image, &no_serial);
+        state.show_all = true;
+        assert!(
+            !state.start_enabled(),
+            "a fixed device without a serial can never be confirmed"
+        );
     }
 
     #[test]
