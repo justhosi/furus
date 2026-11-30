@@ -22,7 +22,7 @@ use furus_core::windows::wue::host_locale_to_windows_tag;
 use furus_core::windows::wue::host_timezone_to_windows_name;
 use furus_linux::Device;
 use furus_proto::WindowsCustomization;
-use furus_proto::{Filesystem, ImageRef, Layout, Plan, Scheme, Step, Target};
+use furus_proto::{Filesystem, ImageKind, ImageRef, Layout, Plan, Scheme, Step, Target};
 
 /// The Windows-specific image handling choice shown by the form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +63,49 @@ pub struct BootSelection {
     pub report: ImageReport,
 }
 
+/// Whether a boot selector plans standalone media: no image is read or
+/// needed at all (Rufus 4.16 slice 7/9 part c). The GUI picks these
+/// from the same Boot selection combo as every other mode; the
+/// planner enforces the same set on `Options.no_image`, so the two
+/// lists cannot drift.
+#[must_use]
+pub fn standalone_boot(bootloader: BootloaderOpt) -> bool {
+    matches!(
+        bootloader,
+        BootloaderOpt::Freedos | BootloaderOpt::MsDos | BootloaderOpt::None
+    )
+}
+
+/// The empty image reference a standalone plan seals: the proto's
+/// `Plan.image` is a required field with no "no image" shape, so the
+/// front end records zeroes. The planner plans no write step for
+/// standalone media and no step touches the placeholder; the
+/// write-time gates (helper and CLI preflight) skip the image checks
+/// for exactly this shape — an empty path with a standalone
+/// bootloader — and refuse an empty path with anything else.
+fn imageless_ref() -> ImageRef {
+    ImageRef {
+        path: String::new(),
+        size_bytes: 0,
+        sha256: String::new(),
+        kind: ImageKind::Unknown,
+    }
+}
+
+/// Headless MS-DOS folder validation, delegating to the executor's
+/// own gate (`furus_core::boot::msdos::check`): names matched
+/// ASCII-case-insensitively, each entry a regular file by
+/// `symlink_metadata` (a symlink refuses, never resolves) and within
+/// the executor's read cap — the exact refusals
+/// `MsDosFiles::load` applies at install time, without reading
+/// bytes. The deeper path-shape rules (absolute path, no `..`,
+/// symlinked ancestors) stay the helper's write-time job
+/// (`furus_helper::validate::check_msdos_dir`); the GUI mirrors the
+/// executor's file-level gate only and never re-writes it.
+fn validate_msdos_dir(dir: &Path) -> Result<(), String> {
+    furus_core::boot::msdos::check(dir).map_err(|error| error.to_string())
+}
+
 /// A state or planner error surfaced to the GUI without panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiError {
@@ -70,6 +113,11 @@ pub enum GuiError {
     Layout(String),
     NoDevice,
     NoImage,
+    /// Slice 7c: the MS-DOS folder is missing, unreadable or does not
+    /// hold all three system files. The message names the missing or
+    /// non-regular file, mirroring
+    /// `furus_core::boot::msdos::MsDosFiles::load`'s refusals.
+    MsDosDir(String),
     Plan(PlanError),
     /// Slice 7b: the selected device is non-removable (fixed) and the
     /// typed serial confirmation is missing or does not match. The
@@ -85,6 +133,7 @@ impl fmt::Display for GuiError {
             Self::Layout(message) => formatter.write_str(message),
             Self::NoDevice => formatter.write_str("Select a removable device before planning."),
             Self::NoImage => formatter.write_str("Select a boot image before planning."),
+            Self::MsDosDir(message) => formatter.write_str(message),
             Self::Plan(error) => error.fmt(formatter),
             Self::SerialConfirmation(message) => formatter.write_str(message),
         }
@@ -138,6 +187,15 @@ pub struct GuiState {
     pub iso_mode: bool,
     /// Planner selector needed to express supported installer combinations.
     pub bootloader: BootloaderOpt,
+    /// Slice 7c: the folder holding the user's MS-DOS system files
+    /// (`--msdos-dir`), `Some` only while the MS-DOS boot mode is
+    /// selected. Set by `set_msdos_dir` (the Browse button), cleared
+    /// by leaving that mode and by every fresh image analysis. Stored
+    /// as a plain string: the planner carries it verbatim into the
+    /// plan's `options.msdos_dir` and `build_plan_inner` re-validates
+    /// it headlessly through `boot::msdos::check` on every build, so a
+    /// folder emptied after the pick can never seal a plan.
+    pub msdos_dir: Option<String>,
     /// Windows User Experience choices from the S37 form. Kept in the
     /// headless state (never in Slint) so plan building remains pure.
     pub windows_customization: WindowsCustomization,
@@ -227,6 +285,9 @@ impl GuiState {
         self.last_error = None;
         self.image_option = WindowsImageOption::Standard;
         self.bootloader = BootloaderOpt::Auto;
+        // Slice 7c: an image selection ends any standalone boot mode
+        // (the reset above) and its MS-DOS folder with it.
+        self.msdos_dir = None;
         self.iso_mode = false;
         self.scheme = Scheme::Gpt;
         self.target = Target::Uefi;
@@ -272,6 +333,9 @@ impl GuiState {
         self.image = Some(image);
         self.image_option = WindowsImageOption::Standard;
         self.bootloader = BootloaderOpt::Auto;
+        // Slice 7c: the fresh analysis is an image selection; the
+        // standalone MS-DOS folder can never carry over.
+        self.msdos_dir = None;
         self.iso_mode = false;
         self.scheme = Scheme::Gpt;
         self.target = Target::Uefi;
@@ -355,11 +419,15 @@ impl GuiState {
     }
 
     /// Whether a digest is still being computed for the current image.
+    /// Standalone boot modes never read the image, so a pending digest
+    /// cannot hold START back for them (slice 7c).
     #[must_use]
     pub fn image_digest_pending(&self) -> bool {
-        self.image
-            .as_ref()
-            .is_some_and(|image| image.sha256.is_none())
+        !standalone_boot(self.bootloader)
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|image| image.sha256.is_none())
     }
 
     /// Apply a named analyzer failure, leaving the selected image absent.
@@ -578,6 +646,66 @@ impl GuiState {
         self.image_option != WindowsImageOption::WindowsToGo || !self.image_option_enabled()
     }
 
+    /// Apply a Boot selection combo choice (slice 7c).
+    ///
+    /// `FreeDOS`, `MS-DOS` and `None (non-bootable)` are standalone
+    /// modes: they plan without any image (see [`standalone_boot`]),
+    /// so the analysed image stays selected but is not read. Entering
+    /// or switching between them clears stale errors and the status
+    /// names the mode; leaving MS-DOS drops its folder, because the
+    /// planner refuses an `msdos_dir` with any other bootloader.
+    /// Image-bound modes keep the previous behaviour: the field is set
+    /// and the status line is left alone.
+    pub fn select_boot_mode(&mut self, bootloader: BootloaderOpt) {
+        let standalone = standalone_boot(bootloader);
+        self.bootloader = bootloader;
+        if bootloader != BootloaderOpt::MsDos {
+            self.msdos_dir = None;
+        }
+        if standalone {
+            self.status = match bootloader {
+                BootloaderOpt::Freedos => {
+                    "FreeDOS selected: the media is planned without an image.".to_string()
+                }
+                BootloaderOpt::MsDos => {
+                    "MS-DOS selected: pick the folder holding IO.SYS, MSDOS.SYS and COMMAND.COM."
+                        .to_string()
+                }
+                _ => "Non-bootable media selected: the media is planned without an image."
+                    .to_string(),
+            };
+        }
+        self.last_error = None;
+    }
+
+    /// Apply the MS-DOS folder the user picked (slice 7c).
+    ///
+    /// The folder is stored verbatim — the planner carries it into the
+    /// plan's `options.msdos_dir` — and validated headlessly through
+    /// the executor's own gate ([`validate_msdos_dir`], i.e.
+    /// `furus_core::boot::msdos::check`), so an incomplete folder
+    /// surfaces immediately with an error naming the missing or
+    /// non-regular file. An invalid folder is still stored (so the row
+    /// shows what was picked) but `build_plan` re-validates and never
+    /// seals a plan over it.
+    pub fn set_msdos_dir(&mut self, dir: &Path) {
+        let stored = dir.to_string_lossy().to_string();
+        self.msdos_dir = Some(stored.clone());
+        match validate_msdos_dir(dir) {
+            Ok(()) => {
+                self.status = format!(
+                    "MS-DOS folder '{stored}' checked: IO.SYS, MSDOS.SYS and COMMAND.COM are present."
+                );
+                self.last_error = None;
+            }
+            Err(message) => {
+                let error = GuiError::MsDosDir(message);
+                self.status = error.to_string();
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// One `"index: name"` label per WIM edition of the analysed image,
     /// in report order (`WimImage.index` is the 1-based index inside the
     /// WIM). Empty when the image carries no edition list.
@@ -717,10 +845,16 @@ impl GuiState {
         self.build_plan()
     }
 
-    /// The planner selector the form resolves: Windows To Go always
-    /// plans through the Windows (WIM-applying) installer.
+    /// The planner selector the form resolves: standalone boot modes
+    /// plan exactly as picked (slice 7c), everything else routes a
+    /// Windows To Go installer through the Windows (WIM-applying)
+    /// bootloader.
     fn effective_bootloader(&self, requested: BootloaderOpt) -> BootloaderOpt {
-        if self.image_option_enabled() && self.image_option == WindowsImageOption::WindowsToGo {
+        if standalone_boot(requested) {
+            requested
+        } else if self.image_option_enabled()
+            && self.image_option == WindowsImageOption::WindowsToGo
+        {
             BootloaderOpt::Windows
         } else {
             requested
@@ -732,25 +866,34 @@ impl GuiState {
         // confirmation back into `self`, which would conflict with the
         // borrow otherwise.
         let device = self.device.as_ref().ok_or(GuiError::NoDevice)?.clone();
-        let image = self
-            .image
-            .as_ref()
-            .ok_or_else(|| self.last_error.clone().unwrap_or(GuiError::NoImage))?
-            .clone();
-        let Some(sha256) = image.sha256.as_deref() else {
-            return Err(GuiError::ImageInspection(
-                "Image SHA-256 is still being computed.".to_string(),
-            ));
+        // Slice 7c: standalone boot modes plan without any image — the
+        // image gate, its digest checks and the analysed image's facts
+        // all apply only to image-bound modes.
+        let standalone = standalone_boot(bootloader);
+        let image = if standalone {
+            None
+        } else {
+            let image = self
+                .image
+                .as_ref()
+                .ok_or_else(|| self.last_error.clone().unwrap_or(GuiError::NoImage))?
+                .clone();
+            let Some(sha256) = image.sha256.as_deref() else {
+                return Err(GuiError::ImageInspection(
+                    "Image SHA-256 is still being computed.".to_string(),
+                ));
+            };
+            if sha256.len() != 64
+                || !sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(GuiError::ImageInspection(
+                    "Image SHA-256 is not a valid lowercase hexadecimal digest.".to_string(),
+                ));
+            }
+            Some(image)
         };
-        if sha256.len() != 64
-            || !sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(GuiError::ImageInspection(
-                "Image SHA-256 is not a valid lowercase hexadecimal digest.".to_string(),
-            ));
-        }
         // Slice 7b: the typed-serial gate for a device that only appears
         // with show-all. `self.confirmed_serial` is derived fresh on every
         // plan build, so a stale confirmation can never ride into a plan:
@@ -781,26 +924,53 @@ impl GuiState {
         let device_ref = planner::device_ref(&probe, false).map_err(GuiError::Plan)?;
         // S37 slice 5: carry the form's value only for a Windows image with
         // at least one chosen tweak. Every other case keeps the `None`
-        // serialization (and confirm hash) from before S37.
+        // serialization (and confirm hash) from before S37. Standalone
+        // plans carry none either (slice 7c): no image is installed, so
+        // the Windows User Experience form has no meaning there.
         let windows_customization =
-            if self.image_option_enabled() && !self.windows_customization.is_empty() {
+            if !standalone && self.image_option_enabled() && !self.windows_customization.is_empty()
+            {
                 Some(self.windows_customization.clone())
             } else {
                 None
             };
         let bootloader = self.effective_bootloader(bootloader);
+        // Slice 7c: the MS-DOS folder rides into the plan only for the
+        // MS-DOS bootloader (`select_boot_mode` clears it on every other
+        // choice) and only after the executor's own metadata gate passes —
+        // an incomplete or emptied folder fails closed here, naming the
+        // missing file, never as a sealed plan.
+        let msdos_dir = if bootloader == BootloaderOpt::MsDos {
+            let dir = self
+                .msdos_dir
+                .clone()
+                .filter(|dir| !dir.is_empty())
+                .ok_or_else(|| {
+                    GuiError::MsDosDir(
+                        "MS-DOS needs a folder holding the user's IO.SYS, MSDOS.SYS and \
+                         COMMAND.COM; pick one with the Browse button."
+                            .to_string(),
+                    )
+                })?;
+            validate_msdos_dir(Path::new(&dir)).map_err(GuiError::MsDosDir)?;
+            Some(dir)
+        } else {
+            None
+        };
         // S40: carry the edition index only for the Windows (WIM-applying)
         // installer and only while the selected index is still in the
         // analysed report's edition list. Every other case keeps the
         // `None` serialization (and confirm hash) from before S40; the
         // planner re-validates through `set_wim_image_index`.
         let wim_image_index = if bootloader == BootloaderOpt::Windows {
-            self.wim_image_index.filter(|index| {
-                image
-                    .report
-                    .wim_images
-                    .iter()
-                    .any(|edition| &edition.index == index)
+            image.as_ref().and_then(|image| {
+                self.wim_image_index.filter(|index| {
+                    image
+                        .report
+                        .wim_images
+                        .iter()
+                        .any(|edition| &edition.index == index)
+                })
             })
         } else {
             None
@@ -814,9 +984,16 @@ impl GuiState {
             label: self.volume_label.clone(),
             cluster_bytes: self.cluster_bytes,
             quick_format: self.quick_format,
-            iso_mode: self.iso_mode,
+            // Slice 7c: standalone media never transfers an image, so the
+            // copy-mode flag is meaningless there and is pinned off.
+            iso_mode: if standalone { false } else { self.iso_mode },
             bootloader,
-            msdos_dir: None,
+            msdos_dir,
+            // Slice 7c: standalone media (no image) for the FreeDOS,
+            // MS-DOS and non-bootable selectors; `planner::build` refuses
+            // the flag with any other bootloader, so the GUI's list and
+            // the planner's cannot drift.
+            no_image: standalone,
             bad_blocks: self.bad_blocks_passes > 0,
             // S40 slice 7 part a: the advanced checkboxes' choices ride
             // into the sealed plan; `false` keeps the pre-S40 bytes.
@@ -841,8 +1018,14 @@ impl GuiState {
             // rides into the sealed plan; `false` keeps the pre-S40 bytes.
             extended_label: self.extended_label,
         };
-        let plan =
-            planner::build(device_ref, image.image.clone(), &options).map_err(GuiError::Plan)?;
+        // Slice 7c: a standalone plan seals the empty image reference
+        // (see `imageless_ref`); an image-bound plan seals the analysed
+        // image's own reference.
+        let image_ref = image
+            .as_ref()
+            .map(|image| image.image.clone())
+            .unwrap_or_else(imageless_ref);
+        let plan = planner::build(device_ref, image_ref, &options).map_err(GuiError::Plan)?;
         check_layout(&plan, &device)?;
         Ok(plan)
     }
@@ -893,6 +1076,7 @@ impl Default for GuiState {
             bad_blocks_passes: 0,
             iso_mode: false,
             bootloader: BootloaderOpt::Auto,
+            msdos_dir: None,
             windows_customization: WindowsCustomization::default(),
             host_locale_tag: None,
             host_time_zone: None,
@@ -1979,11 +2163,6 @@ mod tests {
                 Filesystem::Ext4,
                 "KolibriOS needs a FAT32 data partition; choose --filesystem fat32",
             ),
-            (
-                BootloaderOpt::MsDos,
-                Filesystem::Exfat,
-                "MS-DOS needs a FAT32 data partition; choose --filesystem fat32",
-            ),
         ] {
             state.filesystem = filesystem;
             let error = state
@@ -1996,6 +2175,27 @@ mod tests {
             assert_eq!(error.to_string(), message);
             assert_eq!(state.status_text(), message);
         }
+        // MS-DOS plans standalone from the GUI (slice 7c): with a valid
+        // folder seeded, the filesystem disagreement is still surfaced
+        // verbatim from the planner. Without a folder the GUI refuses
+        // earlier with its own MsDosDir error (see
+        // `standalone_msdos_refuses_each_missing_file_by_name`).
+        let dir = DosDir::complete();
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        state.set_msdos_dir(&dir.0);
+        state.filesystem = Filesystem::Exfat;
+        let error = state
+            .build_plan_with_bootloader(BootloaderOpt::MsDos)
+            .expect_err("planner must refuse the incompatible pair");
+        assert!(
+            matches!(error, GuiError::Plan(PlanError::Usage(_))),
+            "got {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "MS-DOS needs a FAT32 data partition; choose --filesystem fat32"
+        );
+        assert_eq!(state.status_text(), error.to_string());
     }
 
     #[test]
@@ -2333,6 +2533,327 @@ mod tests {
         assert!(
             status.contains("  /efi/boot/bootx64.efi: shim 3 below 4"),
             "{status}"
+        );
+    }
+
+    // ----------------------------------------------------------------------
+    // Slice 7c: standalone boot modes (FreeDOS, MS-DOS, non-bootable)
+    // ----------------------------------------------------------------------
+
+    /// A selected device and no image: the exact starting point of a
+    /// standalone boot mode.
+    fn device_only_state() -> GuiState {
+        let mut state = GuiState::default();
+        state.select_device(&sample_device(), "not mounted");
+        state
+    }
+
+    /// An MS-DOS system-files fixture folder, written and removed
+    /// entirely in the temp directory.
+    struct DosDir(PathBuf);
+
+    impl DosDir {
+        fn at() -> PathBuf {
+            let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "furus-gui-state-dos-{}-{serial}",
+                std::process::id()
+            ))
+        }
+
+        /// A complete folder with mixed-case names, so the
+        /// ASCII-case-insensitive matching the executor applies is
+        /// covered through the GUI path too.
+        fn complete() -> Self {
+            let path = Self::at();
+            fs::create_dir_all(&path).expect("create the dos fixture");
+            fs::write(path.join("io.sys"), b"bios").expect("write IO.SYS");
+            fs::write(path.join("Msdos.Sys"), b"kernel").expect("write MSDOS.SYS");
+            fs::write(path.join("COMMAND.com"), b"shell").expect("write COMMAND.COM");
+            Self(path)
+        }
+
+        /// A complete folder with the entry named `name` removed
+        /// (matched ASCII-case-insensitively, like the executor does).
+        fn missing(name: &'static str) -> Self {
+            let dir = Self::complete();
+            let path = std::fs::read_dir(&dir.0)
+                .expect("list the dos fixture")
+                .map(|entry| entry.expect("fixture entry"))
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(name)
+                })
+                .map(|entry| entry.path())
+                .expect("the fixture holds the name");
+            fs::remove_file(path).expect("remove the fixture file");
+            dir
+        }
+
+        /// A complete folder whose `IO.SYS` slot is a symlink to a
+        /// regular file: the executor refuses symlinks (it never
+        /// resolves a payload link), so the GUI's gate must refuse too.
+        fn symlinked_io_sys() -> Self {
+            let dir = Self::complete();
+            let real = dir.0.join("real-io.bin");
+            fs::write(&real, b"bios").expect("write the real file");
+            let slot = std::fs::read_dir(&dir.0)
+                .expect("list the dos fixture")
+                .map(|entry| entry.expect("fixture entry"))
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("IO.SYS")
+                })
+                .map(|entry| entry.path())
+                .expect("the fixture holds the slot");
+            fs::remove_file(slot).expect("drop the plain file");
+            std::os::unix::fs::symlink(&real, dir.0.join("IO.SYS")).expect("the symlink lands");
+            dir
+        }
+    }
+
+    impl Drop for DosDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn standalone_freedos_and_non_bootable_plan_without_an_image() {
+        // FreeDOS and non-bootable are standalone modes: `build_plan`
+        // succeeds with no image selected at all, seals the empty image
+        // placeholder, carries the requested bootloader mode, plans no
+        // write step (nothing reads an image that was never supplied)
+        // and smuggles no Windows options.
+        for (bootloader, expected) in [
+            (BootloaderOpt::Freedos, BootloaderMode::Freedos),
+            (BootloaderOpt::None, BootloaderMode::None),
+        ] {
+            let mut state = device_only_state();
+            state.select_boot_mode(bootloader);
+            let plan = state
+                .build_plan()
+                .expect("standalone plans without an image");
+            assert_eq!(
+                plan.image.path, "",
+                "the empty placeholder is sealed ({bootloader:?})"
+            );
+            assert!(
+                plan.steps
+                    .iter()
+                    .all(|step| !matches!(step, Step::Write { .. })),
+                "no write step in {bootloader:?}: {:?}",
+                plan.steps
+            );
+            let mode = plan
+                .steps
+                .iter()
+                .find_map(|step| match step {
+                    Step::Bootloader { mode } => Some(mode.clone()),
+                    _ => None,
+                })
+                .expect("the plan carries a bootloader step");
+            assert_eq!(mode, expected, "the requested mode is sealed");
+            assert!(
+                plan.options.windows_customization.is_none(),
+                "standalone plans carry no Windows customization"
+            );
+            assert!(!plan.options.persistence, "standalone plans never persist");
+        }
+    }
+
+    #[test]
+    fn standalone_msdos_plans_with_a_complete_folder() {
+        let mut state = device_only_state();
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        let dir = DosDir::complete();
+        state.set_msdos_dir(&dir.0);
+        let plan = state.build_plan().expect("a complete folder plans");
+        assert!(
+            plan.image.path.is_empty(),
+            "the empty placeholder is sealed"
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .all(|step| !matches!(step, Step::Write { .. })),
+            "an msdos plan carries no write step: {:?}",
+            plan.steps
+        );
+        let mode = plan
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Bootloader { mode } => Some(mode.clone()),
+                _ => None,
+            })
+            .expect("the plan carries a bootloader step");
+        assert_eq!(mode, BootloaderMode::MsDos);
+        assert_eq!(
+            plan.options.msdos_dir.as_deref(),
+            Some(dir.0.to_string_lossy().as_ref()),
+            "the picked folder rides into the plan"
+        );
+    }
+
+    #[test]
+    fn standalone_msdos_refuses_each_missing_file_by_name() {
+        // Missing/incomplete folder → clear fail-closed error naming
+        // the missing file, never a plan. The GUI delegates to
+        // `furus_core::boot::msdos::check` — the executor's own
+        // metadata gate — whose refusal messages are pinned byte-equal
+        // to `MsDosFiles::load`'s (the CLI's install-time gate) by
+        // `boot::msdos::tests::check_refusals_match_the_load_contract_
+        // exactly`; this test pins the GUI surfacing of it.
+        for (name, seeded) in [
+            ("IO.SYS", DosDir::missing("IO.SYS")),
+            ("MSDOS.SYS", DosDir::missing("MSDOS.SYS")),
+            ("COMMAND.COM", DosDir::missing("COMMAND.COM")),
+            ("IO.SYS (symlink)", DosDir::symlinked_io_sys()),
+        ] {
+            let mut state = device_only_state();
+            state.select_boot_mode(BootloaderOpt::MsDos);
+            state.set_msdos_dir(&seeded.0);
+            let error = state
+                .build_plan()
+                .expect_err("an incomplete folder refuses");
+            match &error {
+                GuiError::MsDosDir(message) => {
+                    assert!(
+                        message.contains("IO.SYS")
+                            || message.contains("MSDOS.SYS")
+                            || message.contains("COMMAND.COM"),
+                        "{name}: the refusal names a file: {message}"
+                    );
+                    assert!(
+                        message.contains("refusing"),
+                        "{name}: the refusal is fail-closed: {message}"
+                    );
+                }
+                other => panic!("{name}: expected MsDosDir, got {other:?}"),
+            }
+            // The exact missing file is named (the first refusal wins,
+            // in executor order: IO.SYS, MSDOS.SYS, COMMAND.COM).
+            let expected = if name.starts_with("IO.SYS") {
+                "IO.SYS"
+            } else if name.starts_with("MSDOS.SYS") {
+                "MSDOS.SYS"
+            } else {
+                "COMMAND.COM"
+            };
+            match &error {
+                GuiError::MsDosDir(message) => {
+                    assert!(
+                        message.contains(expected),
+                        "{name}: the refusal names {expected}: {message}"
+                    );
+                }
+                other => panic!("{name}: expected MsDosDir, got {other:?}"),
+            }
+        }
+        // Without any folder at all the plan refuses naming the need.
+        let mut state = device_only_state();
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        let error = state.build_plan().expect_err("no folder refuses");
+        assert!(
+            matches!(error, GuiError::MsDosDir(_)),
+            "the refusal is the GUI's MsDosDir: {error}"
+        );
+    }
+
+    #[test]
+    fn switching_modes_clears_msdos_dir_and_stale_errors() {
+        let mut state = device_only_state();
+        let dir = DosDir::complete();
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        state.set_msdos_dir(&dir.0);
+        assert!(state.msdos_dir.is_some(), "the folder is stored");
+
+        // An image selection (any image-bound boot mode) clears the
+        // folder and any standalone state.
+        state.select_boot_mode(BootloaderOpt::Auto);
+        assert!(state.msdos_dir.is_none(), "the folder never survives");
+        assert_eq!(
+            state.bootloader,
+            BootloaderOpt::Auto,
+            "the image-bound mode is selected"
+        );
+
+        // Switching between standalone modes clears stale errors (a
+        // bad folder from the previous mode cannot outlive its mode)
+        // and drops the MS-DOS folder when MS-DOS is left.
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        let broken = DosDir::missing("COMMAND.COM");
+        state.set_msdos_dir(&broken.0);
+        assert!(
+            state.build_plan().is_err(),
+            "the broken folder refuses (the setup sanity check)"
+        );
+        state.select_boot_mode(BootloaderOpt::Freedos);
+        assert!(state.last_error.is_none(), "stale errors clear");
+        assert!(state.msdos_dir.is_none(), "the folder never survives");
+
+        // A fresh image analysis is an image selection too.
+        state.select_boot_mode(BootloaderOpt::MsDos);
+        let dir = DosDir::complete();
+        state.set_msdos_dir(&dir.0);
+        let image = ImageFile::raw();
+        state.begin_image_analysis(&image.0);
+        assert!(state.msdos_dir.is_none(), "the analysis clears the folder");
+        assert_eq!(
+            state.bootloader,
+            BootloaderOpt::Auto,
+            "the analysis resets to the image-bound default mode"
+        );
+    }
+
+    #[test]
+    fn standalone_plans_never_smuggle_windows_options() {
+        // A Windows image is analysed first (the WTG image option, the
+        // S37 customization and the persistence checkbox all set), and
+        // *then* a standalone mode is picked: the sealed plan keeps the
+        // requested standalone bootloader (no Windows To Go override),
+        // carries no Windows customization and never persists.
+        let image = ImageFile::raw();
+        let mut state = selected_state(&image, true);
+        state.image_option = WindowsImageOption::WindowsToGo;
+        state.bootloader = BootloaderOpt::Windows;
+        state.windows_customization = windows_defaults();
+        assert!(!state.windows_customization.is_empty(), "the tweak is set");
+        state.persistence = true;
+        // The analysed Windows image left NTFS selected; the user picks
+        // FAT32 in the form before START (the planner refuses
+        // freedos on anything else, exactly as it does for the CLI).
+        state.select_filesystem(Filesystem::Fat32);
+
+        state.select_boot_mode(BootloaderOpt::Freedos);
+        let plan = state
+            .build_plan()
+            .expect("standalone plans without options");
+        let mode = plan
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Bootloader { mode } => Some(mode.clone()),
+                _ => None,
+            })
+            .expect("the plan carries a bootloader step");
+        assert_eq!(
+            mode,
+            BootloaderMode::Freedos,
+            "the standalone mode is planned verbatim, no WTG override"
+        );
+        assert!(
+            plan.options.windows_customization.is_none(),
+            "no Windows customization on a standalone plan"
+        );
+        assert!(
+            !plan.options.persistence,
+            "no persistence on a standalone plan"
         );
     }
 }

@@ -138,6 +138,23 @@ impl BootloaderOpt {
     }
 }
 
+/// The CLI flag spelling of one selector, for refusal texts: the same
+/// names `furus-cli`'s `--bootloader` value enum prints.
+fn bootloader_flag_name(mode: BootloaderOpt) -> &'static str {
+    match mode {
+        BootloaderOpt::Auto => "auto",
+        BootloaderOpt::Syslinux => "syslinux",
+        BootloaderOpt::Grub2 => "grub2",
+        BootloaderOpt::Grub4dos => "grub4dos",
+        BootloaderOpt::UefiNtfs => "uefi-ntfs",
+        BootloaderOpt::Freedos => "freedos",
+        BootloaderOpt::Kolibri => "kolibri",
+        BootloaderOpt::MsDos => "msdos",
+        BootloaderOpt::Windows => "windows",
+        BootloaderOpt::None => "none",
+    }
+}
+
 /// Options as accepted from a front end (the CLI flags or the GUI form).
 #[derive(Debug)]
 pub struct Options {
@@ -177,6 +194,18 @@ pub struct Options {
     /// counts as absent, so only a non-empty path rides into the
     /// plan's `msdos_dir`.
     pub msdos_dir: Option<String>,
+    /// Standalone media (Rufus 4.16 slice 7/9 part c): the plan
+    /// describes a freshly formatted medium with no image content at
+    /// all — FreeDOS (embedded payloads), MS-DOS (the user's
+    /// [`Options::msdos_dir`] files) or plain non-bootable data.
+    /// [`build`] refuses it with any other bootloader and with
+    /// persistence (a Linux live-medium tail needs a live image), and
+    /// [`steps`] plans no write step for the accepted modes: nothing
+    /// reads an image that was never supplied. The sealed plan's image
+    /// reference is whatever the front end passed — the proto carries
+    /// no "no image" shape, so the GUI seals an empty placeholder —
+    /// and no step touches it. The CLI never sets this flag.
+    pub no_image: bool,
     /// Bad-block scan.
     pub bad_blocks: bool,
     /// Read-back verification.
@@ -227,6 +256,30 @@ pub struct Options {
     /// CLI's `--extended-label` flag, the GUI's extended-label
     /// checkbox (never persisted back by the GUI).
     pub extended_label: bool,
+}
+
+/// Whether a sealed plan describes standalone media (Rufus 4.16
+/// slice 7/9 part c). The signal is a pair, deliberately: the image
+/// reference is the empty placeholder the front ends seal for
+/// [`Options::no_image`] plans — an empty path — AND the plan's
+/// bootloader step carries one of the image-less modes (`freedos`,
+/// `msdos`, `none`). The write-time gates key on this: the helper's
+/// `validate`/`verify_image_digest` and the CLI preflight's image
+/// stat/hash checks skip such a plan, and an empty path with any
+/// other bootloader stays refused. A plan with a real image path is
+/// never standalone here, whatever its bootloader — an `msdos` plan
+/// built by the CLI still carries (and re-verifies) its
+/// detection-record image.
+#[must_use]
+pub fn standalone_plan(plan: &Plan) -> bool {
+    plan.image.path.is_empty()
+        && matches!(
+            plan.steps.iter().find_map(|step| match step {
+                Step::Bootloader { mode } => Some(mode.clone()),
+                _ => None,
+            }),
+            Some(BootloaderMode::Freedos | BootloaderMode::MsDos | BootloaderMode::None,)
+        )
 }
 
 /// The platform-supplied facts about the selected target path.
@@ -476,12 +529,20 @@ pub fn steps(image: &Path, kind: &ImageKind, options: &Options) -> Vec<Step> {
             )
         }
         selected => {
-            let write = if selected == BootloaderOpt::UefiNtfs {
-                WriteMode::Copy
+            // Standalone media plans no transfer step: `build` accepts
+            // `no_image` only for the freedos/none selectors here (the
+            // `msdos` arm above already carries none), and both
+            // installers read embedded payloads over the freshly
+            // formatted volume — nothing reads an image that was
+            // never supplied.
+            let write = if options.no_image {
+                None
+            } else if selected == BootloaderOpt::UefiNtfs {
+                Some(WriteMode::Copy)
             } else {
-                write_mode(image, kind, options.iso_mode)
+                Some(write_mode(image, kind, options.iso_mode))
             };
-            (Some(write), selected.mode())
+            (write, selected.mode())
         }
     };
     // A Windows To Go plan formats the data partition NTFS whatever
@@ -589,6 +650,32 @@ pub fn build(device: DeviceRef, image: ImageRef, options: &Options) -> Result<Pl
     if options.bootloader != BootloaderOpt::MsDos && msdos_dir.is_some() {
         return Err(PlanError::Usage(
             "--msdos-dir only applies to --bootloader msdos".to_owned(),
+        ));
+    }
+    // Standalone media (no image) exists only for the bootloaders whose
+    // installers never read one; any other mode would seal a plan whose
+    // transfer step could only stop on the absent image, so refuse the
+    // combination here, before any step is built.
+    if options.no_image
+        && !matches!(
+            options.bootloader,
+            BootloaderOpt::Freedos | BootloaderOpt::MsDos | BootloaderOpt::None
+        )
+    {
+        let name = bootloader_flag_name(options.bootloader);
+        return Err(PlanError::Usage(format!(
+            "planning without an image needs the freedos, msdos or none \
+             bootloader; {name} transfers an image"
+        )));
+    }
+    // The persistence tail feeds Linux live media: without an image
+    // there is no live system to persist onto it, so refuse rather than
+    // sealing a formatted stick with an unused ext4 partition.
+    if options.persistence && options.no_image {
+        return Err(PlanError::Usage(
+            "persistence is a Linux live-medium tail and needs an image; \
+             plan standalone media without --persistence"
+                .to_owned(),
         ));
     }
     if matches!(
@@ -773,6 +860,8 @@ mod tests {
     use furus_proto::ImageKind;
     use furus_proto::ImageRef;
     use furus_proto::Layout;
+    use furus_proto::PLAN_VERSION;
+    use furus_proto::Plan;
     use furus_proto::Scheme;
     use furus_proto::Step;
     use furus_proto::Target;
@@ -781,6 +870,7 @@ mod tests {
     use super::BootloaderOpt;
     use super::Options;
     use super::PlanError;
+    use super::bootloader_flag_name;
     use super::build;
     use super::device_ref;
     use super::set_extended_label;
@@ -853,6 +943,7 @@ mod tests {
             show_all: false,
             confirmed_serial: None,
             msdos_dir: None,
+            no_image: false,
             iso_mode,
             bootloader: BootloaderOpt::Auto,
             windows_customization: None,
@@ -1659,6 +1750,204 @@ mod tests {
                 .any(|step| matches!(step, Step::Write { .. })),
             "other modes keep their write step"
         );
+    }
+
+    #[test]
+    fn build_plans_standalone_media_without_a_write_step() {
+        // Slice 7/9 part c: `no_image` frees the freedos and none
+        // selectors from the image requirement entirely — no transfer
+        // step exists (nothing reads an image that was never
+        // supplied), the bootloader step keeps the requested mode, and
+        // the empty image placeholder the front end passed rides into
+        // the sealed plan untouched. Image-bound plans keep their
+        // write step (pinned by
+        // `build_refuses_msdos_without_its_directory`), and an
+        // image-bound `msdos` plan keeps its no-write shape.
+        let placeholder = ImageRef {
+            path: String::new(),
+            size_bytes: 0,
+            sha256: String::new(),
+            kind: ImageKind::Unknown,
+        };
+        for bootloader in [BootloaderOpt::Freedos, BootloaderOpt::None] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            options.no_image = true;
+            let plan = match build(test_device(), placeholder.clone(), &options) {
+                Ok(plan) => plan,
+                Err(fail) => panic!("{bootloader:?} seals standalone: {fail}"),
+            };
+            assert!(
+                plan.steps
+                    .iter()
+                    .all(|step| !matches!(step, Step::Write { .. })),
+                "no write step in {bootloader:?}: {:?}",
+                plan.steps
+            );
+            let mode = plan
+                .steps
+                .iter()
+                .find_map(|step| match step {
+                    Step::Bootloader { mode } => Some(mode.clone()),
+                    _ => None,
+                })
+                .expect("the plan carries a bootloader step");
+            assert_eq!(mode, bootloader.mode());
+            assert_eq!(
+                plan.steps.len(),
+                6,
+                "{bootloader:?}: wipe, mklabel, mkpart, mkfs, bootloader, finalize"
+            );
+            assert_eq!(
+                plan.image, placeholder,
+                "the placeholder is sealed verbatim"
+            );
+        }
+        // A standalone `msdos` plan keeps the exact shape the CLI's
+        // image-carrying `msdos` plan has: no write step, the user's
+        // directory in the options.
+        let mut options = test_options(false);
+        options.bootloader = BootloaderOpt::MsDos;
+        options.msdos_dir = Some("/tmp/dos".to_string());
+        options.no_image = true;
+        let plan = build(test_device(), placeholder, &options).expect("msdos seals standalone");
+        assert!(
+            plan.steps
+                .iter()
+                .all(|step| !matches!(step, Step::Write { .. })),
+            "no write step in {:?}",
+            plan.steps
+        );
+        assert_eq!(plan.options.msdos_dir.as_deref(), Some("/tmp/dos"));
+    }
+
+    #[test]
+    fn build_refuses_no_image_with_an_image_bound_bootloader() {
+        // An image-less plan whose bootloader transfers an image would
+        // stop at its write step on the absent file, so the
+        // combination refuses with the exact message, naming the mode.
+        for bootloader in [
+            BootloaderOpt::Auto,
+            BootloaderOpt::Syslinux,
+            BootloaderOpt::Grub2,
+            BootloaderOpt::UefiNtfs,
+            BootloaderOpt::Windows,
+        ] {
+            let mut options = test_options(false);
+            options.bootloader = bootloader;
+            options.no_image = true;
+            // The uefi-ntfs filesystem gate runs first in `build`; give
+            // it its own legal filesystem so this loop proves the
+            // no-image refusal itself, not an earlier one.
+            if bootloader == BootloaderOpt::UefiNtfs {
+                options.filesystem = Filesystem::Ntfs;
+            }
+            let refused = build(test_device(), test_image(ImageKind::Iso), &options)
+                .expect_err("no-image refuses");
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "planning without an image needs the freedos, msdos or none \
+                     bootloader; {} transfers an image",
+                    bootloader_flag_name(bootloader)
+                ),
+                "the refusal carries the exact message for {bootloader:?}"
+            );
+            assert!(refused.to_string().is_ascii(), "the refusal stays ASCII");
+        }
+    }
+
+    #[test]
+    fn build_refuses_persistence_without_an_image() {
+        // The persistence tail feeds Linux live media: without an image
+        // there is nothing to persist, so the combination refuses
+        // rather than sealing a formatted stick with an unused ext4
+        // partition.
+        let mut options = test_options(false);
+        options.bootloader = BootloaderOpt::None;
+        options.no_image = true;
+        options.persistence = true;
+        let refused =
+            build(test_device(), test_image(ImageKind::Unknown), &options).expect_err("refuses");
+        assert_eq!(
+            refused.to_string(),
+            "persistence is a Linux live-medium tail and needs an image; \
+             plan standalone media without --persistence",
+            "the refusal carries the exact message"
+        );
+    }
+
+    #[test]
+    fn standalone_plan_keys_on_the_empty_path_and_the_imageless_modes() {
+        // The write-time gates' signal, pinned exactly: only the pair
+        // (empty image path, freedos/msdos/none bootloader step) is
+        // standalone. A real image path is never standalone, whatever
+        // the bootloader (the CLI's `msdos` plans carry and re-verify
+        // their detection-record image), and an empty path with an
+        // image-bound bootloader is not either.
+        let plan = |image_path: &str, mode: BootloaderMode| Plan {
+            version: PLAN_VERSION,
+            created_by: "test".to_string(),
+            device: DeviceRef {
+                path: "/dev/sdz".to_string(),
+                block_device: true,
+                size_bytes: Some(1),
+                serial: None,
+                model: None,
+                sysfs: None,
+            },
+            image: ImageRef {
+                path: image_path.to_string(),
+                size_bytes: 1,
+                sha256: "0".repeat(64),
+                kind: ImageKind::Unknown,
+            },
+            options: furus_proto::Options {
+                scheme: Scheme::Gpt,
+                target: Target::Uefi,
+                filesystem: Filesystem::Fat32,
+                label: None,
+                cluster_bytes: None,
+                quick_format: true,
+                bad_blocks: false,
+                verify: false,
+                persistence: false,
+                show_all: false,
+                confirmed_serial: None,
+                msdos_dir: None,
+                windows_customization: None,
+                wim_image_index: None,
+                runtime_validation: false,
+                extended_label: false,
+            },
+            steps: vec![Step::Bootloader { mode }],
+            confirm: String::new(),
+        };
+        for mode in [
+            BootloaderMode::Freedos,
+            BootloaderMode::MsDos,
+            BootloaderMode::None,
+        ] {
+            assert!(
+                super::standalone_plan(&plan("", mode.clone())),
+                "empty path + {mode:?} is standalone"
+            );
+            assert!(
+                !super::standalone_plan(&plan("image.iso", mode.clone())),
+                "a real image path is never standalone ({mode:?})"
+            );
+        }
+        for mode in [
+            BootloaderMode::Auto,
+            BootloaderMode::Syslinux,
+            BootloaderMode::Grub2,
+            BootloaderMode::Windows,
+        ] {
+            assert!(
+                !super::standalone_plan(&plan("", mode.clone())),
+                "empty path + {mode:?} is not standalone"
+            );
+        }
     }
 
     #[test]

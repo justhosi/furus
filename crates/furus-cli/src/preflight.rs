@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 
 use furus_core::error::CoreError;
 use furus_core::hash::hash_file_cancellable;
+use furus_core::planner;
 use furus_core::safety::SafetyVerdict;
 use furus_core::text::device_text;
 use furus_linux::Device;
@@ -227,6 +228,22 @@ pub(crate) fn check_image(
     cancel: &furus_linux::Cancel,
     allow_pipeline_mismatch: bool,
 ) -> Result<(), Fail> {
+    // Standalone media (slice 7c) carries no image: the plan's empty
+    // image placeholder is skipped here exactly as the helper's
+    // `check_image` skips it. Every other plan is checked in full;
+    // `standalone_plan` is false for an empty path with a bootloader
+    // that transfers an image, and the explicit refusal below keeps
+    // that combination fail closed.
+    if planner::standalone_plan(plan) {
+        return Ok(());
+    }
+    if plan.image.path.is_empty() {
+        return Err(invalid_plan(
+            "the plan carries no image reference; this bootloader transfers an \
+             image - rebuild the plan"
+                .to_owned(),
+        ));
+    }
     let path = Path::new(&plan.image.path);
     let displayed = device_text(&plan.image.path);
     let meta = fs::metadata(path).map_err(|source| {

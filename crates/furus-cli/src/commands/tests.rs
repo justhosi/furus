@@ -4,6 +4,7 @@ use furus_proto::{Layout, PLAN_VERSION, Plan, Scheme, Step, Target};
 
 use crate::Exit;
 use crate::commands::opener_table_kind;
+use crate::preflight;
 
 /// A minimal plan carrying `steps`: the opener derivation only reads
 /// steps and `options.scheme`, so device/image facts stay empty.
@@ -110,5 +111,79 @@ fn opener_derivation_refuses_mkpart_layout_disagreement() {
         refused.message.contains("uefi_ntfs"),
         "names the second layout: {}",
         refused.message
+    );
+}
+
+// ----------------------------------------------------------------------
+// Slice 7c: the preflight image gate's standalone (image-less) shape
+// ----------------------------------------------------------------------
+
+/// A standalone plan shape: the empty image placeholder the front ends
+/// seal for `planner::Options::no_image` plans, no write step, and the
+/// requested bootloader step. Only the image gate (`check_image`) is
+/// under test here; the device/safety gates need host fixtures the
+/// seam integration tests own.
+fn standalone_plan(mode: furus_proto::BootloaderMode) -> Plan {
+    let mut plan = derivation_plan(vec![
+        Step::Wipe,
+        Step::Mklabel {
+            scheme: Scheme::Mbr,
+        },
+        Step::Mkpart {
+            scheme: Scheme::Mbr,
+            layout: Layout::Single,
+        },
+        Step::Bootloader { mode },
+    ]);
+    plan.steps.push(Step::Finalize);
+    plan.image = furus_proto::ImageRef {
+        path: String::new(),
+        size_bytes: 0,
+        sha256: String::new(),
+        kind: furus_proto::ImageKind::Unknown,
+    };
+    plan
+}
+
+#[test]
+fn preflight_image_skips_a_standalone_non_bootable_plan() {
+    // The empty placeholder is legal for the image-less bootloaders:
+    // the stat/hash checks are skipped, so nothing is opened.
+    let plan = standalone_plan(furus_proto::BootloaderMode::None);
+    let cancel = furus_linux::Cancel::new();
+    match preflight::check_image(&plan, &cancel, false) {
+        Ok(()) => {}
+        Err(fail) => panic!("a standalone non-bootable plan passes: {}", fail.message),
+    }
+}
+
+#[test]
+fn preflight_image_skips_a_standalone_freedos_plan() {
+    let plan = standalone_plan(furus_proto::BootloaderMode::Freedos);
+    let cancel = furus_linux::Cancel::new();
+    match preflight::check_image(&plan, &cancel, false) {
+        Ok(()) => {}
+        Err(fail) => panic!("a standalone FreeDOS plan passes: {}", fail.message),
+    }
+}
+
+#[test]
+fn preflight_image_refuses_an_empty_path_with_an_image_bound_bootloader() {
+    // Fail closed, mirroring the helper's `check_image` exactly (the
+    // two gates must agree on the rule and the message): an empty
+    // image path with a bootloader that transfers an image is a broken
+    // plan, refused instead of an empty-named open failure.
+    let plan = standalone_plan(furus_proto::BootloaderMode::Grub2);
+    let cancel = furus_linux::Cancel::new();
+    let refused = match preflight::check_image(&plan, &cancel, false) {
+        Ok(()) => panic!("an empty image path with grub2 must refuse"),
+        Err(fail) => fail,
+    };
+    assert_eq!(refused.exit, Exit::Usage);
+    assert_eq!(refused.kind, "invalid_plan");
+    assert_eq!(
+        refused.message,
+        "the plan carries no image reference; this bootloader transfers an \
+         image - rebuild the plan"
     );
 }

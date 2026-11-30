@@ -5237,3 +5237,143 @@ planner change, no CLI change, no new crates.
   `furus-helper` work: the GUI gate is a front-end pre-check, and
   the helper still re-judges `allow_fixed`/`confirmed_serial` from
   the sealed plan.
+
+### slice 7/9 part c: standalone boot modes
+
+The GUI's Boot selection combo already listed `FreeDOS`, `MS-DOS` and
+`None (non-bootable)`, but `build_plan` required an analysed image for
+every choice, so those three modes could never produce a plan without
+an ISO. Slice 7c makes them standalone: selecting one plans a freshly
+formatted medium with no image content at all — the analysed image
+stays selected (CHECKSUM keeps working) but nothing reads it. The
+analysed-image planning paths are unchanged: the planner's pre-existing
+pin "freedos with an image still plans its transfer step"
+(`build_refuses_msdos_without_its_directory`) passes untouched, so
+standalone behaviour is purely additive.
+
+- **Planner** (`crates/furus-core/src/planner/mod.rs`) —
+  `planner::Options` gained `pub no_image: bool` (a front-end-side
+  struct; the proto is untouched and `PLAN_VERSION` stays). `build`
+  refuses `no_image` with any bootloader other than `Freedos`, `MsDos`
+  or `None` ("planning without an image needs the freedos, msdos or
+  none bootloader; <mode> transfers an image") and refuses
+  `no_image` + persistence ("persistence is a Linux live-medium tail
+  and needs an image; plan standalone media without --persistence").
+  `steps()` plans no write step for the accepted standalone modes:
+  the FreeDOS installer reads embedded payloads, MS-DOS reads the
+  user's `msdos_dir`, and a non-bootable plan is plain formatting —
+  nothing reads an image that was never supplied. New public
+  `standalone_plan(plan) -> bool` is the write-time signal: the image
+  reference is the empty placeholder (an empty path) AND the plan's
+  bootloader step carries one of the image-less modes. A real image
+  path is never standalone, whatever the bootloader — the CLI's
+  `msdos` plans carry (and still re-verify) their detection-record
+  image. The CLI never sets `no_image`; its `Options` literal gained
+  `no_image: false` only.
+- **Executor gate** (`crates/furus-core/src/pipeline/bootloader/mod.rs`)
+  — the bootloader step's image-kind gate (`Iso|Raw` only) runs before
+  the FreeDOS/MS-DOS short-circuits, which would refuse a standalone
+  plan's `Unknown` placeholder. An empty image path with
+  `Freedos`/`MsDos` now short-circuits right after `check_mode` and the
+  FAT32 gate, before the kind gate; `none` returns earlier and
+  `planner::build` refuses the empty placeholder with any other
+  bootloader, so the bypass is unreachable for image-bound modes.
+- **MS-DOS file gate** (`crates/furus-core/src/boot/msdos.rs`) — new
+  public `check(dir)`: metadata-only validation of the user's folder —
+  names matched ASCII-case-insensitively against a directory listing,
+  each entry a regular file by `symlink_metadata` (a symlink refuses,
+  never resolves) and within the 8 MiB read cap. `read_one` was split
+  into that shared `check_one` plus the byte read, so `MsDosFiles::load`
+  (the executor's install-time gate) and `check` are literally one
+  contract: `boot::msdos::tests::check_refusals_match_the_load_contract_
+  exactly` pins byte-equal refusal messages for missing file /
+  directory slot / symlink slot / oversize file. The deeper path-shape
+  rules (absolute path, no `..`, symlinked ancestors) stay the helper's
+  write-time job (`furus_helper::validate::check_msdos_dir`); the GUI
+  never re-writes them.
+- **GUI state** (`crates/furus-gui/src/state.rs`) — `GuiState` gained
+  `pub msdos_dir: Option<String>`; `select_boot_mode(BootloaderOpt)` is
+  the combo's update path (standalone modes set the status line and
+  clear stale errors; leaving MS-DOS drops its folder;
+  `begin_image_analysis`/`apply_image_metadata` clear it too — an image
+  selection ends any standalone state); `set_msdos_dir` stores the
+  picked folder verbatim and validates it immediately through
+  `boot::msdos::check`; `build_plan_inner` re-validates on every build
+  (a folder emptied after the pick can never seal a plan), skips the
+  image/digest gate for standalone modes, pins `iso_mode` false, drops
+  the Windows customization and the WTG override, and passes
+  `no_image: standalone` to the planner. `image_digest_pending` is
+  standalone-aware (a pending hash cannot hold START back for a plan
+  that reads no image). The sealed plan carries the empty placeholder
+  `ImageRef { path: "", size_bytes: 0, sha256: "", kind: Unknown }`
+  (`imageless_ref()`) — the proto has no "no image" shape. New
+  `GuiError::MsDosDir` surfaces the refusals; the pre-existing
+  `planner_usage_disagreements…` test now seeds a valid folder for its
+  MS-DOS row, because GUI MS-DOS refuses the missing folder before the
+  planner's FAT32 check runs.
+- **GUI wiring** (`crates/furus-gui/src/main.rs`,
+  `crates/furus-gui/ui/main.slint`, `crates/furus-gui/src/picker.rs`) —
+  `on_boot_selected` routes through `select_boot_mode`; a new
+  `on_msdos_browse_clicked` handler runs `picker::pick_directory_path()`
+  on a worker thread (the same busy-flag pattern as the SELECT picker),
+  with the portal's `directory: true` variant and zenity
+  `--file-selection --directory` / kdialog `--getexistingdirectory`
+  fallbacks (the shared `legacy_pick` chain keeps the cancel rules).
+  `main.slint` gained an MS-DOS folder row (path + `Browse…` button,
+  `visible: root.msdos-visible`, `enabled: root.form-enabled`,
+  `Palette.*` colours only) — the Boot combo model itself is unchanged,
+  the new modes were already listed.
+- **Write-time support (fail closed)** — a plan the GUI can produce must
+  also be executable, so the gates key on the documented signal
+  (`standalone_plan`: empty image path + freedos/msdos/none bootloader
+  step). `furus_helper::validate` skips rule 6 (`check_image`) and
+  `verify_image_digest` for such a plan; `furus-cli`'s preflight skips
+  `check_image` the same way. The fail-closed complement: an empty
+  image path with an image-bound bootloader is refused by both gates
+  with the **same pinned message**, code `invalid_step` in the helper
+  and kind `invalid_plan` in the preflight: "the plan carries no image
+  reference; this bootloader transfers an image - rebuild the plan".
+  Every other rule still runs: travel shape, options/filesystem
+  compatibility, `msdos_dir` shape (rule 7), device identity, the
+  independent safety verdict and the `show_all`/serial gate. The
+  executor still validates the folder *contents* (`IO.SYS`,
+  `MSDOS.SYS`, `COMMAND.COM`) at install time through `MsDosFiles::load`,
+  which the GUI's `check` mirrors exactly.
+- **Tests** (all headless) —
+  `planner::tests::build_plans_standalone_media_without_a_write_step`,
+  `build_refuses_no_image_with_an_image_bound_bootloader`,
+  `build_refuses_persistence_without_an_image`,
+  `standalone_plan_keys_on_the_empty_path_and_the_imageless_modes`;
+  `boot::msdos::tests::check_accepts_a_complete_folder_without_reading_
+  bytes` and `check_refusals_match_the_load_contract_exactly` (the
+  parity pin); helper
+  `validate::tests::a_standalone_non_bootable_plan_passes_validation`,
+  `a_standalone_freedos_plan_passes_validation`,
+  `a_standalone_msdos_plan_with_a_folder_passes_validation`,
+  `an_empty_image_path_with_an_image_bound_bootloader_refuses`; CLI
+  `commands::tests::preflight_image_skips_a_standalone_non_bootable_
+  plan`, `preflight_image_skips_a_standalone_freedos_plan`,
+  `preflight_image_refuses_an_empty_path_with_an_image_bound_
+  bootloader`; GUI `state::tests::standalone_freedos_and_non_bootable_
+  plan_without_an_image`,
+  `standalone_msdos_plans_with_a_complete_folder`,
+  `standalone_msdos_refuses_each_missing_file_by_name` (each missing
+  file refuses naming it; the symlink slot refuses, parity delegated to
+  the core pin),
+  `switching_modes_clears_msdos_dir_and_stale_errors`,
+  `standalone_plans_never_smuggle_windows_options` (Windows
+  customization, WTG override and persistence all asserted absent), and
+  `main_tests::start_plans_a_standalone_freedos_stick_without_an_image`
+  (Session-level: the combo handler + START + confirmation gate).
+- **Limitations** — everything is verified headlessly: `GuiState` /
+  `Session` unit tests plus the offscreen render smoke (the window
+  still builds and paints with the new row present, compile-checked
+  only). **No interactive click-through was performed and the folder
+  picker itself was never exercised without a display** (no Wayland
+  display budget): the portal/fallback chain is compile-checked and its
+  shared cancel rules are the already-tested ones. Helper-level
+  acceptance of standalone plans is proven by unit tests over seeded
+  fixtures, **not** by a privileged end-to-end write; the executor's
+  standalone arms were not driven against real media here. Write-time
+  behaviour beyond the gates (a real run of a standalone plan on a
+  stick) remains unverified on hardware.

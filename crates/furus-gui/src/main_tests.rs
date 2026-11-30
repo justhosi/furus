@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use furus_core::planner::BootloaderOpt;
 use furus_gui::checksum::{ChecksumOutcome, ChecksumResult, Digests};
 use furus_gui::config_bridge::GuiPrefs;
 use furus_gui::devices::{DeviceUpdate, Discovery};
@@ -275,6 +276,51 @@ fn start_surfaces_a_manual_label_the_planner_refuses_before_confirmation() {
     assert!(
         matches!(session.run.state(), RunState::Idle),
         "an unstorable label never opens the confirmation gate"
+    );
+}
+
+#[test]
+fn start_plans_a_standalone_freedos_stick_without_an_image() {
+    // Slice 7c through the Session wiring: the Boot selection combo
+    // routes through `select_boot_mode`, and START plans the FreeDOS
+    // stick with no image selected at all — the plan carries the empty
+    // image placeholder, the FreeDOS bootloader mode and no write
+    // step, and lands in the ordinary confirmation gate.
+    let mut device = fixture_device("sdz");
+    device.size_bytes = 32_010_928_128;
+    let mut session = Session::new(Discovery {
+        devices: vec![device],
+        warning: None,
+    });
+
+    session.state.select_boot_mode(BootloaderOpt::Freedos);
+    session.start();
+
+    let note = session
+        .note
+        .as_deref()
+        .expect("START leaves an inline note");
+    assert!(note.contains("Planned:"), "{note}");
+    assert!(
+        matches!(session.run.state(), RunState::Confirming),
+        "the ordinary confirmation gate opens: {:?}",
+        session.run.state()
+    );
+    let plan = session.run.plan().expect("START prepared a plan");
+    assert!(plan.image.path.is_empty(), "the placeholder is sealed");
+    assert!(
+        plan.steps
+            .iter()
+            .all(|step| !matches!(step, furus_proto::Step::Write { .. })),
+        "no write step in {:?}",
+        plan.steps
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| matches!(step, furus_proto::Step::Bootloader { mode } if *mode == furus_proto::BootloaderMode::Freedos)),
+        "the FreeDOS bootloader mode is sealed: {:?}",
+        plan.steps
     );
 }
 

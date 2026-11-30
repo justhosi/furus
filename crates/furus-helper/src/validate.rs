@@ -43,6 +43,7 @@ use std::sync::atomic::Ordering;
 
 use furus_core::hash::Algo;
 use furus_core::hash::hash_reader;
+use furus_core::planner;
 use furus_core::safety::SafetyVerdict;
 use furus_core::safety::Target;
 use furus_core::safety::judge_with_policy;
@@ -298,8 +299,13 @@ pub fn validate(plan: &Plan, env: &Env) -> Result<Validated, Reject> {
     // 6. The image: a regular, non-world-writable file whose size and
     //    SHA-256 are exactly what the plan recorded (the contents
     //    re-read — see `check_image` for the narrow guarantee it
-    //    provides and the S17 obligations it leaves).
-    check_image(plan)?;
+    //    provides and the S17 obligations it leaves). A standalone
+    //    plan (slice 7c) carries the empty image placeholder and is
+    //    skipped here; `check_image` itself refuses any other plan
+    //    whose image path is empty.
+    if !planner::standalone_plan(plan) {
+        check_image(plan)?;
+    }
 
     // 7. Step semantics: table/format arguments legal for this plan.
     check_steps(plan)?;
@@ -472,6 +478,18 @@ fn open_image(path: &Path) -> Result<fs::File, Reject> {
 /// (PLAN §6's "image passed as an open fd" is not implemented); the
 /// device node is likewise re-checked by `lstat`, not held.
 fn check_image(plan: &Plan) -> Result<(), Reject> {
+    // The empty image placeholder is legal only for a standalone plan
+    // (slice 7c), which the caller skips outright — so an empty path
+    // reaching this gate belongs to a plan whose bootloader transfers
+    // an image, and it is refused with a clear message instead of an
+    // empty-named open failure.
+    if plan.image.path.is_empty() {
+        return Err(reject(
+            "invalid_step",
+            "the plan carries no image reference; this bootloader transfers an \
+             image - rebuild the plan",
+        ));
+    }
     let path = Path::new(&plan.image.path);
     let displayed = device_text(&plan.image.path);
     let file = open_image(path)?;
@@ -552,6 +570,13 @@ pub fn verify_image_digest(
     session: &str,
     cancel: &Cancel,
 ) -> Result<(), Reject> {
+    // Standalone media (slice 7c) carries no image to verify: the plan's
+    // empty image placeholder is skipped here exactly as in `check_image`,
+    // so no "Verifying image SHA-256..." log or progress is emitted
+    // either — the run proceeds to its steps.
+    if planner::standalone_plan(plan) {
+        return Ok(());
+    }
     // Before any read: a transport-visible sign of life (static ASCII).
     sink.event(&Event::Log(LogLine {
         session: session.to_string(),
@@ -1361,6 +1386,102 @@ mod tests {
         let second = validate(&plan, &env).expect("accepted");
         assert_eq!(first.device, second.device);
         assert_eq!(first.target.serial, second.target.serial);
+    }
+
+    // ----------------------------------------------------------------------
+    // Slice 7c: standalone (image-less) plans
+    // ----------------------------------------------------------------------
+
+    /// Re-sign a good plan as standalone media: the image reference
+    /// becomes the empty placeholder the front ends seal for
+    /// `Options::no_image` plans, the write step disappears (nothing
+    /// reads an image that was never supplied) and the bootloader step
+    /// carries the requested standalone mode. The `msdos` mode needs
+    /// the plan's `msdos_dir` too (rule 7 pairs the two), seeded from a
+    /// real fixture folder when asked.
+    fn with_standalone(
+        fixture: &Fixture,
+        mode: BootloaderMode,
+        msdos_dir: Option<&Path>,
+    ) -> (Plan, Env, PathBuf) {
+        let (mut plan, env, device) = fixture.good(true);
+        plan.image = ImageRef {
+            path: String::new(),
+            size_bytes: 0,
+            sha256: String::new(),
+            kind: ImageKind::Unknown,
+        };
+        plan.steps = vec![
+            Step::Wipe,
+            Step::Mklabel {
+                scheme: Scheme::Mbr,
+            },
+            Step::Mkpart {
+                scheme: Scheme::Mbr,
+                layout: furus_proto::Layout::Single,
+            },
+            Step::Mkfs {
+                filesystem: Filesystem::Fat32,
+                label: Some("FURUS".to_string()),
+                cluster_bytes: Some(32768),
+                quick: true,
+            },
+            Step::Bootloader { mode },
+            Step::Finalize,
+        ];
+        plan.options.msdos_dir = msdos_dir.map(|dir| dir.display().to_string());
+        (signed(plan), env, device)
+    }
+
+    #[test]
+    fn a_standalone_non_bootable_plan_passes_validation() {
+        // Slice 7c: the empty image placeholder is legal for the
+        // image-less bootloaders — the image gate (rule 6) is skipped,
+        // every other rule (travel shape, device, size, safety verdict)
+        // still runs on the same seeded stick.
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_standalone(&fixture, BootloaderMode::None, None);
+        let validated = validate(&plan, &env).expect("a standalone non-bootable plan is accepted");
+        assert_eq!(validated.plan, plan, "the plan rides unmodified");
+    }
+
+    #[test]
+    fn a_standalone_freedos_plan_passes_validation() {
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_standalone(&fixture, BootloaderMode::Freedos, None);
+        validate(&plan, &env).expect("a standalone FreeDOS plan is accepted with no image checks");
+    }
+
+    #[test]
+    fn a_standalone_msdos_plan_with_a_folder_passes_validation() {
+        let fixture = Fixture::new();
+        fixture.mkdir("dos");
+        fixture.write_text("dos/IO.SYS", "bios");
+        fixture.write_text("dos/MSDOS.SYS", "kernel");
+        fixture.write_text("dos/COMMAND.COM", "shell");
+        let (plan, env, _device) = with_standalone(
+            &fixture,
+            BootloaderMode::MsDos,
+            Some(&fixture.root.join("dos")),
+        );
+        validate(&plan, &env).expect("a standalone MS-DOS plan is accepted");
+    }
+
+    #[test]
+    fn an_empty_image_path_with_an_image_bound_bootloader_refuses() {
+        // Fail closed: the empty placeholder is only legal for the
+        // standalone modes, so an empty path with an image-bound
+        // bootloader is refused with a clear message instead of an
+        // empty-named open failure.
+        let fixture = Fixture::new();
+        let (plan, env, _device) = with_standalone(&fixture, BootloaderMode::Grub2, None);
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_step");
+        assert_eq!(
+            refused_message(validate(&plan, &env)),
+            "the plan carries no image reference; this bootloader transfers an \
+             image - rebuild the plan",
+            "the refusal carries the exact message"
+        );
     }
 
     // ----------------------------------------------------------------------

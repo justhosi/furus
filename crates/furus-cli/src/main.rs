@@ -479,6 +479,9 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
                     iso_mode: *iso_mode,
                     bootloader: (*bootloader).into(),
                     msdos_dir: msdos_dir.clone(),
+                    // The CLI always inspects an image (`cmd_plan`);
+                    // standalone media is a GUI-only shape.
+                    no_image: false,
                     label: label.clone(),
                     cluster_bytes,
                     quick_format: *quick,

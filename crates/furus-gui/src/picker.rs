@@ -26,6 +26,10 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const FILE_CHOOSER_IFACE: &str = "org.freedesktop.portal.FileChooser";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
+/// The portal `FileChooser` filter list shape: named groups of glob
+/// patterns with their filter kinds.
+type FileFilters = Vec<(&'static str, Vec<(u32, &'static str)>)>;
+
 /// Monotonic token suffix so concurrent pickers never share a Request path.
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -53,10 +57,26 @@ pub fn pick_image_path() -> PickerOutcome {
     resolve_chain(pick_via_xdg_portal(), pick_via_fallbacks)
 }
 
+/// Synchronous entry point for the MS-DOS system-files folder
+/// (Rufus 4.16 slice 7/9 part c). Same chain and rules as
+/// [`pick_image_path`], with the portal's `directory: true` choice and
+/// the legacy helpers' directory flags; no file filters apply.
+#[must_use]
+pub fn pick_directory_path() -> PickerOutcome {
+    resolve_chain(
+        pick_via_xdg_portal_directory(),
+        pick_directory_via_fallbacks,
+    )
+}
+
 /// Run the primary portal picker. One `block_on` drives the whole async flow,
 /// including waiting for the `Response` signal.
 fn pick_via_xdg_portal() -> PickerOutcome {
-    match zbus::block_on(portal_open()) {
+    match zbus::block_on(portal_open(
+        "Select boot image",
+        false,
+        Some(image_filters()),
+    )) {
         Ok(outcome) => outcome,
         Err(error) => {
             PickerOutcome::Unavailable(format!("XDG desktop portal unavailable: {error}"))
@@ -64,7 +84,42 @@ fn pick_via_xdg_portal() -> PickerOutcome {
     }
 }
 
-async fn portal_open() -> Result<PickerOutcome, zbus::Error> {
+/// Run the primary portal picker in directory mode (slice 7c): the
+/// portal's `directory: true` variant with the MS-DOS folder title and
+/// no file filters.
+fn pick_via_xdg_portal_directory() -> PickerOutcome {
+    match zbus::block_on(portal_open("Select MS-DOS folder", true, None)) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            PickerOutcome::Unavailable(format!("XDG desktop portal unavailable: {error}"))
+        }
+    }
+}
+
+/// The `Boot images` / `All files` filter pair the image picker shows.
+fn image_filters() -> FileFilters {
+    let boot_patterns: Vec<(u32, &str)> = [
+        "*.iso", "*.img", "*.wim", "*.esd", "*.vhd", "*.vhdx", "*.raw", "*.bin", "*.gz", "*.xz",
+        "*.zst", "*.bz2",
+    ]
+    .into_iter()
+    .map(|pattern| (0, pattern))
+    .collect();
+    vec![
+        ("Boot images", boot_patterns),
+        ("All files", vec![(0, "*")]),
+    ]
+}
+
+/// One portal `FileChooser.OpenFile` dialog. `directory` selects the
+/// portal's directory variant (a folder pick, no filters consulted);
+/// `filters` is the file-filter list of the image pick (`None` in
+/// directory mode).
+async fn portal_open(
+    title: &str,
+    directory: bool,
+    filters: Option<FileFilters>,
+) -> Result<PickerOutcome, zbus::Error> {
     let connection = zbus::Connection::session().await?;
     let unique_name = connection
         .unique_name()
@@ -86,27 +141,18 @@ async fn portal_open() -> Result<PickerOutcome, zbus::Error> {
     let chooser =
         zbus::Proxy::new(&connection, PORTAL_DEST, PORTAL_PATH, FILE_CHOOSER_IFACE).await?;
 
-    let boot_patterns: Vec<(u32, &str)> = [
-        "*.iso", "*.img", "*.wim", "*.esd", "*.vhd", "*.vhdx", "*.raw", "*.bin", "*.gz", "*.xz",
-        "*.zst", "*.bz2",
-    ]
-    .into_iter()
-    .map(|pattern| (0, pattern))
-    .collect();
-    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![
-        ("Boot images", boot_patterns),
-        ("All files", vec![(0, "*")]),
-    ];
-
     let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
     options.insert("handle_token", Variant::from(token.as_str()));
     options.insert("modal", Variant::from(true));
     options.insert("multiple", Variant::from(false));
-    options.insert("filters", Variant::from(filters));
+    // The portal's directory variant: a folder pick ignores file
+    // filters entirely (slice 7c).
+    options.insert("directory", Variant::from(directory));
+    if let Some(filters) = filters {
+        options.insert("filters", Variant::from(filters));
+    }
 
-    let _reply: OwnedObjectPath = chooser
-        .call("OpenFile", &("", "Select boot image", options))
-        .await?;
+    let _reply: OwnedObjectPath = chooser.call("OpenFile", &("", title, options)).await?;
 
     // Stay inside the single outer block_on: poll the signal stream directly
     // instead of nesting another block_on on this thread.
@@ -237,21 +283,63 @@ enum LegacyOutcome {
 /// Legacy helpers, used only when the portal is unavailable. Args mirror the
 /// historical `pick_image_path()` in `main.rs`.
 fn pick_via_fallbacks() -> PickerOutcome {
-    for (program, args) in [
-        (
-            "zenity",
-            vec![
-                "--file-selection",
-                "--title=Select boot image",
-                "--file-filter=Images | *.iso *.img *.dd *.vhd *.vhdx *.wim *.esd",
-                "--file-filter=All files | *",
-            ],
-        ),
-        (
-            "kdialog",
-            vec!["--title", "Select boot image", "--getopenfilename", "."],
-        ),
-    ] {
+    legacy_pick(
+        vec![
+            (
+                "zenity",
+                vec![
+                    "--file-selection",
+                    "--title=Select boot image",
+                    "--file-filter=Images | *.iso *.img *.dd *.vhd *.vhdx *.wim *.esd",
+                    "--file-filter=All files | *",
+                ],
+            ),
+            (
+                "kdialog",
+                vec!["--title", "Select boot image", "--getopenfilename", "."],
+            ),
+        ],
+        "No file picker found: install xdg-desktop-portal (recommended), or zenity/kdialog. \
+         You can also pass the image path directly: furus-gui /path/to/image.iso",
+    )
+}
+
+/// Legacy folder helpers (slice 7c), same chain rules: zenity's
+/// `--directory` flag and kdialog's `--getexistingdirectory`.
+fn pick_directory_via_fallbacks() -> PickerOutcome {
+    legacy_pick(
+        vec![
+            (
+                "zenity",
+                vec![
+                    "--file-selection",
+                    "--directory",
+                    "--title=Select MS-DOS folder",
+                ],
+            ),
+            (
+                "kdialog",
+                vec![
+                    "--title",
+                    "Select MS-DOS folder",
+                    "--getexistingdirectory",
+                    ".",
+                ],
+            ),
+        ],
+        "No folder picker found: install xdg-desktop-portal (recommended), or zenity/kdialog.",
+    )
+}
+
+/// Run one legacy helper chain: the first helper that returns a real
+/// decision (`Selected`/`Cancelled`) wins; only a technical failure
+/// (`Retry`) moves on to the next helper. `unavailable` is the
+/// outcome when no helper could run at all.
+fn legacy_pick(
+    helpers: Vec<(&'static str, Vec<&'static str>)>,
+    unavailable: &'static str,
+) -> PickerOutcome {
+    for (program, args) in helpers {
         let Ok(output) = std::process::Command::new(program).args(&args).output() else {
             continue;
         };
@@ -261,11 +349,7 @@ fn pick_via_fallbacks() -> PickerOutcome {
             LegacyOutcome::Retry => continue,
         }
     }
-    PickerOutcome::Unavailable(
-        "No file picker found: install xdg-desktop-portal (recommended), or zenity/kdialog. \
-         You can also pass the image path directly: furus-gui /path/to/image.iso"
-            .into(),
-    )
+    PickerOutcome::Unavailable(unavailable.to_string())
 }
 
 #[cfg(test)]

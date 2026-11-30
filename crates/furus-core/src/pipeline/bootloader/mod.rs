@@ -585,6 +585,25 @@ pub(crate) fn run(
     // Unwired installers never reach the image or the device: same
     // table as `install_tree` (see `check_mode`).
     check_mode(mode)?;
+    if *filesystem != Filesystem::Fat32 {
+        return Err(CoreError::invalid(format!(
+            "bootloader installation needs a FAT32 volume, the plan carries {}: only FAT32 is wired",
+            filesystem_name(filesystem)
+        )));
+    }
+    // Standalone media (Rufus 4.16 slice 7/9 part c): the plan's image
+    // reference is the empty placeholder `planner::build` seals for
+    // `Options::no_image` plans, so there is no image kind to gate.
+    // The empty reference reaches only the `freedos`/`msdos` arms —
+    // `none` returned above and `planner::build` refuses
+    // `no_image` with any other bootloader — and both read embedded
+    // payloads or the user's `msdos_dir`, never the image.
+    if image.path.is_empty() && matches!(mode, BootloaderMode::Freedos | BootloaderMode::MsDos) {
+        if *mode == BootloaderMode::Freedos {
+            return run_freedos(ctx);
+        }
+        return run_msdos(ctx, msdos_dir);
+    }
     // `write::refuse_unsupported_kind` stays private to write.rs and
     // that module is out of scope here, so this arm carries its own
     // Iso/Raw-only table with this note: only tree images can hold
@@ -596,12 +615,6 @@ pub(crate) fn run(
                 "bootloader refuses an image of kind '{other}': no tree reader takes it"
             )));
         }
-    }
-    if *filesystem != Filesystem::Fat32 {
-        return Err(CoreError::invalid(format!(
-            "bootloader installation needs a FAT32 volume, the plan carries {}: only FAT32 is wired",
-            filesystem_name(filesystem)
-        )));
     }
     if *mode == BootloaderMode::Freedos {
         // Embedded assets by design (see `install_freedos`): the arm

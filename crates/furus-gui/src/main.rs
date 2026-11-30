@@ -1544,6 +1544,14 @@ fn render(session: &Session, ui: &MainWindow) {
     ui.set_boot_model(model(BOOT_LABELS.iter().copied()));
     ui.set_boot_current(SharedString::from(boot_label(&state.bootloader)));
 
+    // Slice 7c: the MS-DOS system-files row. Visible only while the
+    // MS-DOS boot mode is selected; the path is validated (and its
+    // error text produced) by GuiState, this file only renders it.
+    ui.set_msdos_visible(state.bootloader == BootloaderOpt::MsDos);
+    ui.set_msdos_dir(SharedString::from(
+        state.msdos_dir.clone().unwrap_or_default(),
+    ));
+
     ui.set_select_enabled(true);
     ui.set_checksum_enabled(state.image.is_some());
 
@@ -1844,10 +1852,64 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
         ui.on_boot_selected(move |label| {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = session.borrow_mut();
-                guard.state.bootloader = boot_value(&label);
+                // Slice 7c: the standalone boot modes route through
+                // GuiState, which clears the MS-DOS folder when leaving
+                // that mode and stale errors on every switch.
+                guard.state.select_boot_mode(boot_value(&label));
                 guard.note = None;
                 drop(guard);
                 render(&session.borrow(), &ui);
+            }
+        });
+    }
+    {
+        // The MS-DOS folder picker (slice 7c) mirrors the SELECT picker's
+        // threading: a synchronous portal dialog runs on a dedicated
+        // worker thread, the busy flag prevents a second dialog, and the
+        // outcome is applied back on the event loop. The folder is
+        // validated headlessly in GuiState (`set_msdos_dir`); an
+        // incomplete folder is surfaced there, never planned.
+        let picker_busy = Arc::new(AtomicBool::new(false));
+        let session = session.clone();
+        let weak = ui.as_weak();
+        ui.on_msdos_browse_clicked(move || {
+            if picker_busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let session = session.clone();
+            let weak = weak.clone();
+            let busy = Arc::clone(&picker_busy);
+            if thread::Builder::new()
+                .name("furus-folder-picker".to_string())
+                .spawn(move || {
+                    let outcome = furus_gui::picker::pick_directory_path();
+                    let busy_for_loop = Arc::clone(&busy);
+                    if slint::invoke_from_event_loop(move || {
+                        {
+                            let mut session = session.borrow_mut();
+                            match outcome {
+                                PickerOutcome::Selected(path) => {
+                                    session.state.set_msdos_dir(&path);
+                                }
+                                PickerOutcome::Cancelled => {}
+                                PickerOutcome::Unavailable(msg) => {
+                                    session.note = Some(msg);
+                                }
+                            }
+                        }
+                        if let Some(ui) = weak.upgrade() {
+                            render(&session.borrow(), &ui);
+                        }
+                        busy_for_loop.store(false, Ordering::Release);
+                    })
+                    .is_err()
+                    {
+                        busy.store(false, Ordering::Release);
+                    }
+                })
+                .is_err()
+            {
+                picker_busy.store(false, Ordering::Release);
             }
         });
     }

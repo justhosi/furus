@@ -337,9 +337,31 @@ impl MsDosFiles {
     }
 }
 
-/// Read the file named `name` from `dir` (ASCII-case-insensitive),
-/// enforcing the [`MsDosFiles::load`] contract.
-fn read_one(dir: &Path, name: &'static str) -> Result<Vec<u8>> {
+/// Check, metadata-only, that `dir` holds the three caller-supplied
+/// files exactly as [`MsDosFiles::load`] will then read them: names
+/// matched ASCII-case-insensitively against a directory listing, each
+/// entry a regular file by `symlink_metadata` (a symlink of that name
+/// refuses — it is never resolved) and within the [`MAX_FILE_BYTES`]
+/// read cap.
+///
+/// This is the front ends' pre-plan gate (Rufus 4.16 slice 7/9 part
+/// c): a GUI can refuse an incomplete folder naming the missing file
+/// before any plan is sealed, sharing this module's refusals instead
+/// of duplicating them. The byte reads and the re-counted cap stay in
+/// [`read_one`]/[`MsDosFiles::load`], which the executor still runs
+/// over the same directory at install time.
+pub fn check(dir: &Path) -> Result<()> {
+    check_one(dir, IO_SYS)?;
+    check_one(dir, MSDOS_SYS)?;
+    check_one(dir, COMMAND_COM)?;
+    Ok(())
+}
+
+/// Resolve the directory entry named `name` in `dir`
+/// (ASCII-case-insensitive) and enforce every check of
+/// [`MsDosFiles::load`] that does not need the file's bytes. Returns
+/// the matched path so [`read_one`] can read exactly what was checked.
+fn check_one(dir: &Path, name: &'static str) -> Result<std::path::PathBuf> {
     let listing = std::fs::read_dir(dir).map_err(|source| CoreError::io(dir, source))?;
     let mut found: Option<std::path::PathBuf> = None;
     for entry in listing {
@@ -372,6 +394,13 @@ fn read_one(dir: &Path, name: &'static str) -> Result<Vec<u8>> {
             meta.len()
         )));
     }
+    Ok(path)
+}
+
+/// Read the file named `name` from `dir` (ASCII-case-insensitive),
+/// enforcing the [`MsDosFiles::load`] contract.
+fn read_one(dir: &Path, name: &'static str) -> Result<Vec<u8>> {
+    let path = check_one(dir, name)?;
     let bytes = std::fs::read(&path).map_err(|source| CoreError::io(&path, source))?;
     let actual = u64::try_from(bytes.len()).map_err(|_| {
         CoreError::invalid(format!("msdos file '{name}' is longer than u64: refusing"))
@@ -949,6 +978,90 @@ mod tests {
         assert!(text.is_ascii(), "stays ASCII: {text}");
         let back = fat.read_file("/COMMAND.COM").expect("the file still reads");
         assert_eq!(back, foreign, "foreign bytes untouched");
+    }
+
+    #[test]
+    fn check_accepts_a_complete_folder_without_reading_bytes() {
+        // Slice 7c's pre-plan gate: a complete folder passes with the
+        // files left unread (metadata only) and with mixed-case names,
+        // exactly the shapes `load` accepts.
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        write_named(scratch.path(), "io.sys", b"bios-bytes");
+        write_named(scratch.path(), "Msdos.Sys", b"kernel-bytes");
+        write_named(scratch.path(), "COMMAND.com", b"shell-bytes");
+        check(scratch.path()).expect("the complete folder checks");
+    }
+
+    /// One incomplete-folder fixture shape for the parity test: a name
+    /// plus a seeder that builds the folder's contents.
+    type SeedCase = (&'static str, Box<dyn Fn(&Path)>);
+
+    #[test]
+    fn check_refusals_match_the_load_contract_exactly() {
+        // Slice 7c parity pin: for every incomplete-folder shape, the
+        // metadata-only `check` refuses with the *same message*
+        // `MsDosFiles::load` refuses with — the GUI's pre-plan gate and
+        // the executor's install-time gate are one contract and cannot
+        // drift. A symlinked entry is refused by both (the executor
+        // never resolves a payload symlink; `symlink_metadata` sees the
+        // link, not the target).
+        let cases: Vec<SeedCase> = vec![
+            // A missing file: only two of the three names.
+            (
+                "missing file",
+                Box::new(|dir: &Path| {
+                    write_named(dir, "IO.SYS", b"bios-bytes");
+                    write_named(dir, "MSDOS.SYS", b"kernel-bytes");
+                }),
+            ),
+            // A directory in a payload slot.
+            (
+                "directory slot",
+                Box::new(|dir: &Path| {
+                    std::fs::create_dir(dir.join("IO.SYS")).expect("the directory lands");
+                    write_named(dir, "MSDOS.SYS", b"kernel-bytes");
+                    write_named(dir, "COMMAND.COM", b"shell-bytes");
+                }),
+            ),
+            // A symlink in a payload slot: the target exists and is a
+            // regular file, and both gates still refuse — a symlink is
+            // never resolved.
+            (
+                "symlink slot",
+                Box::new(|dir: &Path| {
+                    write_named(dir, "real-io.bin", b"bios-bytes");
+                    std::os::unix::fs::symlink(dir.join("real-io.bin"), dir.join("IO.SYS"))
+                        .expect("the symlink lands");
+                    write_named(dir, "MSDOS.SYS", b"kernel-bytes");
+                    write_named(dir, "COMMAND.COM", b"shell-bytes");
+                }),
+            ),
+            // One byte past the read cap.
+            (
+                "oversize file",
+                Box::new(|dir: &Path| {
+                    let big = vec![0xABu8; (MAX_FILE_BYTES + 1) as usize];
+                    write_named(dir, "IO.SYS", &big);
+                    write_named(dir, "MSDOS.SYS", b"kernel-bytes");
+                    write_named(dir, "COMMAND.COM", b"shell-bytes");
+                }),
+            ),
+        ];
+        for (name, seed) in cases {
+            let scratch = tempfile::tempdir().expect("a scratch directory");
+            seed(scratch.path());
+            let from_check = check(scratch.path()).expect_err("check refuses");
+            let from_load = MsDosFiles::load(scratch.path()).expect_err("load refuses");
+            assert_eq!(
+                from_check.to_string(),
+                from_load.to_string(),
+                "{name}: the check and the load share one refusal"
+            );
+            assert!(
+                from_check.to_string().is_ascii(),
+                "{name}: the refusal stays ASCII"
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,11 @@ export component MainWindow inherits Window {
     in-out property <bool> show-all-checked;
     in property <[string]> boot-model;
     in-out property <string> boot-current;
+    // Slice 7c: the MS-DOS system-files row. Visible only while the
+    // MS-DOS boot mode is selected; the path and its validation live
+    // in Rust (`GuiState::set_msdos_dir`), this file only renders them.
+    in property <bool> msdos-visible: false;
+    in property <string> msdos-dir: "";
     in property <bool> select-enabled;
     in property <bool> checksum-enabled;
     in property <bool> image-option-visible;
@@ -151,6 +156,8 @@ export component MainWindow inherits Window {
     // other toggle.
     callback show-all-toggled();
     callback boot-selected(string);
+    // Slice 7c: the MS-DOS folder picker's Browse button.
+    callback msdos-browse-clicked();
     callback select-clicked();
     callback checksum-clicked();
     callback image-option-selected(string);
@@ -267,6 +274,32 @@ export component MainWindow inherits Window {
                 text: "CHECKSUM";
                 enabled: root.form-enabled && root.checksum-enabled;
                 clicked => { root.checksum-clicked(); }
+            }
+        }
+
+        // Slice 7c: the MS-DOS system-files folder. Visible only while
+        // the MS-DOS boot mode is selected; Rust owns the path, its
+        // validation and the status/error text — this row only shows
+        // what was picked and opens the folder picker.
+        HorizontalLayout {
+            spacing: 8px;
+            visible: root.msdos-visible;
+            Text {
+                text: "MS-DOS folder";
+                vertical-alignment: center;
+                width: 110px;
+                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+            }
+            Text {
+                text: root.msdos-dir;
+                overflow: elide;
+                vertical-alignment: center;
+                color: Palette.foreground;
+            }
+            Button {
+                text: "Browse…";
+                enabled: root.form-enabled;
+                clicked => { root.msdos-browse-clicked(); }
             }
         }
 
