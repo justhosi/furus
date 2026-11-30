@@ -62,10 +62,10 @@ pub(crate) struct AnalyzeOutput {
 
 /// One-line `report:` summary for human `analyze` output: the kind
 /// first, then the non-empty highlights in a fixed order (label, the
-/// Windows version/build, distro, boot family), comma-separated. Empty
-/// parts are omitted and no placeholder is ever printed for a missing
-/// part — `--json` carries the whole report, this line is a summary
-/// only.
+/// Windows version/build, distro, boot family, the Secure Boot warning
+/// count), comma-separated. Empty parts are omitted and no placeholder
+/// is ever printed for a missing part — `--json` carries the whole
+/// report, this line is a summary only.
 pub(crate) fn report_summary(report: &furus_core::report::ImageReport) -> String {
     let mut parts = vec![report.kind.clone()];
     if let Some(label) = report.labels.best() {
@@ -93,7 +93,47 @@ pub(crate) fn report_summary(report: &furus_core::report::ImageReport) -> String
     if let Some(mode) = boot {
         parts.push(format!("boot {mode}"));
     }
+    // S40 slice 4b: the offline Secure Boot audit result joins last, as a
+    // bare counter — the findings themselves print as `secure boot:` list
+    // lines (see [`secure_boot_lines`]), `--json` carries the whole vec.
+    let warnings = report.secure_boot_warnings.len();
+    if warnings > 0 {
+        let plural = if warnings == 1 { "" } else { "s" };
+        parts.push(format!("secure boot: {warnings} warning{plural}"));
+    }
     parts.join(", ")
+}
+
+/// The human `secure boot:` list lines for `analyze`: one line per
+/// finding in report order (`secure boot:  <path>: <detail>`, two
+/// spaces after the label like the `warning:` device lines), capped at
+/// ten findings plus a trailing `... and N more` line. An audited-clean
+/// image yields no lines at all — the summary counter in
+/// [`report_summary`] is the only all-clear surface. Both fields come
+/// from the image (ISO/UDF tree names, `.sbat` text), so both route
+/// through [`furus_core::text::device_text`] like every other
+/// image-derived display string.
+pub(crate) fn secure_boot_lines(report: &furus_core::report::ImageReport) -> Vec<String> {
+    const MAX_LINES: usize = 10;
+    let warnings = &report.secure_boot_warnings;
+    let mut lines: Vec<String> = warnings
+        .iter()
+        .take(MAX_LINES)
+        .map(|finding| {
+            format!(
+                "secure boot:  {}: {}",
+                device_text(&finding.path),
+                device_text(&finding.detail)
+            )
+        })
+        .collect();
+    if warnings.len() > MAX_LINES {
+        lines.push(format!(
+            "secure boot:  ... and {} more",
+            warnings.len() - MAX_LINES
+        ));
+    }
+    lines
 }
 
 /// One probed partition filesystem of the table-order list.

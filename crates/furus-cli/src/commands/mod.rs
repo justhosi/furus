@@ -40,6 +40,7 @@ use crate::output::human_scheme;
 use crate::output::human_table;
 use crate::output::print_human_plan;
 use crate::output::report_summary;
+use crate::output::secure_boot_lines;
 use crate::output::verdict_json;
 use crate::to_pretty;
 
@@ -191,7 +192,12 @@ pub(crate) fn cmd_analyze(
             println!("kind:   {}", inspected.kind);
             println!("sha256: {}", inspected.sha256);
             match &image_report {
-                Some(report) => println!("report: {}", report_summary(report)),
+                Some(report) => {
+                    println!("report: {}", report_summary(report));
+                    for line in secure_boot_lines(report) {
+                        println!("{line}");
+                    }
+                }
                 None => println!("report: analysis refused"),
             }
         }
@@ -305,7 +311,12 @@ pub(crate) fn cmd_analyze(
         println!("kind:   {}", inspected.kind);
         println!("sha256: {}", inspected.sha256);
         match &image_report {
-            Some(report) => println!("report: {}", report_summary(report)),
+            Some(report) => {
+                println!("report: {}", report_summary(report));
+                for line in secure_boot_lines(report) {
+                    println!("{line}");
+                }
+            }
             None => println!("report: analysis refused"),
         }
 

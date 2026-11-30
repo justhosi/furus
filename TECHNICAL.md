@@ -4457,3 +4457,52 @@ sorted by `(path, code)` for stable output.
   Authenticode exclusions are proven against synthetic PEs and the real pinned
   DBX bytes; the four real assets parse to the counts above. A first
   end-to-end pass over a shipping Ubuntu/Windows ISO is still owed.
+
+### slice 4/9 part b: surfacing the audit
+
+Part a produced `ImageReport.secure_boot_warnings` but nothing consumed it
+visibly. Part b surfaces the findings in both frontends with no core change
+and no new crate, keeping the JSON contract exactly as part a shipped it.
+
+- **CLI human mode (`crates/furus-cli`)**: after the existing `report:` line
+  (in *both* human branches of `cmd_analyze` — the image-only path and the
+  `--device` path), each finding prints as one line in the existing list
+  style, `secure boot:  <path>: <detail>` — two spaces after the label,
+  matching the device `warning:` loop. The list is rendered by the pure
+  helper `output::secure_boot_lines`, capped at the first ten findings plus
+  a trailing `secure boot:  ... and N more` line, so a capped hostile image
+  (the audit caps at 64 `.efi` files) cannot flood a terminal.
+- **CLI summary counter**: `output::report_summary` appends a final
+  comma-joined entry `secure boot: N warning(s)` (singular `1 warning`)
+  after the `boot <mode>` entry, only when the vec is non-empty. The one-line
+  summary therefore stays the all-clear surface; an audited-clean image
+  prints neither a counter nor any list line.
+- **JSON unchanged**: `AnalyzeOutput` already serialises the whole report,
+  and part a's `skip_serializing_if = "Vec::is_empty"` keeps a clean report
+  byte-identical. A round-trip test on `ImageReport` serde asserts the key
+  appears exactly when findings exist and deserialises back losslessly.
+- **GUI (`crates/furus-gui/src/state.rs`)**: the headless pure helper
+  `secure_boot_notice(&ImageReport) -> Option<String>` (module-private; the
+  only caller is `analysis_summary`) returns `None` for a
+  clean report and otherwise a compact block — head line
+  `Secure Boot: N warning(s)`, then up to three `  <path>: <detail>` lines,
+  then `  ... and N more` when truncated. Both the CLI list lines and the
+  GUI notice route every finding's `path` and `detail` through the shared
+  sanitiser `furus_core::text::device_text` (trim, then map every control
+  or non-ASCII char to `?`), so image-derived control characters (an ESC
+  sequence from a Joliet/UDF name, a newline from `.sbat` text) can never
+  reach the terminal or the status block; `analysis_summary` appends it
+  after the existing `Analyzed: …` line; because every status transition
+  (`apply_image_metadata`, `update_image_digest_progress`,
+  `apply_image_digest`) rebuilds the summary from the current report, a
+  fresh analysis without findings clears the notice with no extra state.
+- **Why no banner and no new colour**: the GUI has no banner element, and
+  the established analogue for multi-line user information is the
+  `status` text (`ui/main.slint`, `Text { wrap: word-wrap; }`), which the
+  notice rides for free. Adding a `Text` row would have needed a new
+  visibility property, and the instruction forbids introducing a new colour;
+  the status-text route keeps the whole change in the headless view model.
+- **Caps mirror the audit's honesty**: the 10-line CLI cap and the
+  3-finding GUI cap are display budget, not truth — the full vec is always
+  in `--json`, and both "N more" lines say the truncation happened rather
+  than hiding it.

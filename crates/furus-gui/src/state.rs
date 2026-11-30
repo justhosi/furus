@@ -17,6 +17,7 @@ use furus_core::part::TableKind;
 use furus_core::part::plan::{DataType, LayoutKind};
 use furus_core::planner::{self, BootloaderOpt, DeviceProbe, PlanError};
 use furus_core::report::ImageReport;
+use furus_core::text::device_text;
 use furus_core::windows::wue::host_locale_to_windows_tag;
 use furus_core::windows::wue::host_timezone_to_windows_name;
 use furus_linux::Device;
@@ -755,10 +756,51 @@ fn analysis_summary(image: &BootSelection) -> String {
         .as_deref()
         .map(|distro| format!(" — distro: {distro}"))
         .unwrap_or_default();
-    format!(
+    let mut summary = format!(
         "Analyzed: {} — {windows} — {boot_modes}{distro}",
         report.kind
-    )
+    );
+    // S40 slice 4b: the offline Secure Boot audit result joins the same
+    // status text as a multi-line block ([`secure_boot_notice`]); a
+    // fresh analysis rebuilds the summary, so an audited-clean image
+    // carries no stale notice.
+    if let Some(notice) = secure_boot_notice(report) {
+        summary.push('\n');
+        summary.push_str(&notice);
+    }
+    summary
+}
+
+/// The S40 Secure Boot audit findings as a compact multi-line status
+/// block: a `Secure Boot: N warning(s)` head, then up to three
+/// `<path>: <detail>` findings, then `... and N more` when truncated.
+/// `None` for an audited-clean image (and for the audit-capped "not
+/// seen" case, which reports no findings either). Each finding's `path`
+/// and `detail` route through [`furus_core::text::device_text`] like
+/// every other image-derived display string, so the block stays ASCII;
+/// the established display surface is the multi-line `status` text — no
+/// banner element, no new colour.
+#[must_use]
+fn secure_boot_notice(report: &ImageReport) -> Option<String> {
+    const MAX_FINDINGS: usize = 3;
+    let warnings = &report.secure_boot_warnings;
+    if warnings.is_empty() {
+        return None;
+    }
+    let count = warnings.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let mut lines = vec![format!("Secure Boot: {count} warning{plural}")];
+    for finding in warnings.iter().take(MAX_FINDINGS) {
+        lines.push(format!(
+            "  {}: {}",
+            device_text(&finding.path),
+            device_text(&finding.detail)
+        ));
+    }
+    if count > MAX_FINDINGS {
+        lines.push(format!("  ... and {} more", count - MAX_FINDINGS));
+    }
+    Some(lines.join("\n"))
 }
 
 /// One `(index, "index: name")` pair per WIM edition, in report order:
@@ -841,6 +883,7 @@ mod tests {
     use furus_core::part::plan::{self, DataType, LayoutKind};
     use furus_core::planner::{BootloaderOpt, PlanError};
     use furus_core::report::{ImageReport, Labels, WimImage};
+    use furus_core::uefi_sb::SecureBootFinding;
     use furus_core::windows::wue::host_locale_to_windows_tag;
     use furus_core::windows::wue::host_timezone_to_windows_name;
     use furus_linux::{Device, Partition, Transport};
@@ -850,7 +893,8 @@ mod tests {
     };
 
     use super::{
-        GuiError, GuiState, WindowsImageOption, device_probe_from_device, windows_defaults,
+        GuiError, GuiState, WindowsImageOption, device_probe_from_device, secure_boot_notice,
+        windows_defaults,
     };
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -1637,5 +1681,161 @@ mod tests {
         );
         assert!(state.label_is_auto);
         assert_eq!(state.volume_label.as_deref(), Some("FEDORA-KDE-"));
+    }
+
+    /// One S40 audit finding with the given archive path and detail.
+    fn finding(path: &str, detail: &str) -> SecureBootFinding {
+        SecureBootFinding {
+            code: "sbat-below-minimum".to_string(),
+            path: path.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    /// An image report carrying exactly the given S40 findings.
+    fn report_with(warnings: Vec<SecureBootFinding>) -> ImageReport {
+        ImageReport {
+            kind: "iso".to_string(),
+            is_windows: false,
+            secure_boot_warnings: warnings,
+            ..ImageReport::default()
+        }
+    }
+
+    /// A state with a device and a fully analysed image whose report
+    /// carries the given S40 findings.
+    fn analyzed_state_with_warnings(
+        image: &ImageFile,
+        warnings: Vec<SecureBootFinding>,
+    ) -> GuiState {
+        let info = image::inspect(&image.0).expect("inspect test image");
+        let mut state = GuiState::default();
+        state.select_device(&sample_device(), "not mounted");
+        state.apply_image_analysis(info, report_with(warnings));
+        state
+    }
+
+    #[test]
+    fn a_clean_audit_yields_no_notice_and_no_status_marker() {
+        let image = ImageFile::raw();
+        let state = analyzed_state_with_warnings(&image, vec![]);
+        assert_eq!(
+            secure_boot_notice(&state.image.as_ref().expect("image").report),
+            None
+        );
+        assert!(
+            !state.status_text().contains("Secure Boot:"),
+            "{}",
+            state.status_text()
+        );
+    }
+
+    #[test]
+    fn a_fresh_analysis_without_findings_clears_the_notice() {
+        let image = ImageFile::raw();
+        let mut state = analyzed_state_with_warnings(
+            &image,
+            vec![finding("/efi/boot/bootx64.efi", "shim 3 below 4")],
+        );
+        assert!(state.status_text().contains("Secure Boot:"));
+
+        let info = image::inspect(&image.0).expect("inspect test image");
+        state.apply_image_analysis(info, report_with(vec![]));
+        assert!(
+            !state.status_text().contains("Secure Boot:"),
+            "{}",
+            state.status_text()
+        );
+    }
+
+    #[test]
+    fn a_single_finding_names_its_path_and_detail() {
+        let notice = secure_boot_notice(&report_with(vec![finding(
+            "/efi/boot/bootx64.efi",
+            "shim 3 below 4",
+        )]))
+        .expect("notice for one finding");
+        assert_eq!(
+            notice,
+            "Secure Boot: 1 warning\n  /efi/boot/bootx64.efi: shim 3 below 4"
+        );
+    }
+
+    #[test]
+    fn five_findings_show_three_and_a_more_line() {
+        let findings: Vec<_> = (0..5)
+            .map(|index| finding(&format!("/efi/boot/f{index}.efi"), "unparsable"))
+            .collect();
+        let notice = secure_boot_notice(&report_with(findings)).expect("notice for five findings");
+        assert!(notice.starts_with("Secure Boot: 5 warnings\n"), "{notice}");
+        assert!(
+            notice.contains("  /efi/boot/f0.efi: unparsable"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("  /efi/boot/f2.efi: unparsable"),
+            "{notice}"
+        );
+        assert!(!notice.contains("f3.efi"), "{notice}");
+        assert!(notice.ends_with("  ... and 2 more"), "{notice}");
+    }
+
+    /// The truncation boundary: exactly three findings stay uncapped
+    /// with no `... and` line; the fourth collapses into the
+    /// `... and 1 more` tail.
+    #[test]
+    fn three_findings_stay_whole_and_four_get_a_more_line() {
+        let three: Vec<_> = (0..3)
+            .map(|index| finding(&format!("/efi/boot/f{index}.efi"), "unparsable"))
+            .collect();
+        let notice = secure_boot_notice(&report_with(three)).expect("notice for three findings");
+        assert_eq!(notice.split('\n').count(), 4, "{notice}");
+        assert!(!notice.contains("more"), "{notice}");
+
+        let four: Vec<_> = (0..4)
+            .map(|index| finding(&format!("/efi/boot/f{index}.efi"), "unparsable"))
+            .collect();
+        let notice = secure_boot_notice(&report_with(four)).expect("notice for four findings");
+        assert_eq!(notice.split('\n').count(), 5, "{notice}");
+        assert!(notice.ends_with("  ... and 1 more"), "{notice}");
+    }
+
+    /// Image-derived text never reaches the status block raw: the path
+    /// (from the ISO/UDF tree index) and the detail (`.sbat` component
+    /// text) route through the shared sanitiser, so an ESC sequence or
+    /// an embedded newline cannot break the block's line structure.
+    #[test]
+    fn the_notice_sanitises_the_image_derived_path_and_detail() {
+        let notice = secure_boot_notice(&report_with(vec![finding(
+            "/efi/boot/\u{1b}[2Jevil.efi",
+            "shim 3 below 4\ninjected line",
+        )]))
+        .expect("notice");
+        assert!(!notice.contains('\u{1b}'), "{notice:?}");
+        assert_eq!(notice.split('\n').count(), 2, "{notice:?}");
+        assert!(
+            notice.ends_with("  /efi/boot/?[2Jevil.efi: shim 3 below 4?injected line"),
+            "{notice:?}"
+        );
+    }
+
+    #[test]
+    fn the_summary_keeps_the_analyzed_line_first_with_the_notice_after() {
+        let image = ImageFile::raw();
+        let state = analyzed_state_with_warnings(
+            &image,
+            vec![finding("/efi/boot/bootx64.efi", "shim 3 below 4")],
+        );
+        let status = state.status_text();
+        assert!(status.starts_with("Analyzed: "), "{status}");
+        let notice_at = status.find("Secure Boot:").expect("notice in status");
+        assert!(
+            status[..notice_at].contains("Analyzed:"),
+            "the analyzed line comes first: {status}"
+        );
+        assert!(
+            status.contains("  /efi/boot/bootx64.efi: shim 3 below 4"),
+            "{status}"
+        );
     }
 }
