@@ -124,3 +124,76 @@ bytes written to media or inspected read-only.
 - Code comments and test names say "S40" (slice 3/9), matching the plan and
   these handoffs.
 - `build/` remains untracked and ignored.
+
+## Part c — setup wrapper: what landed
+
+The "Remaining work — part c" section above is delivered by this slice;
+`PLAN_VERSION` is still 6 and `assets/` is unchanged (the pinned payloads
+already shipped in slice 1).
+
+- New `crates/furus-core/src/windows/setup_wrapper.rs` (registered in
+  `windows/mod.rs`), called from `apply_windows_customization` in
+  `pipeline/write.rs` only when `WindowsCustomization::bypass_tpm_secure_boot_ram`.
+  Standard Install only is structural: a To Go plan carries no `Step::Write`
+  (its bootloader applies the WIM), and this function only runs from
+  `run_copy`.
+- Gates, each returning `Ok(())` after one line without writing: unknown
+  build or build `< 26000` (info, names build and floor); root `setup.exe`
+  absent / not a regular file (info); `WindowsArch::X86` (warn with upstream's
+  "unsupported image arch" wording). `setup.dll` already present is the
+  idempotence gate (info, "already applied") — checked before the rename so a
+  second run cannot layer the wrapper over the original.
+- Write order: `setup.exe` → `setup.dll` first, then the pinned
+  `Resource::SetupWrapperX64`/`SetupWrapperArm64` bytes to
+  `.furus-setup-wrapper-<pid>` and a `rename` over `setup.exe`; `apply_with`
+  refuses a payload whose `resource()` is not the arch's own. Tests assert
+  the written bytes' SHA-256 against `Resource::sha256()` for both arches.
+- `sources/appraiserres.dll` → `sources/appraiserres.bak` (replacing an
+  existing `.bak`) plus a 0-byte placeholder; an already-empty DLL is the
+  applied state and is left alone. Runs last, so a skipped-out media is never
+  touched. An absent DLL is reported and skipped (narrower than upstream's
+  unconditional placeholder; documented in the module header).
+- Symlinked paths: `find_case_insensitive`/`refuse_symlink_chain` refuse with
+  `InvalidInput` and never follow — covered by `symlinked_setup_exe…` and
+  `symlinked_appraiserres_dll…`.
+- Build source: `report::windows_build_at_path(root)` — a new `WimFile::Path`
+  variant over the existing `read_wim`/`first_version` parse, resolving
+  `INSTALL_WIM_PATHS` → `_ESD_` → `_SWM_` case-insensitively and skipping a
+  symlinked candidate; `None` (not an error) when no payload or no
+  `<WINDOWS><VERSION>` resolves. Chosen over a plan field because the
+  write-time `ImageRef` has no build and adding one would bump `PLAN_VERSION`.
+- Tests: 9 in `setup_wrapper.rs` (26100 x64 happy path with digests and
+  messages, 19041 skip, unknown build, missing root `setup.exe`, idempotent
+  `setup.dll`, ARM64, x86 warn, two symlink refusals), 4 in `report.rs`
+  (wim/esd/swm read, wim-over-esd-over-swm preference, no payload/no version,
+  symlinked payload skipped).
+- `md5sum.txt` / `md5sum_totalbytes` integration from the note above is **not**
+  in this slice: it belongs to the runtime-validation slice (5), which owns
+  the modified-set bookkeeping.
+
+### Gate tails
+
+Run on this tree (all exit 0):
+
+```
+cargo fmt --all -- --check
+  → clean
+cargo clippy --workspace --all-targets -- -D warnings
+  → Finished `dev` profile, no warnings
+cargo test --workspace
+  → furus-core 1478 passed / 0 failed / 6 ignored; furus-cli 11 + 71;
+    furus-gui 127 + 27 + 1 + 7; every other suite ok (this run)
+cargo xtask assets --check
+  → assets: 86 entries, 86 files verified
+cargo xtask contract --check
+  → contract: all identifiers match the single source of truth
+```
+
+### Accepted gap
+
+No real Windows 11 24H2 ISO (or a real mounted NTFS install tree) was
+exercised: the gates, the rename-then-write order, the byte-level wrapper
+digest and the `appraiserres` swap are proven against synthetic trees built
+from the `wim_file` fixture and real pinned payload bytes. First end-to-end
+confirmation needs a physical 24H2 stick; the write path is unchanged from
+parts a and b otherwise.

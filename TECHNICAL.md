@@ -4215,3 +4215,74 @@ with an injected `TZ`, because `set_var` is unavailable), and headless
 GUI tests for the form. Host resolution is covered through the pure
 resolver plus that spawned binary; the remaining gap is that no test
 mounts a real `tzdata`-less system.
+
+### slice 3/9 part c: setup wrapper
+
+The third Rufus 4.16 customization effect is media-side data placement, not
+answer-file content: when the TPM/Secure-Boot/RAM bypass is on,
+`crates/furus-core/src/windows/setup_wrapper.rs` replaces the media's root
+`setup.exe` with an embedded wrapper and neutralises
+`sources/appraiserres.dll`, so an in-place upgrade started from the stick skips
+the Windows 11 24H2 hardware checks. It is called from
+`apply_windows_customization` (the same place as the answer file and the `_EX`
+loader swap) only when `WindowsCustomization::bypass_tpm_secure_boot_ram` is
+set.
+
+**Three gates.** Standard Install is structural, not a runtime check: a
+Windows To Go plan is planned as `BootloaderOpt::Windows`, which carries *no*
+`Step::Write` (the bootloader applies the WIM itself), so
+`apply_windows_customization` — reachable only from `run_copy` — never runs
+there, matching upstream, which never applies the wrapper on the To Go path.
+The remaining two gates run inside `setup_wrapper::apply_with`, in upstream's
+order, and each returns `Ok(())` after one info/warn line without writing
+anything:
+
+1. The build of the applied tree (see below) is unknown or below **26000**
+   (Windows 11 24H2). Upstream swaps `appraiserres.dll` unconditionally in the
+   bypass path; the checks the wrapper defeats only exist from 26000 on, so
+   below the floor there is nothing to bypass and no write is made.
+2. The root `setup.exe` is absent (or not a regular file). Rufus reads the root
+   file only, so an ISO keeping its installer under `sources/` gets no wrapper.
+3. `WindowsArch::X86` — the image arch detected from the EFI loader, not a PE
+   sniff of `setup.exe` — warns with upstream's wording and adds nothing.
+
+`find_case_insensitive` and `refuse_symlink_chain` guard every path: a
+symlinked component (leaf included) refuses with `InvalidInput` instead of
+being followed, so a crafted image cannot redirect the rename or the write. A
+`setup.dll` beside `setup.exe` (checked with `symlink_metadata`, so a symlink
+counts as present and is never followed) means a previous run already renamed
+the original: the flow reports "already applied" and returns, which is what
+makes a second run idempotent — renaming again would layer the wrapper over
+itself or lose the original.
+
+**Why the build comes from the applied tree.** The write-time `ImageRef`
+carries no Windows build, and adding one would bump `PLAN_VERSION` (still 6)
+for data the applied tree already holds. `report::windows_build_at_path(root)`
+is therefore the write-time counterpart of `classify_windows`' payload scan:
+it resolves `INSTALL_WIM_PATHS` → `INSTALL_ESD_PATHS` → `INSTALL_SWM_PATHS`
+(plain WIM first, then ESD, then the SWM set's first part) case-insensitively
+under the mounted root, skips a symlinked candidate, and reuses the existing
+`read_wim`/`first_version` parse through a new `WimFile::Path` variant — no
+second WIM parser. An unknown build (no payload, or no `<WINDOWS><VERSION>`)
+yields `None`, not an error, and the gate skips.
+
+**Write order.** The original `setup.exe` is renamed to `setup.dll` *first*
+(the reverse order would strand the original bytes with nowhere to go), then
+the wrapper is written to a sibling temp name
+(`.furus-setup-wrapper-<pid>`) and renamed over `setup.exe`. `rename` replaces
+the directory entry and never follows a symlink at the destination, so the
+write cannot be tricked into writing through a link. The payload is the pinned
+`Resource::SetupWrapperX64` (503) or `Resource::SetupWrapperArm64` (504),
+loaded through `furus_core::boot` (size and SHA-256 verified at load, never
+raw bytes from the image); `apply_with` additionally refuses a payload whose
+`resource()` is not the arch's own. Both the x64 and ARM64 tests assert the
+written bytes' SHA-256 against `Resource::sha256()`.
+
+**`appraiserres`.** `sources/appraiserres.dll` is renamed to
+`appraiserres.bak` (an existing `.bak` is replaced, as upstream's
+`MOVEFILE_REPLACE_EXISTING` does) and an empty `appraiserres.dll` placeholder
+is created so setup does not extract its own. It runs last, only once the
+wrapper path proceeded. An already-empty DLL is the applied state and is left
+alone (renaming a 0-byte file over `.bak` would destroy the real DLL); an
+absent DLL is reported and skipped rather than created, a documented
+narrowing of upstream's unconditional placeholder.

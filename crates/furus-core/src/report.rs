@@ -36,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde::Deserialize;
@@ -48,6 +49,7 @@ use crate::iso::BootCatalog;
 use crate::iso::IsoReader;
 use crate::udf::UdfReader;
 use crate::wim;
+use crate::windows::safe_paths::find_case_insensitive;
 
 /// Cap on indexed entries: past this the index stops growing and the
 /// report records [`truncated`](ImageReport::truncated) instead of
@@ -696,6 +698,19 @@ enum WimFile<'a> {
         entry: crate::udf::Entry,
         len: u64,
     },
+    /// A plain host file: the applied media tree's install payload,
+    /// opened by [`windows_build_at_path`]. The length is captured at
+    /// construction so [`len`](Self::len) stays infallible by contract
+    /// (the metadata read happens once, before any parse), and the
+    /// path rides along so a read refusal names its file. Reads use
+    /// `std::os::unix::fs::FileExt::read_at` (safe `pread`): the offset
+    /// travels with each call, the cursor never moves, and a partial
+    /// read is retried by the shared loop below.
+    Path {
+        file: std::fs::File,
+        len: u64,
+        path: PathBuf,
+    },
 }
 
 impl WimFile<'_> {
@@ -704,6 +719,7 @@ impl WimFile<'_> {
         match self {
             Self::Iso { file, .. } => u64::from(file.len()),
             Self::Udf { len, .. } => *len,
+            Self::Path { len, .. } => *len,
         }
     }
 
@@ -728,6 +744,11 @@ impl WimFile<'_> {
             let got = match self {
                 Self::Iso { reader, file } => reader.read_open_at(file, at, dest)?,
                 Self::Udf { reader, entry, .. } => reader.read_file_at(entry, at, dest)?,
+                Self::Path { file, path, .. } => {
+                    use std::os::unix::fs::FileExt as _;
+                    file.read_at(dest, at)
+                        .map_err(|error| CoreError::io(path, error))?
+                }
             };
             if got == 0 {
                 return Err(CoreError::invalid(format!(
@@ -966,6 +987,69 @@ struct WindowsInfo {
 /// The first `<WINDOWS><VERSION>` in `xml`, if any image carries one.
 fn first_version(xml: &wim::WimXml) -> Option<wim::WimVersion> {
     xml.images.iter().find_map(|image| image.version)
+}
+
+/// The Windows build of the install payload found in an applied media
+/// tree rooted at `root`, if any: `None` when no payload resolves or
+/// none of them carries a `<WINDOWS><VERSION>` block.
+///
+/// This is the write-time counterpart of [`classify_windows`]' payload
+/// scan, driven over plain files instead of image volumes so the setup
+/// wrapper's 26000 gate (Rufus 4.16 slice 3 part c) can consult the
+/// same parse the classification does. The write-time `ImageRef`
+/// carries no Windows build, and adding one would touch `PLAN_VERSION`
+/// for data the applied tree already holds — hence this path-based
+/// reader instead of a plan field.
+///
+/// Candidates come from [`INSTALL_WIM_PATHS`], [`INSTALL_ESD_PATHS`]
+/// and [`INSTALL_SWM_PATHS`] in that order (plain WIM, then solid ESD,
+/// then the SWM set's first part — its header and XML live in the
+/// first part), so the gate and the classification always agree on
+/// where the payload lives. Each candidate is resolved
+/// case-insensitively under `root` with the shared path guard; a
+/// symlinked component skips that candidate (never followed), every
+/// other resolution or I/O error propagates. The first payload whose
+/// XML yields a version wins, exactly like [`first_version`] within a
+/// payload.
+pub(crate) fn windows_build_at_path(root: &Path) -> Result<Option<u32>> {
+    for marker in INSTALL_WIM_PATHS
+        .iter()
+        .chain(INSTALL_ESD_PATHS)
+        .chain(INSTALL_SWM_PATHS)
+    {
+        // The markers are ISO-style (`/sources/install.wim`); the
+        // applied tree resolves them relative to its own root.
+        let resolved = match find_case_insensitive(root, marker.trim_start_matches('/')) {
+            Ok(path) => path,
+            // A symlinked component refuses with InvalidInput; the
+            // candidate is skipped, never followed, like the report's
+            // own walk treats links it must not open.
+            Err(CoreError::InvalidInput { .. }) => continue,
+            Err(error) => return Err(error),
+        };
+        let meta = match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(CoreError::io(&resolved, error)),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let file =
+            std::fs::File::open(&resolved).map_err(|error| CoreError::io(&resolved, error))?;
+        let xml = match read_wim(&WimFile::Path {
+            file,
+            len: meta.len(),
+            path: resolved,
+        })? {
+            Some(xml) => xml,
+            None => continue,
+        };
+        if let Some(build) = first_version(&xml).map(|version| version.build) {
+            return Ok(Some(build));
+        }
+    }
+    Ok(None)
 }
 
 /// Classify Windows from the tree index and the two WIM payloads.
@@ -2008,6 +2092,113 @@ mod tests {
     use crate::iso::SECTOR_BYTES;
     use crate::iso::record::FLAG_DIRECTORY;
     use crate::test_support::*;
+
+    /// A minimal install-payload XML naming `build`, for the
+    /// [`windows_build_at_path`] fixtures below.
+    fn build_xml(build: u32) -> String {
+        format!(
+            "<WIM><TOTALBYTES>1</TOTALBYTES><IMAGE INDEX=\"1\"><NAME>Windows 11 Pro</NAME>\
+             <WINDOWS><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>{build}</BUILD>\
+             <REVISION>1</REVISION></VERSION></WINDOWS></IMAGE></WIM>"
+        )
+    }
+
+    #[test]
+    fn windows_build_at_path_reads_wim_esd_and_swm_payloads() {
+        for (name, xml) in [
+            ("sources/install.wim", build_xml(26100)),
+            ("sources/install.esd", build_xml(26100)),
+            ("sources/install.swm", build_xml(26100)),
+        ] {
+            let scratch = tempfile::tempdir().expect("scratch fits");
+            let root = scratch.path();
+            std::fs::create_dir_all(root.join("sources")).expect("sources creates");
+            std::fs::write(root.join(name), wim_file(&xml)).expect("the payload writes");
+            assert_eq!(
+                windows_build_at_path(root).expect("the payload reads"),
+                Some(26100),
+                "{name} carries the build"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_build_at_path_prefers_the_wim_over_esd_and_swm() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("sources")).expect("sources creates");
+        std::fs::write(
+            root.join("sources/install.esd"),
+            wim_file(&build_xml(26100)),
+        )
+        .expect("the esd writes");
+        std::fs::write(
+            root.join("sources/install.swm"),
+            wim_file(&build_xml(26100)),
+        )
+        .expect("the swm writes");
+        std::fs::write(
+            root.join("sources/install.wim"),
+            wim_file(&build_xml(19041)),
+        )
+        .expect("the wim writes");
+        assert_eq!(
+            windows_build_at_path(root).expect("the payload reads"),
+            Some(19041),
+            "the plain WIM wins over the ESD and the SWM first part"
+        );
+    }
+
+    #[test]
+    fn windows_build_at_path_yields_none_without_a_payload_or_version() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let root = scratch.path();
+        assert_eq!(
+            windows_build_at_path(root).expect("an empty tree reads"),
+            None,
+            "no payload, no build"
+        );
+        // A payload whose XML carries no WINDOWS/VERSION block yields
+        // None too.
+        std::fs::create_dir_all(root.join("sources")).expect("sources creates");
+        std::fs::write(
+            root.join("sources/install.wim"),
+            wim_file("<WIM><TOTALBYTES>1</TOTALBYTES></WIM>"),
+        )
+        .expect("the payload writes");
+        assert_eq!(
+            windows_build_at_path(root).expect("the payload reads"),
+            None,
+            "no VERSION block, no build"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_build_at_path_skips_a_symlinked_payload() {
+        let scratch = tempfile::tempdir().expect("scratch fits");
+        let root = scratch.path();
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside creates");
+        std::fs::write(outside.join("install.wim"), wim_file(&build_xml(26100)))
+            .expect("the payload writes");
+        std::fs::create_dir_all(root.join("sources")).expect("sources creates");
+        std::os::unix::fs::symlink(
+            outside.join("install.wim"),
+            root.join("sources/install.wim"),
+        )
+        .expect("the link creates");
+        assert_eq!(
+            windows_build_at_path(root).expect("the tree reads"),
+            None,
+            "a symlinked payload is skipped, never followed"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("install.wim")).expect("the target still reads"),
+            wim_file(&build_xml(26100)),
+            "nothing outside the tree changed"
+        );
+    }
 
     #[test]
     fn iso_volume_reports_kind_and_labels() {

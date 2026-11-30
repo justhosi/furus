@@ -44,6 +44,8 @@ pub(crate) mod regf;
 pub(crate) mod safe_paths;
 /// Private scratch directories for host-side WIM materialisation.
 pub(crate) mod scratch;
+/// The in-place-upgrade setup.exe wrapper and appraiserres swap.
+pub(crate) mod setup_wrapper;
 pub mod split;
 /// Windows To Go tweaks: offline SAN policy and disabled recovery, host-side.
 pub mod to_go;

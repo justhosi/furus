@@ -56,6 +56,7 @@ use crate::windows::safe_paths::find_case_insensitive;
 use crate::windows::safe_paths::refuse_symlink_chain;
 use crate::windows::safe_paths::symlink_in_chain;
 use crate::windows::scratch::ScratchDir;
+use crate::windows::setup_wrapper;
 use crate::windows::wue;
 use crate::windows::wue::TargetMode;
 
@@ -1301,11 +1302,14 @@ fn run_copy_mounted_with(
 /// Apply the plan's Windows User Experience choices to the copied
 /// media, while its data partition is still mounted at `root`.
 ///
-/// Two independent effects: an answer file when the generator has
-/// something to say, and the optional 2023-signed `_EX` loader swap.
-/// `None` was handled by the caller, and a cfg that renders no XML
-/// writes no file — a plan that only asks for CA-2023 bootloaders
-/// changes exactly one file, the fallback loader.
+/// Three independent effects: an answer file when the generator has
+/// something to say, the optional 2023-signed `_EX` loader swap, and —
+/// when the TPM/Secure-Boot/RAM bypass is on — the in-place-upgrade
+/// `setup.exe` wrapper plus the `appraiserres.dll` swap
+/// ([`setup_wrapper`], Standard Install only; upstream never applies
+/// it to Windows To Go). `None` was handled by the caller, and a cfg
+/// that renders no XML writes no file — a plan that only asks for
+/// CA-2023 bootloaders changes exactly one file, the fallback loader.
 fn apply_windows_customization(
     ctx: &mut RunContext<'_>,
     root: &Path,
@@ -1333,6 +1337,9 @@ fn apply_windows_customization(
     }
     if cfg.use_ca_2023_bootloaders {
         replace_with_ex_loader(ctx, root, arch)?;
+    }
+    if cfg.bypass_tpm_secure_boot_ram {
+        setup_wrapper::apply(ctx.reporter, root, arch)?;
     }
     Ok(())
 }
