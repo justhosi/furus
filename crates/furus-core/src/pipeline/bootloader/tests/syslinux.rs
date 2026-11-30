@@ -346,3 +346,68 @@ fn installed_image_is_fsck_clean() {
         output.status
     );
 }
+
+#[test]
+fn preplaced_stage_refuses_but_the_skipped_copys_volume_installs_exactly_once() {
+    // The copy-skip contract the Syslinux install relies on (S40
+    // slice 6 part c), proven on the install side. The copy layer
+    // cannot reach this step on the pipeline harness (the test mount
+    // is a plain host directory, not a FAT32 volume), so the two
+    // halves live at their own layers: `copy skips …` absence is
+    // proven in `pipeline::write`'s tests, the write side here.
+    //
+    // (a) What the un-skipped copy would leave: the image's own
+    // `/ldlinux.sys` on the volume. The install refuses naming it —
+    // the bundled stage is a core patched over the target volume's
+    // sector list, so a pre-placed one is never trusted and never
+    // overwritten.
+    let source = syslinux_604_tree();
+    let core = asset_loader(Resource::Syslinux604Core)
+        .expect("the bundled core loads")
+        .bytes()
+        .to_vec();
+    let (_backing, mut fat) = formatted();
+    fat.create_file("/ldlinux.sys", core.len() as u64)
+        .expect("the stale copy lands first");
+    fat.write_at("/ldlinux.sys", 0, b"stale-source-stage")
+        .expect("the stale copy writes");
+    let error = tree_install(&source, &mut fat, &BootloaderMode::Syslinux)
+        .expect_err("a pre-placed stage refuses");
+    let text = error.to_string();
+    assert!(text.contains("ldlinux.sys"), "names the file: {text}");
+    assert!(text.is_ascii(), "stays ASCII: {text}");
+    // (b) What the skipped copy leaves: a volume without the stage.
+    // The install writes the bundled stage exactly once — the length
+    // and the default ADV tail pin the bundled payload's bytes here
+    // (the core is patched over this volume's sector list before it
+    // lands, so a raw byte comparison against the resource is not the
+    // installed bytes; the jump/OEM/patch-area pins live in the
+    // `install.rs` and `syslinux_604…` tests).
+    let (backing, mut fat) = formatted();
+    tree_install(&source, &mut fat, &BootloaderMode::Syslinux).expect("the clean install runs");
+    let listed = fat.list_dir("/").expect("the root lists");
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|entry| entry.short_name == "LDLINUX.SYS")
+            .count(),
+        1,
+        "exactly one stage file: {:?}",
+        listed
+            .iter()
+            .map(|entry| entry.short_name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let stage = fat.read_file("/ldlinux.sys").expect("the stage reads back");
+    assert_eq!(
+        stage.len(),
+        core.len() + 1024,
+        "the stage is the bundled core plus the 1024-byte adv tail"
+    );
+    assert_eq!(
+        &stage[core.len()..],
+        boot_syslinux::patch::default_adv(),
+        "the tail is exactly the default adv"
+    );
+    let _ = backing;
+}

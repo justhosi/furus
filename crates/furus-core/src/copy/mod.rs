@@ -39,10 +39,18 @@
 //!   obsolete bootloader payloads per regular file before its bytes
 //!   move — sizing counts the payload, the copy warns `Will replace
 //!   obsolete '<path>'` once and keeps the source mode when the
-//!   payload carries none. The payloads live in
-//!   [`Obsolete`](crate::boot::syslinux::Obsolete); [`NoReplacements`]
-//!   is the declining default. Wiring a table into `WriteMode::Copy`
-//!   remains a later slice.
+//!   payload carries none — or drops the file entirely with
+//!   [`Replacement::Skip`] (one `copy skips …` warning, nothing
+//!   written). The decisions live in
+//!   [`Obsolete`](crate::boot::syslinux::Obsolete) (module bytes) and
+//!   [`StageSkip`](crate::boot::syslinux::StageSkip) (the loader
+//!   stage the Syslinux install writes from the bundled payloads);
+//!   [`NoReplacements`]
+//!   is the declining default. The pipeline wires the stage skip into
+//!   `WriteMode::Copy` when the plan's bootloader step selects
+//!   Syslinux (see `pipeline::write`); the obsolete-module table has
+//!   no byte source in the pipeline yet, so it stays unwired there
+//!   (the same declared gap the bootloader step's header records).
 //! * Persistence (this slice pins it): `/persistence.conf` and
 //!   `/live-persistence.conf` are ordinary files to the copier and
 //!   land like any other entry at their root paths. The ext4
@@ -168,25 +176,70 @@ impl<'a> std::fmt::Debug for CopyOptions<'a> {
     }
 }
 
-/// A replacement payload for one source file: the bytes to write
-/// under the destination name instead of the source data, with an
-/// optional mode (the source entry's mode wins when this is `None`).
-/// The obsolete-module payloads live in `crate::boot`; this struct is
-/// only the seam they arrive through (see [`Replacer`]).
+/// A replacement decision for one source file: either the bytes to
+/// write under the destination name instead of the source data (with
+/// an optional mode — the source entry's mode wins when it is `None`)
+/// or a skip that drops the file from the copy entirely. The
+/// obsolete-module payloads live in `crate::boot`; this enum is only
+/// the seam they arrive through (see [`Replacer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Replacement {
-    /// The bytes to write.
-    pub bytes: Vec<u8>,
-    /// The mode to apply (`None` keeps the source entry's mode).
-    pub mode: Option<u32>,
+pub enum Replacement {
+    /// Write these bytes instead of the source data.
+    Payload {
+        /// The bytes to write.
+        bytes: Vec<u8>,
+        /// The mode to apply (`None` keeps the source entry's mode).
+        mode: Option<u32>,
+    },
+    /// Write nothing: the entry is dropped from the copy, as if the
+    /// source never shipped it. The Syslinux install uses this for
+    /// the loader stage file the installer lays down from the bundled
+    /// payloads afterwards (see
+    /// [`StageSkip`](crate::boot::syslinux::StageSkip)) — a file the
+    /// installer writes whole must never be pre-placed, and a
+    /// payload substitution cannot express it (the installer's stage
+    /// is a patched core the copy layer cannot compute).
+    Skip,
+}
+
+impl Replacement {
+    /// The [`Replacement::Payload`] form: `bytes` plus optional mode.
+    #[must_use]
+    pub fn payload(bytes: Vec<u8>, mode: Option<u32>) -> Self {
+        Self::Payload { bytes, mode }
+    }
+
+    /// The bytes of the [`Replacement::Payload`] form; empty for
+    /// [`Replacement::Skip`] (whose size is genuinely zero — the
+    /// sizing pass counts it as nothing).
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Payload { bytes, .. } => bytes,
+            Self::Skip => &[],
+        }
+    }
+
+    /// The mode of the [`Replacement::Payload`] form; `None` for
+    /// [`Replacement::Skip`] (a skipped entry lands nowhere, so no
+    /// mode applies).
+    #[must_use]
+    pub fn mode(&self) -> Option<u32> {
+        match self {
+            Self::Payload { mode, .. } => *mode,
+            Self::Skip => None,
+        }
+    }
 }
 
 /// The seam for obsolete-bootloader replacement (PLAN S18: `Will
 /// replace obsolete '%s'`): given a regular file's parent directory
 /// (`source_path`, `/`-joined source name bytes relative to the
 /// source root — empty at the root) and its source file name,
-/// return the payload to write instead of the source data, or `None`
-/// to copy the file verbatim. Consulted once per file, in the sizing
+/// return what to do with the file — [`Replacement::Payload`] writes
+/// those bytes instead of the source data, [`Replacement::Skip`]
+/// drops the file from the copy, and `None` copies it verbatim.
+/// Consulted once per file, in the sizing
 /// pass; the copy reuses the collected answers. Never consulted for
 /// directories or symlinks — not even dereferenced ones, which read
 /// their target's source bytes — and never for anything but a direct
@@ -283,8 +336,10 @@ fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<()> {
 /// Regular files pass the [`Replacer`] first: a payload lands under
 /// the destination name instead of the source data, warns `Will
 /// replace obsolete '<path>'` once (the source path, display form),
-/// and keeps the source entry's mode when the payload carries none.
-/// The hook never runs for directories or symlinks.
+/// and keeps the source entry's mode when the payload carries none; a
+/// [`Replacement::Skip`] drops the entry entirely — nothing is
+/// written, nothing is counted, and one `copy skips '<path>': …`
+/// warning names it. The hook never runs for directories or symlinks.
 ///
 /// Order of checks: the destination must exist as a directory, then
 /// the tree's declared total is summed (a second traversal — sources
@@ -894,7 +949,7 @@ fn rewrite_link_target(maps: &NameMaps, base: &[Vec<u8>], target: &[u8]) -> Vec<
 /// same names the copy pass assigns — including collision suffixes.
 type NameMaps = BTreeMap<Vec<Vec<u8>>, BTreeMap<Vec<u8>, Vec<u8>>>;
 
-/// Replacement payloads keyed by directory path plus file name: the
+/// Replacement decisions keyed by directory path plus file name: the
 /// sizing pass consults the [`Replacer`] once per file and hands the
 /// answers to the copy, which reuses them instead of asking again —
 /// so a replacer that would answer differently on a second call
@@ -910,7 +965,7 @@ struct Sizing {
     total: u64,
     /// Source-to-stored name maps, one per directory.
     maps: NameMaps,
-    /// Replacement payloads, keyed by directory path plus file name.
+    /// Replacement decisions, keyed by directory path plus file name.
     replacements: ReplacementMap,
 }
 
@@ -998,7 +1053,7 @@ struct Copier<'a> {
     /// by the sizing pass: recreated links rewrite through them so a
     /// link to a collision-renamed file points at the renamed file.
     maps: NameMaps,
-    /// Replacement payloads for the whole tree, collected up front
+    /// Replacement decisions for the whole tree, collected up front
     /// by the sizing pass: the copy reuses them instead of consulting
     /// the [`Replacer`] again, so the free-space check cannot lie.
     replacements: ReplacementMap,
@@ -1323,45 +1378,72 @@ impl Copier<'_> {
                     Some((_, parent)) => parent,
                     None => &[],
                 };
-                // The payload clones out of the map: peak memory is
-                // the map plus one payload (the obsolete payloads
-                // are small), and borrowing it would need splitting
-                // `self` around the streaming calls below.
+                // The child's decision clones out of the map: peak
+                // memory is the map plus one payload (the obsolete
+                // payloads are small), and borrowing it would need
+                // splitting `self` around the streaming calls below.
                 let replacement = self
                     .replacements
                     .get(parent)
                     .and_then(|dir| dir.get(&child.name))
                     .cloned();
-                if let Some(payload) = replacement {
-                    let size = payload.bytes.len() as u64;
-                    let mut file = self.dest.replace_file(abs)?;
-                    self.stream_slice(abs, rel, &payload.bytes, &mut file)?;
-                    self.summary.files = self.summary.files.checked_add(1).ok_or_else(|| {
-                        CoreError::invalid("copy file count overflows the counter".to_string())
-                    })?;
-                    self.summary.bytes = self.summary.bytes.checked_add(size).ok_or_else(|| {
-                        CoreError::invalid("copy byte count overflows the counter".to_string())
-                    })?;
-                    self.progress
-                        .warn(&format!("Will replace obsolete '{}'", display_path(rel),));
-                    // The payload's own mode wins; without one the
-                    // source entry's mode still lands (with its
-                    // stamps), best-effort like every metadata write.
-                    let mut effective = child.clone();
-                    if payload.mode.is_some() {
-                        effective.mode = payload.mode;
-                    }
-                    if let Err(error) = self.dest.apply_metadata(abs, &effective) {
+                match replacement {
+                    // A skip drops the entry entirely: nothing is
+                    // written, nothing is counted, and one warning
+                    // names the source path — as if the source never
+                    // shipped the file (the Syslinux install writes
+                    // the loader stage itself; see
+                    // `crate::boot::syslinux::StageSkip`).
+                    Some(Replacement::Skip) => {
                         self.progress.warn(&format!(
-                            "copy cannot apply metadata to '{}': {error}; continuing",
-                            abs.display(),
+                            "copy skips '{}': the Syslinux install writes the loader stage itself",
+                            display_path(rel),
                         ));
+                        rel.pop().ok_or_else(|| {
+                            CoreError::invalid("copy path stack underflows its push".to_string())
+                        })?;
+                        abs.pop();
+                        continue;
                     }
-                    rel.pop().ok_or_else(|| {
-                        CoreError::invalid("copy path stack underflows its push".to_string())
-                    })?;
-                    abs.pop();
-                    continue;
+                    Some(payload) => {
+                        let bytes = payload.bytes().to_vec();
+                        let size = bytes.len() as u64;
+                        let mut file = self.dest.replace_file(abs)?;
+                        self.stream_slice(abs, rel, &bytes, &mut file)?;
+                        self.summary.files =
+                            self.summary.files.checked_add(1).ok_or_else(|| {
+                                CoreError::invalid(
+                                    "copy file count overflows the counter".to_string(),
+                                )
+                            })?;
+                        self.summary.bytes =
+                            self.summary.bytes.checked_add(size).ok_or_else(|| {
+                                CoreError::invalid(
+                                    "copy byte count overflows the counter".to_string(),
+                                )
+                            })?;
+                        self.progress
+                            .warn(&format!("Will replace obsolete '{}'", display_path(rel),));
+                        // The payload's own mode wins; without one the
+                        // source entry's mode still lands (with its
+                        // stamps), best-effort like every metadata write.
+                        let mut effective = child.clone();
+                        if let Some(mode) = payload.mode() {
+                            effective.mode = Some(mode);
+                        }
+                        if let Err(error) = self.dest.apply_metadata(abs, &effective) {
+                            self.progress.warn(&format!(
+                                "copy cannot apply metadata to '{}': {error}; continuing",
+                                abs.display(),
+                            ));
+                        }
+                        rel.pop().ok_or_else(|| {
+                            CoreError::invalid("copy path stack underflows its push".to_string())
+                        })?;
+                        abs.pop();
+                        continue;
+                    }
+                    None => {}
                 }
                 let mut file = self.dest.replace_file(abs)?;
                 self.stream_from(abs, rel, child.size, &mut file)?;
@@ -1500,7 +1582,7 @@ fn cleanup_partial(progress: &mut dyn Progress, abs: &Path, written: u64, error:
 /// rewrite through. A second traversal is deliberate (see [`walk`]);
 /// it enforces the same depth bound and name rules as the copy pass,
 /// so both passes agree on which trees are copyable and which names
-/// they store under. Replacement payloads (see [`Replacer`]) count
+/// they store under. Replacement decisions (see [`Replacer`]) count
 /// by their own length here — the same consultation the copy pass
 /// runs, so the free-space check measures what will actually land.
 fn total_bytes(
@@ -1584,14 +1666,14 @@ fn total_bytes(
                 })?;
             } else {
                 // Regular files count their replacement's length when
-                // the replacer claims them — the payload is stored
+                // the replacer claims them — the decision is stored
                 // for the copy pass to reuse, so the check measures
-                // what will actually land.
+                // what will actually land (a skip counts nothing).
                 let dir_path = replacer_dir_path(dir);
                 let size =
                     match replacer.and_then(|known| known.replacement(&dir_path, &child.name)) {
                         Some(replacement) => {
-                            let size = replacement.bytes.len() as u64;
+                            let size = replacement.bytes().len() as u64;
                             replacements
                                 .entry(dir.clone())
                                 .or_default()
@@ -3410,10 +3492,7 @@ mod tests {
     impl super::Replacer for SwapOne {
         fn replacement(&self, source_path: &[u8], name: &[u8]) -> Option<super::Replacement> {
             if source_path.is_empty() && name == b"OLD.BIN" {
-                Some(super::Replacement {
-                    bytes: self.bytes.clone(),
-                    mode: self.mode,
-                })
+                Some(super::Replacement::payload(self.bytes.clone(), self.mode))
             } else {
                 None
             }
@@ -3433,15 +3512,9 @@ mod tests {
             let mut calls = self.calls.borrow_mut();
             *calls = calls.saturating_add(1);
             if *calls == 1 {
-                Some(super::Replacement {
-                    bytes: vec![7u8; 64],
-                    mode: None,
-                })
+                Some(super::Replacement::payload(vec![7u8; 64], None))
             } else {
-                Some(super::Replacement {
-                    bytes: vec![9u8; 1],
-                    mode: None,
-                })
+                Some(super::Replacement::payload(vec![9u8; 1], None))
             }
         }
     }
@@ -3700,10 +3773,7 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((source_path.to_vec(), name.to_vec()));
-            Some(super::Replacement {
-                bytes: b"R".to_vec(),
-                mode: None,
-            })
+            Some(super::Replacement::payload(b"R".to_vec(), None))
         }
     }
 
@@ -4201,10 +4271,7 @@ mod tests {
         impl Replacer for SwapOld {
             fn replacement(&self, _source_path: &[u8], name: &[u8]) -> Option<Replacement> {
                 if name == b"OLD.BIN" {
-                    Some(Replacement {
-                        bytes: self.bytes.clone(),
-                        mode: None,
-                    })
+                    Some(Replacement::payload(self.bytes.clone(), None))
                 } else {
                     None
                 }

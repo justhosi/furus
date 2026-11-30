@@ -376,6 +376,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -422,6 +423,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -459,6 +461,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,

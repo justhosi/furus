@@ -4773,3 +4773,96 @@ ends that turn it on:
   in `main_tests.rs`, reusing the `analyzed_state_with_label` helper).
 
 
+### slice 6/9 part c: Syslinux replacer
+
+The copy step now wires a real `Replacer`
+(`crates/furus-core/src/copy/mod.rs`) for the one Syslinux file the
+installer writes whole from the bundled payloads. Investigation
+first: the
+Syslinux install (`boot::syslinux::install`) lays the family's
+embedded VBR and core, patched over the target volume's own sector
+list, as `/ldlinux.sys` — and **refuses when the volume already
+carries one** (`install_payloads`' present-`LDLINUX.SYS` check). The
+companions (`ldlinux.c32`, `menu.c32`, `vesamenu.c32`,
+`libutil.c32`) are **copied from the image tree, not bundled**
+(`install_companions` reads them from the located payload
+directory), and no `.c32` bytes exist in `assets/` — so the
+obsolete-module table (`Obsolete`) still has no byte source in the
+pipeline and **remains a declared gap** (same as the bootloader
+step's header records; the earlier "wires both" note in the copy
+module doc was wrong and is corrected here).
+
+- **What is wired** — the `Replacement` seam gained a `Skip` variant
+  (a decision, not only a payload): the sizing pass consults the
+  replacer once per file as before, a `Skip` costs zero bytes and is
+  stored like a payload, and the copy pass drops the entry entirely
+  — nothing written, nothing counted, one
+  `copy skips '<path>': the Syslinux install writes the loader stage
+  itself` warning naming the source path. A payload decision keeps
+  the exact old behaviour (bytes substituted, mode rule unchanged,
+  one `Will replace obsolete '<path>'` warning), so a non-Syslinux
+  plan's media is byte-identical to before.
+- **[`StageSkip`](boot/syslinux/stage.rs)** — the skip policy: it
+  answers `Skip` for a file named `ldlinux.sys`, ASCII
+  case-insensitively, **in any directory** (name-only matching, like
+  the obsolete-module policy: the installer lays the stage at the
+  volume root whatever directory the payload sits in, so a stale
+  stage anywhere is either the install blocker or a stray
+  mixed-version artifact). It takes no bytes and no logger — the
+  walk logs the skip itself.
+- **Pipeline wiring** — `RunContext` gained `bootloader:
+  Option<BootloaderMode>` (filled in `pipeline::run` from the plan's
+  `Step::Bootloader`; `None` elsewhere), the same
+  ride-the-context-not-the-signatures pattern as
+  `runtime_validation`/`extended_label`/`label`.
+  `run_copy_mounted_with` builds the replacer from it: explicit
+  `Syslinux` skips unconditionally (the plan names Syslinux, so a
+  Syslinux stage is never wanted from the image); **`Auto` gates on
+  the same `boot_syslinux::locate` probe the bootloader step runs
+  first** — a tree whose Auto lands on Syslinux skips, a tree that
+  falls through to GRUB2/GRUB4DOS copies verbatim, and a listing I/O
+  error in the probe fails the copy (releasing the mount through
+  `release_after_failure`) instead of silently copying a tree the
+  bootloader step could not read. Every other mode replaces nothing.
+  The skip runs *before* the FAT32 `install.wim` split is charged to
+  the capacity check (the sizing pass counts the skip as zero), and
+  `replacer` is consulted on the same filtered source the walk uses.
+- **Symlink edges (accepted)** — the `Replacer` contract already
+  never consults for directories or symlinks, "not even dereferenced
+  ones": a symlink named `ldlinux.sys` is therefore **not** skipped —
+  it dereferences like any other link and lands with its target's
+  bytes (proven by a test, not accidental). Conversely, a recreated
+  symlink whose target file is skipped by the skip dangles on the
+  destination — accepted as a vanishing edge (a strictly-inside
+  symlink targeting `ldlinux.sys` under a Syslinux plan); the copy's
+  merge semantics already tolerate orphans, and FAT32 media carries
+  no symlinks anyway.
+- **Test-layer limitation (stated, not hidden)** — the pipeline copy
+  harness mounts a plain host directory, so a copy-level test cannot
+  reach the Syslinux install step and the installed `/ldlinux.sys`
+  bytes cannot be asserted on the same medium the copy walked. The
+  proof is therefore adjacent-layer: `pipeline::write`'s tests prove
+  the *absence* of `ldlinux.sys` on the copied media under a
+  Syslinux plan (and byte-identical copies under Grub2/UefiNtfs/None,
+  and the `Auto` probe gate), and
+  `pipeline/bootloader/tests/syslinux.rs` proves the *write* side on
+  a real formatted volume: a pre-placed `/ldlinux.sys` — what the
+  un-skipped copy would leave — refuses the install, while the clean
+  volume the skip produces takes the stage **exactly once**, with
+  the length and default-ADV tail pinning the bundled payload (the
+  core is *patched* over the volume's sector list before it lands,
+  so a raw byte comparison against the embedded resource is not the
+  installed bytes; the jump/OEM/patch-area pins live in the existing
+  `install.rs` and `syslinux_604…` tests).
+- **Tests** — `boot/syslinux/stage.rs` (decision matrix; walk drops
+  both stages and copies the rest with one warning each in
+  traversal order; the symlink case above);
+  `pipeline::write::tests::{syslinux_plan_skips_the_image_loader_stage,
+  non_syslinux_plan_copies_the_image_loader_stage_verbatim,
+  auto_plan_skips_the_stage_only_over_a_syslinux_tree}` (new
+  `StageSource` fixture + `run_stage_copy` driver, mirroring
+  `run_split_copy`); `pipeline/bootloader/tests/syslinux.rs::
+  preplaced_stage_refuses_but_the_skipped_copys_volume_installs_exactly_once`.
+  No `Plan`/`Options` changes; `RunContext` only.
+
+

@@ -3433,6 +3433,7 @@ fn badblocks_flush_barrier_sits_between_each_write_and_read_pass() {
         runtime_validation: false,
         extended_label: false,
         label: None,
+        bootloader: None,
         options: badblocks_options(),
     };
     super::badblocks::run(&mut ctx).expect("a clean device scans");

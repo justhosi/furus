@@ -20,19 +20,20 @@
 //! [`files`] owns the companion modules and the `syslinux.cfg`
 //! wrapper: triage, install and generation over an explicit source
 //! and volume. [`obsolete`] owns the stale-module substitution policy
-//! behind the `copy::Replacer` seam.
+//! behind the `copy::Replacer` seam, and [`stage`] the loader-stage
+//! skip the copy pipeline needs for a Syslinux plan.
 //!
 //! [`install`]: self::install
 //! [`patch`]: self::patch
 //! [`files`]: self::files
 //! [`obsolete`]: self::obsolete
-//! [`files`]: self::files
-//! [`obsolete`]: self::obsolete
+//! [`stage`]: self::stage
 
 mod files;
 mod install;
 mod obsolete;
 pub mod patch;
+mod stage;
 
 pub use files::COMPANION_REQUIRED_604;
 pub use files::COMPANIONS;
@@ -52,6 +53,7 @@ pub use obsolete::Obsolete;
 pub use patch::Patched;
 pub use patch::default_adv;
 pub use patch::syslinux_patch;
+pub use stage::StageSkip;
 
 use super::Resource;
 use crate::copy::Source;

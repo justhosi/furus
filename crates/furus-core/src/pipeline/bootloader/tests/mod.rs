@@ -336,6 +336,7 @@ fn run_context_table<'a>(
         runtime_validation: false,
         extended_label: false,
         label: None,
+        bootloader: None,
         options: crate::pipeline::RunOptions {
             verify: false,
             badblocks: false,

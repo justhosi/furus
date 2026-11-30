@@ -32,6 +32,7 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
+use furus_proto::BootloaderMode;
 use furus_proto::Filesystem;
 use furus_proto::ImageKind;
 use furus_proto::ImageRef;
@@ -40,8 +41,11 @@ use furus_proto::WriteMode;
 
 use crate::boot::Payload;
 use crate::boot::Resource;
+use crate::boot::syslinux as boot_syslinux;
+use crate::boot::syslinux::StageSkip;
 use crate::copy::CopyOptions;
 use crate::copy::Entry;
+use crate::copy::Replacer;
 use crate::copy::Source as TreeSource;
 use crate::copy::open_image_source;
 use crate::error::CoreError;
@@ -959,9 +963,11 @@ fn release_after_failure(
 /// [`refuse_unsupported_kind`], before the image file was even opened.
 ///
 /// [`CopyOptions`]: `free_bytes` is the mount's own reading (the copy
-/// refuses up front when the tree does not fit), `replacer` stays
-/// `None` (the bootloader replacement table is the next slice's
-/// work, so every file copies verbatim here), and `fat32_limit` is
+/// refuses up front when the tree does not fit), `replacer` is the
+/// Syslinux loader-stage skip when the plan's bootloader step selects
+/// Syslinux (S40 slice 6 part c — `Auto` through the same `locate`
+/// probe the bootloader step runs; every other mode replaces nothing),
+/// and `fat32_limit` is
 /// set for `Fat32` targets. Cancellation passes `ctx.cancelled`
 /// straight through to the walk. When `windows_customization` is
 /// `Some`, the answer file and the optional CA-2023 loader swap are
@@ -1264,13 +1270,52 @@ fn run_copy_mounted_with(
         }
         None => source,
     };
+    // Syslinux loader-stage skip (S40 slice 6 part c): when the plan's
+    // bootloader step will run the Syslinux arm, the walk must not
+    // pre-place the image's own `ldlinux.sys` — the installer writes
+    // the bundled, freshly patched stage itself and refuses over a
+    // pre-existing one, so a copied source stage would either block
+    // the install or survive next to it as a mixed-version set (see
+    // `StageSkip`). An explicit `Syslinux` mode skips unconditionally:
+    // the plan names Syslinux, so a Syslinux stage is never wanted
+    // from the image. `Auto` decides the same way the bootloader step
+    // will: its first probe is the same `locate` call, so a tree whose
+    // Auto lands on Syslinux skips while a tree that falls through to
+    // GRUB2/GRUB4DOS copies verbatim. Every other mode replaces
+    // nothing, and the media stays byte-identical to the un-skipped
+    // copy.
+    let stage_skip;
+    let replacer: Option<&dyn Replacer> = match ctx.bootloader {
+        Some(BootloaderMode::Syslinux) => {
+            stage_skip = StageSkip;
+            Some(&stage_skip)
+        }
+        Some(BootloaderMode::Auto) => {
+            // A listing I/O error is the same refusal the bootloader
+            // step would raise at its probe; report it here instead of
+            // copying a tree the step could not read.
+            match boot_syslinux::locate(copy_source) {
+                Ok(Some(_)) => {
+                    stage_skip = StageSkip;
+                    Some(&stage_skip)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    release_after_failure(ctx, mounted, "the syslinux stage-skip probe");
+                    return Err(error);
+                }
+            }
+        }
+        _ => None,
+    };
     let options = CopyOptions {
         // The split parts already occupy the mount; charge them to the
         // walk's capacity check so it cannot over-commit the device.
         free_bytes: Some(free.saturating_sub(split_bytes)),
-        // No bootloader replacement table yet: the next slice wires
-        // it in, so every file copies verbatim here.
-        replacer: None,
+        // The Syslinux loader-stage skip when the plan's bootloader
+        // step selects Syslinux (above); `None` copies every file
+        // verbatim.
+        replacer,
         fat32_limit: matches!(filesystem, Filesystem::Fat32),
     };
     let cancelled = ctx.cancelled;
@@ -1937,6 +1982,7 @@ mod compressed {
 mod tests {
     use std::cell::Cell;
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::path::Path;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -2012,6 +2058,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2059,6 +2106,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2096,6 +2144,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2225,6 +2274,7 @@ mod tests {
             runtime_validation: false,
             extended_label: false,
             label: None,
+            bootloader: None,
             options: crate::pipeline::RunOptions {
                 verify: false,
                 badblocks: false,
@@ -2449,6 +2499,7 @@ mod tests {
                 runtime_validation: false,
                 extended_label: false,
                 label: None,
+                bootloader: None,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,
@@ -2499,6 +2550,7 @@ mod tests {
                 runtime_validation: false,
                 extended_label: false,
                 label: None,
+                bootloader: None,
                 options: crate::pipeline::RunOptions {
                     verify: false,
                     badblocks: false,
@@ -3857,6 +3909,273 @@ mod tests {
         assert_eq!(
             std::fs::read(dest.join(autorun::ICON_NAME)).expect("the shipped icon survives"),
             b"shipped icon"
+        );
+    }
+
+    // -- Syslinux loader-stage skip (S40 slice 6 part c) --
+
+    /// An in-memory [`TreeSource`] over explicit listings and file
+    /// bytes, the same pattern the `copy` and bootloader tests use.
+    struct StageSource {
+        dirs: HashMap<Vec<Vec<u8>>, Vec<Entry>>,
+        files: HashMap<Vec<Vec<u8>>, Vec<u8>>,
+    }
+
+    impl StageSource {
+        fn new() -> Self {
+            Self {
+                dirs: HashMap::new(),
+                files: HashMap::new(),
+            }
+        }
+
+        fn with_dir(mut self, dir: &[&[u8]], entries: Vec<Entry>) -> Self {
+            let key: Vec<Vec<u8>> = dir.iter().map(|part| part.to_vec()).collect();
+            self.dirs.insert(key, entries);
+            self
+        }
+
+        fn with_file(mut self, path: &[&[u8]], bytes: &[u8]) -> Self {
+            let key: Vec<Vec<u8>> = path.iter().map(|part| part.to_vec()).collect();
+            self.files.insert(key, bytes.to_vec());
+            self
+        }
+    }
+
+    impl TreeSource for StageSource {
+        fn root_entries(&self) -> Result<Vec<Entry>> {
+            self.child_entries(&[])
+        }
+
+        fn child_entries(&self, dir: &[Vec<u8>]) -> Result<Vec<Entry>> {
+            self.dirs
+                .get(dir)
+                .cloned()
+                .ok_or_else(|| CoreError::invalid("test source has no such directory".to_string()))
+        }
+
+        fn read_bytes(&self, file: &[Vec<u8>], offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let bytes = self
+                .files
+                .get(file)
+                .ok_or_else(|| CoreError::invalid("test source has no such file".to_string()))?;
+            let at = usize::try_from(offset).expect("the test offset fits usize");
+            if at > bytes.len() {
+                return Err(CoreError::invalid(
+                    "test read runs past its file".to_string(),
+                ));
+            }
+            let rest = bytes.get(at..).expect("the test window fits");
+            let take = rest.len().min(buf.len());
+            let (head, _) = rest.split_at(take);
+            let dest = buf.get_mut(..take).expect("the test buffer fits");
+            dest.copy_from_slice(head);
+            Ok(take)
+        }
+    }
+
+    fn stage_entry(name: &[u8], bytes: &[u8]) -> Entry {
+        Entry {
+            name: name.to_vec(),
+            is_dir: false,
+            size: bytes.len() as u64,
+            mode: Some(0o644),
+            modified: None,
+            accessed: None,
+            link: None,
+        }
+    }
+
+    fn stage_dir_entry(name: &[u8]) -> Entry {
+        Entry {
+            name: name.to_vec(),
+            is_dir: true,
+            size: 0,
+            mode: Some(0o755),
+            modified: None,
+            accessed: None,
+            link: None,
+        }
+    }
+
+    /// A Syslinux-shaped tree: the payload directory with one marker
+    /// plus a stage file at the root and one inside the payload
+    /// directory, and one ordinary file. The `locate` probe finds
+    /// `/isolinux`, so an `Auto` plan reads as Syslinux too.
+    fn syslinux_stage_tree() -> StageSource {
+        StageSource::new()
+            .with_dir(
+                &[],
+                vec![
+                    stage_dir_entry(b"isolinux"),
+                    stage_entry(b"ldlinux.sys", b"stale-root"),
+                ],
+            )
+            .with_dir(
+                &[b"isolinux"],
+                vec![
+                    stage_entry(b"isolinux.cfg", b"cfg"),
+                    stage_entry(b"ldlinux.sys", b"stale-in-dir"),
+                ],
+            )
+            .with_file(&[b"ldlinux.sys"], b"stale-root")
+            .with_file(&[b"isolinux", b"ldlinux.sys"], b"stale-in-dir")
+            .with_file(&[b"isolinux", b"isolinux.cfg"], b"cfg")
+    }
+
+    /// Drive the copy arm with `bootloader` as the plan's bootloader
+    /// step mode, mirroring [`run_split_copy`]'s setup: no split, the
+    /// mount held across the walk.
+    fn run_stage_copy(
+        source: &StageSource,
+        bootloader: Option<BootloaderMode>,
+    ) -> (CopyOpener, VecReporter) {
+        let opener = CopyOpener::new(u64::MAX);
+        let mut reporter = VecReporter::new();
+        let never = || false;
+        {
+            let mut ctx = copy_context(&opener, &mut reporter, &never);
+            ctx.bootloader = bootloader;
+            let image = copy_image(Path::new("stage.iso"), 0, ImageKind::Iso);
+            let mut mounted = opener
+                .mount_partition(&Filesystem::Fat32)
+                .expect("the test mount opens");
+            let splitter = FakeSplitter::new(u64::MAX);
+            run_copy_mounted_with(
+                &mut ctx,
+                &image,
+                &Filesystem::Fat32,
+                source,
+                mounted.as_mut(),
+                None,
+                &splitter,
+                &dir_payloads,
+            )
+            .expect("the copy must succeed");
+        }
+        (opener, reporter)
+    }
+
+    #[test]
+    fn syslinux_plan_skips_the_image_loader_stage() {
+        let (opener, reporter) =
+            run_stage_copy(&syslinux_stage_tree(), Some(BootloaderMode::Syslinux));
+        let dest = opener.scratch.path();
+        assert!(
+            !dest.join("ldlinux.sys").exists(),
+            "the root stage never lands: the install writes its own"
+        );
+        assert!(
+            !dest.join("isolinux/ldlinux.sys").exists(),
+            "the payload-dir stage never lands"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("isolinux/isolinux.cfg")).expect("the config lands"),
+            b"cfg",
+            "an ordinary file copies verbatim"
+        );
+        // One skip warning per dropped stage, in traversal order
+        // (depth-first: the payload directory is met first).
+        let warns: Vec<&str> = reporter
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Message {
+                    level: "warn",
+                    text,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warns,
+            vec![
+                "copy skips 'isolinux/ldlinux.sys': the Syslinux install writes the loader stage \
+                 itself",
+                "copy skips 'ldlinux.sys': the Syslinux install writes the loader stage itself",
+            ],
+            "the walk names every dropped stage: {:?}",
+            reporter.events()
+        );
+    }
+
+    #[test]
+    fn non_syslinux_plan_copies_the_image_loader_stage_verbatim() {
+        // A non-Syslinux bootloader must not touch the tree: the
+        // stages land byte-identical and the only warnings are none.
+        for mode in [
+            BootloaderMode::Grub2,
+            BootloaderMode::UefiNtfs,
+            BootloaderMode::None,
+        ] {
+            let (opener, reporter) = run_stage_copy(&syslinux_stage_tree(), Some(mode.clone()));
+            let dest = opener.scratch.path();
+            assert_eq!(
+                std::fs::read(dest.join("ldlinux.sys")).expect("the root stage lands"),
+                b"stale-root",
+                "the root stage copies verbatim under {mode:?}"
+            );
+            assert_eq!(
+                std::fs::read(dest.join("isolinux/ldlinux.sys")).expect("the in-dir stage lands"),
+                b"stale-in-dir",
+                "the payload-dir stage copies verbatim under {mode:?}"
+            );
+            let warns: Vec<&str> = reporter
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Message {
+                        level: "warn",
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                warns.is_empty(),
+                "no replacement noise under {mode:?}: {warns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_plan_skips_the_stage_only_over_a_syslinux_tree() {
+        // (a) A tree whose `Auto` probe finds Syslinux payloads: the
+        // skip applies, exactly as the explicit mode does.
+        let (opener, _) = run_stage_copy(&syslinux_stage_tree(), Some(BootloaderMode::Auto));
+        let dest = opener.scratch.path();
+        assert!(
+            !dest.join("ldlinux.sys").exists(),
+            "Auto over a Syslinux tree drops the root stage"
+        );
+        assert!(
+            !dest.join("isolinux/ldlinux.sys").exists(),
+            "Auto over a Syslinux tree drops the payload-dir stage"
+        );
+        // (b) A tree without any Syslinux payload dir: the probe finds
+        // nothing, so the stage copies verbatim (Auto may land on
+        // GRUB2/GRUB4DOS, which never writes a stage).
+        let plain = StageSource::new()
+            .with_dir(
+                &[],
+                vec![
+                    stage_entry(b"ldlinux.sys", b"stale"),
+                    stage_entry(b"readme.txt", b"hi"),
+                ],
+            )
+            .with_file(&[b"ldlinux.sys"], b"stale")
+            .with_file(&[b"readme.txt"], b"hi");
+        let (opener, _) = run_stage_copy(&plain, Some(BootloaderMode::Auto));
+        let dest = opener.scratch.path();
+        assert_eq!(
+            std::fs::read(dest.join("ldlinux.sys")).expect("the stage lands"),
+            b"stale",
+            "Auto over a non-Syslinux tree copies the stage verbatim"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("readme.txt")).expect("the readme lands"),
+            b"hi",
+            "the ordinary file copies verbatim"
         );
     }
 

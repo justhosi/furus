@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use furus_proto::BootloaderMode;
 use furus_proto::Layout;
 use furus_proto::Scheme;
 
@@ -75,6 +76,14 @@ pub(crate) struct RunContext<'a> {
     /// the mkfs step stored; `None` is the executor default, and the
     /// autorun pass writes nothing for it).
     pub(crate) label: Option<String>,
+    /// The plan's `Step::Bootloader` mode, read by the copy step to
+    /// decide the Syslinux loader-stage skip (S40 slice 6 part c):
+    /// when the step will run the Syslinux arm, the walk drops the
+    /// image's own `ldlinux.sys` (see
+    /// [`StageSkip`](crate::boot::syslinux::StageSkip)). `None` when
+    /// the plan carries no bootloader step — and in tests that never
+    /// drive one — which copies every file verbatim.
+    pub(crate) bootloader: Option<BootloaderMode>,
 }
 
 impl<'a> RunContext<'a> {

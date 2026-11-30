@@ -121,10 +121,7 @@ impl Replacer for Obsolete {
             .entries
             .iter()
             .find(|(known, _)| known.eq_ignore_ascii_case(name))?;
-        Some(Replacement {
-            bytes: bytes.clone(),
-            mode: None,
-        })
+        Some(Replacement::payload(bytes.clone(), None))
     }
 }
 
@@ -174,7 +171,7 @@ mod tests {
                 .replacement(b"isolinux", name)
                 .expect("the module is substituted");
             assert_eq!(
-                found.mode,
+                found.mode(),
                 None,
                 "the source entry's mode still lands for {}",
                 String::from_utf8_lossy(name)
@@ -184,7 +181,7 @@ mod tests {
             table
                 .replacement(b"", b"menu.c32")
                 .expect("root matches too")
-                .bytes,
+                .bytes(),
             b"new-menu",
             "matching ignores the directory"
         );
@@ -192,7 +189,7 @@ mod tests {
             table
                 .replacement(b"isolinux", b"vesamenu.c32")
                 .expect("vesamenu matches")
-                .bytes,
+                .bytes(),
             b"new-vesamenu",
             "each name maps to its own bytes"
         );
@@ -258,7 +255,7 @@ mod tests {
         assert_eq!(
             one.replacement(b"x", b"menu.c32")
                 .expect("menu substitutes")
-                .bytes,
+                .bytes(),
             b"disk-menu",
             "the disk bytes win"
         );

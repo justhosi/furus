@@ -223,6 +223,14 @@ pub fn run(
         runtime_validation: plan.options.runtime_validation,
         extended_label: plan.options.extended_label,
         label: plan.options.label.clone(),
+        // The plan's bootloader step mode, for the copy step's Syslinux
+        // loader-stage skip (S40 slice 6 part c). A plan carries at
+        // most one Bootloader step, so the first match is the only one;
+        // a plan without one reads as `None` (no skip).
+        bootloader: plan.steps.iter().find_map(|step| match step {
+            Step::Bootloader { mode } => Some(mode.clone()),
+            _ => None,
+        }),
     };
     let mut steps = Vec::new();
     for (index, step) in plan.steps.iter().enumerate() {
