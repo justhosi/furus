@@ -5685,3 +5685,138 @@ device's own `bcdUSB`**, and its downgrade note (`dev.c`) prints
   storage devices do not negotiate at 1.5 Mbps. The downgrade note is
   discovery-time information: it does not feed the safety verdict, the
   planner or any write path.
+
+### slice 9/9 part a: device export core
+
+Rufus 4.16's last functional gap is the *inverse* of a write: "Save
+drive to image" — read a source once, top to bottom, and hand it back
+as a raw file or a Fixed-VHD container. Slice 9a delivers the
+furus-core half of that job (the CLI wiring is part b, waiting on a
+separate handoff): a new `crates/furus-core/src/export.rs` with the
+streaming copy, the Fixed-VHD footer builder and the export-destination
+open rules. No new crates; no protocol, plan or helper changes;
+`furus-proto` untouched; `unsafe` still forbidden crate-wide.
+
+- **Streaming copy** (`export_to_raw`): any `Read + Seek` source is
+  rewound to offset 0 and copied through one fixed 1 MiB buffer (the
+  S03 digest budget) into any `Write` sink with exact-length
+  semantics — every chunk is filled to its full size, an EOF before
+  `length` refuses naming *both* counts ("export source ended after
+  2097152 of the 4194304 requested bytes"), never zero-padded —
+  `cancelled` (the `&dyn Fn() -> bool` convention every pipeline step
+  uses) is checked before each chunk and reports bare
+  `CoreError::Cancelled`, and `progress` is called once per written
+  chunk with `(done, total)`. It never writes past `length`. I/O
+  failures keep the errno via `CoreError::Io` under the pathless
+  placeholders `<export source>` / `<export destination>` (the
+  `"<sha256 reader>"` convention from the digest helpers — a generic
+  `R: Read` carries no path to name).
+- **Fixed-VHD export** (`export_to_vhd`): raw export first, then the
+  512-byte `conectix` footer appended; the return value is
+  `length + 512` and progress covers the data chunks only. The
+  footer's original/current size is the *exact* source length, so a
+  save-to-image job never invents bytes the source did not carry.
+- **Footer builder** (`fixed_vhd_footer`, 512-byte array, every field
+  a fixed-length `copy_from_slice`): cookie `conectix` big-endian,
+  features `0x00000002`, version `0x00010000`, data offset
+  `0xFFFFFFFFFFFFFFFF` (fixed disks carry no dynamic header), caller
+  timestamp (the VHD epoch: seconds since 2000-01-01 00:00:00 UTC),
+  creator app `frus`, creator version packed major<<16|minor from the
+  workspace version via the new `version::version_u32` (the patch
+  segment has no footer slot), creator host OS `Lnux`, both sizes
+  big-endian, CHS geometry, disk type 2, the caller's GUID copied
+  verbatim, saved state `0`, then the one's-complement big-endian
+  checksum over the first 511 bytes (checksum field excluded) stored
+  at offset 64. A zero virtual size refuses.
+- **CHS geometry** (`chs_geometry`): the VHD spec's algorithm as
+  QEMU implements it (`block/vpc.c calculate_geometry`, identical in
+  master and v11.1.2, whose comment says exactly that). Sector count
+  capped at `65535 × 16 × 255`; ≥ `65535 × 16 × 63` sectors takes 16
+  heads / 255 sectors per track; smaller disks start at 17 sectors
+  per track and fall back to 31, then 63, to keep cylinders under
+  1024. **Measured cross-check** (real `qemu-img 11.1.2` footers,
+  `qemu-img create -f vpc -o subformat=fixed`): 4 MiB → 121/4/17,
+  64 MiB → 964/8/17, 512 MiB → 1041/16/63, 2 GiB → 4162/16/63,
+  8 GiB → 16645/16/63 — each is this same algorithm after QEMU's
+  *create-only* round-up loop (its convert must not truncate, so it
+  bumps the requested sector count until the geometry covers it).
+  The un-rounded algorithm (what a footer for an exact source length
+  gets) is what `chs_geometry` implements: 4 MiB → 120/4/17,
+  64 MiB → 963/8/17, 512 MiB → 1040/16/63, 2 GiB → 4161/16/63,
+  8 GiB → 16644/16/63, the cap → 65535/16/255. The S15 VHD validator
+  parses no geometry, so the difference is documented, not
+  load-bearing.
+- **Checksum**: the spec's one's-complement sum over the first 511
+  footer bytes with the checksum field excluded. For a conforming
+  footer with a zero reserved tail — this builder's always is — that
+  equals the sum over all 512 bytes with the field zeroed, which is
+  what both the S15 validator and QEMU's `vpc_checksum` compute.
+- **Destination rules** (`open_output`): the path is examined with
+  `symlink_metadata` (a symlink target refuses whether or not
+  overwrite was asked), an existing entry is refused without
+  `overwrite` (and only a regular file is overwritten — a directory
+  or device node refuses), a fresh path is `create_new(true)` with
+  mode `0o600`, and the parent must already exist. The overwrite arm
+  deliberately does **not** open with `truncate`: a truncating open
+  re-resolves the path without `O_NOFOLLOW`, so a leaf swapped for a
+  symlink after the inspection would be followed and the link's
+  target destroyed. Instead the existing file is opened `write(true)`
+  *untruncated*, the descriptor's own metadata (`File::metadata`,
+  i.e. `fstat`) is checked by `validate_opened_handle` — regular file
+  plus equal `dev()`/`ino()` with the inspected `symlink_metadata` —
+  and only then is `set_len(0)` issued on that validated handle, so
+  nothing downstream re-resolves the path. A mismatch refuses naming
+  the path and "the file changed while it was being opened"; the
+  create-new arm needs none of this because `O_CREAT|O_EXCL` fails on
+  an existing entry, symlink leaves included. Reuses the
+  symlink-refusal stance of `windows::safe_paths` but is a small
+  standalone helper because the mount-tree chain walker is scoped to
+  paths under a mount root. `safety::judge` is deliberately **not**
+  called on the export path: it is the *write-target* verdict (wipe
+  semantics, mounts, system disk) and an export destination is an
+  ordinary user-chosen file — the read side of a device (the
+  eventual source) needs no judge either, because nothing here opens
+  devices; the CLI in part b decides what may be read.
+- **Tests** (15 in `export::tests`, all headless): every footer field
+  at its spec offset; checksum equality with an independent
+  full-512-except-field recompute plus a flipped-byte mutation
+  mismatch; zero-size refusal; CHS vectors at 1 byte, 4 MiB,
+  64 MiB, 512 MiB, 2 GiB, 8 GiB and the cap (both sides of it);
+  raw export byte-identical with per-chunk `(done, total)` progress
+  incl. a tail chunk; short source refusing with both counts named;
+  cancellation before a chunk (and from the very start) returning
+  `CoreError::Cancelled` with the partial output accounting kept;
+  VHD export = source + footer, byte-compared, and round-tripped
+  through `image::open_image` as `ImageKind::Vhd` with the exact
+  virtual size; the builder's footer on a sparse 4 MiB file
+  round-tripping the same way; `open_output` fresh-path `0o600`,
+  existing-file refusal (file untouched) + overwrite truncation,
+  symlink refusal under both overwrite settings, missing-parent and
+  non-regular-target refusals, and `validate_opened_handle` with
+  metadata captured from two distinct files (the same inode passes;
+  a different inode refuses naming the path and leaving the
+  inspected file untouched — the swap race itself needs a second
+  process, so the comparison is what the test can reach).
+- **External cross-check** (not a repo test, run by hand against
+  `qemu-img 11.1.2`): a `furus-core`-built 4 MiB Fixed VHD opens
+  under `qemu-img convert -f vpc -O raw` (qemu verifies the footer
+  checksum at open) and the converted payload is byte-identical to
+  the raw export; `qemu-img info` reads the exact 4 MiB virtual size
+  from `current_size` (creator `frus` is not in qemu's CHS-size
+  table, so current_size wins — the same reading Hyper-V and
+  disk2vhd images get). qemu-img *info* without `-f` still labels
+  the file "raw" because qemu's format probe only sniffs byte 0 and
+  a fixed disk keeps its footer at the end — furus's own detector
+  probes at size − 512 and is the authoritative reader here (the
+  round-trip test pins that).
+- **Verification** — all headless, nothing committed. Gates quoted in
+  the handoff (`docs/handoffs/HANDOFF-S40-4.16-slice-9a.md`).
+- **Limitations** — the streaming functions are pure plumbing: no
+  buffering beyond the 1 MiB chunk, no fsync (a save job that dies
+  mid-write leaves a partial file the caller owns; part b decides
+  cleanup), no compression, no dynamic VHD (a save always produces a
+  fixed container, which is also what Rufus does), and the creator
+  version drops the patch segment because the footer field has only
+  16+16 bits. Real-device read behaviour (reading from an actual
+  block device through the CLI) is part b's slice; this slice's
+  sources are ordinary `Read + Seek` values.

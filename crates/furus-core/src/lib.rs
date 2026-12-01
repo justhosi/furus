@@ -31,6 +31,16 @@
 //!   (label `persistence` plus `/persistence.conf` holding `/ union`);
 //!   the mount-and-write, 2 TB sparse-image and QEMU persistence-boot
 //!   acceptance tests are the next slice.
+//! * [`export`] — read-only device export (S40, Rufus 4.16 slice 9/9
+//!   parity): the streaming [`export_to_raw`](export::export_to_raw) /
+//!   [`export_to_vhd`](export::export_to_vhd) copy (1 MiB chunks,
+//!   per-chunk progress and cancellation, exact-length semantics), the
+//!   Fixed-VHD `conectix` footer builder
+//!   ([`fixed_vhd_footer`](export::fixed_vhd_footer), spec CHS
+//!   geometry included) and the
+//!   [`open_output`](export::open_output) destination rules
+//!   (symlink-refusing, create-new `0o600`, existing file only under
+//!   explicit overwrite).
 //! * [`log`] — [`Logger`](log::Logger): an `Arc`-shared in-memory ring
 //!   (10,000 records) with level filtering and an optional append-only
 //!   file sink; UTC timestamps without a date/time dependency.
@@ -140,6 +150,7 @@ pub mod config;
 pub mod copy;
 pub mod distro;
 pub mod error;
+pub mod export;
 pub mod fs;
 pub mod fsprobe;
 pub mod hash;
