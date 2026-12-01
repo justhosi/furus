@@ -277,9 +277,16 @@ jobs:
           # furus_version (not pkgver: makepkg unsets pkgver) and _target are
           # the environment overrides the recipe reads. `arch=('x86_64'
           # 'aarch64')` in PKGBUILD lets makepkg pick the runner's native arch.
-          su builder -c "cd /work && furus_version='$version' _target='${{ matrix.target }}' makepkg -f --noconfirm --skipchecksums"
+          # --nodeps skips makepkg's runtime dependency resolution: this lane
+          # only repackages prebuilt binaries and installs nothing from wimlib,
+          # and the AArch64 ports image may not carry it. The declared depends
+          # stay verified by the .PKGINFO assertion below.
+          su builder -c "cd /work && furus_version='$version' _target='${{ matrix.target }}' makepkg -f --noconfirm --skipchecksums --nodeps"
           pkg_file="$(find /work -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
           [ -n "$pkg_file" ] && [ -s "$pkg_file" ] || { echo 'no Arch package produced' >&2; exit 1; }
+          # --nodeps skips dependency *resolution*; prove the package still declares it.
+          tar --zstd -xOf "$pkg_file" .PKGINFO | grep -qx 'depend = wimlib' || {
+            echo 'Arch package does not declare its wimlib runtime dependency' >&2; exit 1; }
           listing="$(tar --zstd -tf "$pkg_file" | sed 's#^\./##')"
           for path in \
             usr/bin/furus \

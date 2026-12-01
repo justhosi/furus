@@ -20,6 +20,11 @@ dist` tarball, with no Rust recompilation, and published alongside the tarball,
 the `.deb` and a unified `SHA256SUMS` on every `v*` tag. "Verifying the service"
 below covers the post-install D-Bus/polkit checks.
 
+The Arch CI lane runs `makepkg` with `--nodeps`: it only repackages prebuilt
+binaries and installs nothing from `wimlib`, and the AArch64 ports image may
+not carry the `wimlib` package. The package's declared `depends` are still
+asserted from its `.PKGINFO` after the build, so the metadata survives.
+
 ## Naming: why the files are `org.furuslinux.*`, not `org.furus.*`
 
 The S26 specification writes the filenames and IDs as `org.furus.*`. That

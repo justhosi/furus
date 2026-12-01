@@ -1035,7 +1035,10 @@ matching each tool's conventions:
   `SHA256SUMS` before the recipe sees it, so a second hash would couple the
   recipe to one artifact build — and `options=(!strip)` stops makepkg from
   re-stripping the already-stripped dist binaries and emitting misleading
-  `gdb-add-index` errors.
+  `gdb-add-index` errors. The CI invocation also passes `--nodeps`: the lane
+  only repackages prebuilt binaries and installs nothing from `wimlib`, and
+  the AArch64 ports image may not carry that package. The declared `depends`
+  are still asserted from the package's `.PKGINFO` after the build.
 
 Both preserve all eleven install paths (the only cross-distro difference is the
 license path: `licenses/furus` for RPM, `licenses/furus-linux` for Arch).
