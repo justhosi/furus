@@ -9,4 +9,5 @@ pub mod i18n_bridge;
 pub mod ipc;
 pub mod picker;
 pub mod run;
+pub mod save;
 pub mod state;

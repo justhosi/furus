@@ -9,16 +9,16 @@ use furus_gui::checksum::{ChecksumOutcome, ChecksumResult, Digests};
 use furus_gui::config_bridge::GuiPrefs;
 use furus_gui::devices::{DeviceUpdate, Discovery};
 use furus_gui::i18n_bridge::LocaleCatalog;
-use furus_gui::run::{DeviceFacts, LogEntry, Run, RunState};
+use furus_gui::run::{DeviceFacts, LogEntry, Run, RunState, StepLabel};
 use furus_gui::state::{GuiError, GuiState};
 use furus_linux::{Device, Partition, Transport};
 use furus_proto::{Completion, EVENT_STREAM_VERSION, Event, LogLevel, Outcome, Progress};
 
 use super::{
-    CancelBridge, Session, WueForm, caption, checksum_digests, checksum_progress, checksum_status,
-    confirmation_facts, device_label, log_lines, mount_source_matches, mount_summary_from_table,
-    run_view, startup_refusal, status_with_device_warning, unescape_mount_field,
-    wue_match_time_zone_checked,
+    CancelBridge, RunMessage, Session, WueForm, caption, checksum_digests, checksum_progress,
+    checksum_status, confirmation_facts, device_label, log_lines, mount_source_matches,
+    mount_summary_from_table, run_view, startup_refusal, status_with_device_warning,
+    unescape_mount_field, wue_match_time_zone_checked,
 };
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -1419,4 +1419,207 @@ fn selecting_a_downgraded_usb_device_surfaces_the_link_warning() {
     let label = device_label(&session.device_list.devices()[0]);
     assert!(session.select_device(&label).is_some(), "selected");
     assert_eq!(session.note, None, "a healthy link prints no note");
+}
+
+// ---------------------------------------------------------------------------
+// S40 4.16 slice 9/9 part c: the GUI drive-save action. No dialog and no
+// real bus runs here: the session tests below feed the run channel's
+// messages directly, exactly as the `furus-save` worker would publish
+// them, and the transport/dialog machinery is pinned by the
+// `save.rs`/`picker.rs`/`ipc` unit tests instead.
+// ---------------------------------------------------------------------------
+
+fn save_session() -> Session {
+    let stick = fixture_device("sdz");
+    Session::new(Discovery {
+        devices: vec![stick],
+        warning: None,
+    })
+}
+
+/// The facts the SAVE click hands to the worker: the selected device's
+/// path, its inspected capacity and the suggested `.vhd` name.
+#[test]
+fn the_save_request_carries_the_selected_devices_facts() {
+    let session = save_session();
+    let (device, length, default_name) = session
+        .save_request()
+        .expect("a selected device makes a save request");
+    assert_eq!(device, "/dev/sdz");
+    assert_eq!(length, 8 * 1024 * 1024);
+    assert!(default_name.starts_with("sdz-"), "{default_name}");
+    assert!(default_name.ends_with(".vhd"), "{default_name}");
+}
+
+/// No selection, no save: the request refuses with a sentence the
+/// status line can show.
+#[test]
+fn a_session_without_a_device_refuses_the_save_request() {
+    let session = Session::new(Discovery {
+        devices: Vec::new(),
+        warning: None,
+    });
+    let error = session.save_request().expect_err("refuses");
+    assert!(error.contains("device"), "{error}");
+}
+
+/// The accepted-save path end to end through the run channel:
+/// `SaveStarted` switches the run into its save shape, the helper's
+/// `save`-tagged progress maps onto the Save step, and the `Done`
+/// finishes the run with the helper's outcome.
+#[test]
+fn an_accepted_save_runs_like_a_write_with_the_save_step() {
+    let mut session = save_session();
+    session.apply_run_message(RunMessage::SaveStarted {
+        output: "/home/user/sdz-20261201.vhd".to_string(),
+    });
+    assert!(matches!(session.run.state(), RunState::Running { .. }));
+    assert!(
+        session.run.configuration_locked(),
+        "a save in flight locks the form"
+    );
+    assert!(
+        session
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("sdz-20261201.vhd")),
+        "the status names the destination: {:?}",
+        session.note
+    );
+
+    // The helper's save progress: step 0, op "save", 50 of 100 bytes.
+    session.apply_run_message(RunMessage::Event(Ok(Event::Progress(Progress::new(
+        "s-1",
+        0,
+        "save",
+        50,
+        Some(100),
+    )))));
+    match session.run.state() {
+        RunState::Running {
+            step,
+            percent,
+            rate: _,
+            eta: _,
+        } => {
+            assert_eq!(*step, Some(StepLabel::Save), "the save op maps to Save");
+            assert_eq!(*percent, Some(50));
+        }
+        other => panic!("expected Running, got {other:?}"),
+    }
+
+    session.apply_run_message(RunMessage::Event(Ok(Event::Done(Completion {
+        session: "s-1".to_string(),
+        version: EVENT_STREAM_VERSION,
+        outcome: Outcome::Ok,
+    }))));
+    assert_eq!(session.run.state(), &RunState::Finished(Outcome::Ok));
+    assert!(
+        !session.run.configuration_locked(),
+        "a finished save unlocks the form"
+    );
+}
+
+/// Cancel mid-save through the footer button's exact path
+/// (`run.cancel()` + `bridge.request()`): the bridge action runs once,
+/// the machine finishes `Cancelled` and no later event moves it.
+#[test]
+fn cancelling_a_save_asks_the_bridge_once_and_finishes_cancelled() {
+    let mut session = save_session();
+    session.apply_run_message(RunMessage::SaveStarted {
+        output: "/home/user/sdz-20261201.vhd".to_string(),
+    });
+
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asks);
+    session.cancel_bridge.install(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+
+    session.apply_run_message(RunMessage::Event(Ok(Event::Progress(Progress::new(
+        "s-1",
+        0,
+        "save",
+        1,
+        Some(100),
+    )))));
+    assert!(matches!(session.run.state(), RunState::Running { .. }));
+
+    // The footer Cancel handler's two steps, verbatim.
+    let _ = session.run.cancel();
+    session.cancel_bridge.request();
+
+    assert_eq!(asks.load(Ordering::Relaxed), 1, "the bridge was asked once");
+    assert_eq!(session.run.state(), &RunState::Finished(Outcome::Cancelled));
+
+    // Nothing after the terminal state moves it.
+    session.apply_run_message(RunMessage::Event(Ok(Event::Progress(Progress::new(
+        "s-1",
+        0,
+        "save",
+        2,
+        Some(100),
+    )))));
+    assert_eq!(session.run.state(), &RunState::Finished(Outcome::Cancelled));
+}
+
+/// A save that never started (dialog cancelled or the helper
+/// refused): the run stays `Idle`, the form stays unlocked, and the
+/// busy flag is cleared so SAVE can be used again.
+#[test]
+fn an_abandoned_save_leaves_the_run_idle_and_releases_the_busy_flag() {
+    let mut session = save_session();
+    session.save_busy.store(true, Ordering::Release);
+    session.apply_run_message(RunMessage::SaveAbandoned {
+        note: Some("the save dialog was closed".to_string()),
+    });
+    assert_eq!(session.run.state(), &RunState::Idle);
+    assert!(!session.run.configuration_locked());
+    assert!(
+        !session.save_busy.load(Ordering::Acquire),
+        "the dialog-phase flag is released"
+    );
+    assert_eq!(session.note.as_deref(), Some("the save dialog was closed"));
+
+    // A silent abandonment (the user cancelled) changes no note.
+    let mut session = save_session();
+    session.note = Some("kept".to_string());
+    session.save_busy.store(true, Ordering::Release);
+    session.apply_run_message(RunMessage::SaveAbandoned { note: None });
+    assert_eq!(session.note.as_deref(), Some("kept"));
+    assert!(!session.save_busy.load(Ordering::Acquire));
+}
+
+/// The enablement facts `render` feeds the pure matrix: a selected
+/// device and an idle run enable SAVE; a run in flight or an open
+/// dialog disable it; no device disables it outright.
+#[test]
+fn the_save_button_facts_follow_the_session_state() {
+    let mut session = save_session();
+    let has_device = session.state.device.is_some();
+    let run_active = session.run.configuration_locked();
+    let busy = session.save_busy.load(Ordering::Acquire);
+    assert!(
+        furus_gui::save::save_button_enabled(has_device, run_active, busy),
+        "a fresh session with a selected device enables SAVE"
+    );
+
+    // A save being prepared disables the button through the busy flag.
+    session.save_busy.store(true, Ordering::Release);
+    assert_eq!(
+        furus_gui::save::save_disabled_reason(true, run_active, true),
+        Some("a save dialog is already open")
+    );
+    session.save_busy.store(false, Ordering::Release);
+
+    // A run in flight (here: a save; a write locks the same flag)
+    // disables it with the run reason.
+    session.apply_run_message(RunMessage::SaveStarted {
+        output: "/home/user/sdz-20261201.vhd".to_string(),
+    });
+    assert!(session.run.configuration_locked());
+    assert_eq!(
+        furus_gui::save::save_disabled_reason(true, true, false),
+        Some("a run is in flight; wait for it to finish or cancel it")
+    );
 }

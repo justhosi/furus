@@ -69,11 +69,80 @@ pub fn pick_directory_path() -> PickerOutcome {
     )
 }
 
+/// Synchronous entry point for the "Save drive to image" dialog (S40
+/// 4.16 slice 9/9 part c). Same chain and rules as [`pick_image_path`]:
+/// the portal's `FileChooser.SaveFile` mode with a suggested name and
+/// an extension-hint filter list, falling back to `zenity
+/// --file-selection --save --confirm-overwrite` and `kdialog
+/// --getsavefilename`. All three backends ask for a replacement
+/// confirmation before they return an existing path, so a
+/// [`PickerOutcome::Selected`] is also the overwrite confirmation the
+/// destination opener acts on. A non-absolute result is refused as
+/// [`PickerOutcome::Unavailable`] (it never re-opens a second dialog on
+/// top of the first).
+#[must_use]
+pub fn pick_save_path(default_name: &str, vhd_only_hint: bool) -> PickerOutcome {
+    let outcome = resolve_chain(
+        pick_via_xdg_portal_save(default_name, vhd_only_hint),
+        || pick_save_via_fallbacks(default_name),
+    );
+    checked_save_outcome(outcome)
+}
+
+/// Refuse a non-absolute dialog result: the destination opener and the
+/// helper both require a real absolute path, and a relative one would
+/// land somewhere the user did not choose.
+fn checked_save_outcome(outcome: PickerOutcome) -> PickerOutcome {
+    match outcome {
+        PickerOutcome::Selected(path) if !path.is_absolute() => {
+            PickerOutcome::Unavailable(format!(
+                "the save dialog returned a relative path, refusing it: {}",
+                path.display()
+            ))
+        }
+        outcome => outcome,
+    }
+}
+
+/// The save filter list (the extension hint): `vhd_only_hint` offers
+/// only Fixed-VHD names, otherwise disk images (`*.vhd`, `*.img`) and
+/// all files.
+fn save_filters(vhd_only: bool) -> FileFilters {
+    if vhd_only {
+        vec![
+            ("Fixed VHD images", vec![(0, "*.vhd")]),
+            ("All files", vec![(0, "*")]),
+        ]
+    } else {
+        vec![
+            ("Disk images", vec![(0, "*.vhd"), (0, "*.img")]),
+            ("All files", vec![(0, "*")]),
+        ]
+    }
+}
+
+/// Run the primary portal save picker. One `block_on` drives the whole
+/// async flow, including waiting for the `Response` signal.
+fn pick_via_xdg_portal_save(default_name: &str, vhd_only_hint: bool) -> PickerOutcome {
+    match zbus::block_on(portal_file_dialog(
+        "Save drive to image",
+        Some(default_name),
+        false,
+        Some(save_filters(vhd_only_hint)),
+    )) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            PickerOutcome::Unavailable(format!("XDG desktop portal unavailable: {error}"))
+        }
+    }
+}
+
 /// Run the primary portal picker. One `block_on` drives the whole async flow,
 /// including waiting for the `Response` signal.
 fn pick_via_xdg_portal() -> PickerOutcome {
-    match zbus::block_on(portal_open(
+    match zbus::block_on(portal_file_dialog(
         "Select boot image",
+        None,
         false,
         Some(image_filters()),
     )) {
@@ -88,7 +157,7 @@ fn pick_via_xdg_portal() -> PickerOutcome {
 /// portal's `directory: true` variant with the MS-DOS folder title and
 /// no file filters.
 fn pick_via_xdg_portal_directory() -> PickerOutcome {
-    match zbus::block_on(portal_open("Select MS-DOS folder", true, None)) {
+    match zbus::block_on(portal_file_dialog("Select MS-DOS folder", None, true, None)) {
         Ok(outcome) => outcome,
         Err(error) => {
             PickerOutcome::Unavailable(format!("XDG desktop portal unavailable: {error}"))
@@ -111,12 +180,14 @@ fn image_filters() -> FileFilters {
     ]
 }
 
-/// One portal `FileChooser.OpenFile` dialog. `directory` selects the
-/// portal's directory variant (a folder pick, no filters consulted);
-/// `filters` is the file-filter list of the image pick (`None` in
-/// directory mode).
-async fn portal_open(
+/// One portal `FileChooser` dialog. `directory` selects the portal's
+/// directory variant (a folder pick, no filters consulted); `filters`
+/// is the file-filter list of the file picks (`None` in directory
+/// mode); `suggested_name` is the `current_name` of the save variant
+/// (`SaveFile`, slice 9c) and selects that method over `OpenFile`.
+async fn portal_file_dialog(
     title: &str,
+    suggested_name: Option<&str>,
     directory: bool,
     filters: Option<FileFilters>,
 ) -> Result<PickerOutcome, zbus::Error> {
@@ -132,9 +203,9 @@ async fn portal_open(
     );
     let request_path = request_object_path(&unique_name, &token);
 
-    // Subscribe to the Request's Response signal BEFORE calling OpenFile: a
-    // fast portal must not emit the response in the gap between the method
-    // reply and our subscription.
+    // Subscribe to the Request's Response signal BEFORE calling the
+    // chooser method: a fast portal must not emit the response in the gap
+    // between the method reply and our subscription.
     let request = zbus::Proxy::new(&connection, PORTAL_DEST, request_path, REQUEST_IFACE).await?;
     let mut responses = request.receive_signal("Response").await?;
 
@@ -151,8 +222,18 @@ async fn portal_open(
     if let Some(filters) = filters {
         options.insert("filters", Variant::from(filters));
     }
+    // The save variant's suggested name (slice 9c): the dialog opens
+    // with it pre-filled; the user's final choice decides the file.
+    if let Some(name) = suggested_name {
+        options.insert("current_name", Variant::from(name));
+    }
 
-    let _reply: OwnedObjectPath = chooser.call("OpenFile", &("", title, options)).await?;
+    let method = if suggested_name.is_some() {
+        "SaveFile"
+    } else {
+        "OpenFile"
+    };
+    let _reply: OwnedObjectPath = chooser.call(method, &("", title, options)).await?;
 
     // Stay inside the single outer block_on: poll the signal stream directly
     // instead of nesting another block_on on this thread.
@@ -288,15 +369,20 @@ fn pick_via_fallbacks() -> PickerOutcome {
             (
                 "zenity",
                 vec![
-                    "--file-selection",
-                    "--title=Select boot image",
-                    "--file-filter=Images | *.iso *.img *.dd *.vhd *.vhdx *.wim *.esd",
-                    "--file-filter=All files | *",
+                    "--file-selection".to_string(),
+                    "--title=Select boot image".to_string(),
+                    "--file-filter=Images | *.iso *.img *.dd *.vhd *.vhdx *.wim *.esd".to_string(),
+                    "--file-filter=All files | *".to_string(),
                 ],
             ),
             (
                 "kdialog",
-                vec!["--title", "Select boot image", "--getopenfilename", "."],
+                vec![
+                    "--title".to_string(),
+                    "Select boot image".to_string(),
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                ],
             ),
         ],
         "No file picker found: install xdg-desktop-portal (recommended), or zenity/kdialog. \
@@ -312,18 +398,18 @@ fn pick_directory_via_fallbacks() -> PickerOutcome {
             (
                 "zenity",
                 vec![
-                    "--file-selection",
-                    "--directory",
-                    "--title=Select MS-DOS folder",
+                    "--file-selection".to_string(),
+                    "--directory".to_string(),
+                    "--title=Select MS-DOS folder".to_string(),
                 ],
             ),
             (
                 "kdialog",
                 vec![
-                    "--title",
-                    "Select MS-DOS folder",
-                    "--getexistingdirectory",
-                    ".",
+                    "--title".to_string(),
+                    "Select MS-DOS folder".to_string(),
+                    "--getexistingdirectory".to_string(),
+                    ".".to_string(),
                 ],
             ),
         ],
@@ -331,12 +417,47 @@ fn pick_directory_via_fallbacks() -> PickerOutcome {
     )
 }
 
+/// Legacy save-dialog helpers (slice 9c), same chain rules: zenity's
+/// `--save --confirm-overwrite` with the suggested `--filename`, and
+/// kdialog's `--getsavefilename` (which confirms replacements itself).
+/// Both confirm an existing file's replacement before returning, so a
+/// selection carries the overwrite confirmation the destination opener
+/// acts on.
+fn pick_save_via_fallbacks(default_name: &str) -> PickerOutcome {
+    legacy_pick(
+        vec![
+            (
+                "zenity",
+                vec![
+                    "--file-selection".to_string(),
+                    "--save".to_string(),
+                    "--confirm-overwrite".to_string(),
+                    format!("--filename={default_name}"),
+                    "--title=Save drive to image".to_string(),
+                ],
+            ),
+            (
+                "kdialog",
+                vec![
+                    "--title".to_string(),
+                    "Save drive to image".to_string(),
+                    "--getsavefilename".to_string(),
+                    ".".to_string(),
+                    default_name.to_string(),
+                ],
+            ),
+        ],
+        "No file picker found: install xdg-desktop-portal (recommended), or zenity/kdialog.",
+    )
+}
+
 /// Run one legacy helper chain: the first helper that returns a real
 /// decision (`Selected`/`Cancelled`) wins; only a technical failure
 /// (`Retry`) moves on to the next helper. `unavailable` is the
-/// outcome when no helper could run at all.
+/// outcome when no helper could run at all. Arguments are owned
+/// strings so the save chain can pass a runtime suggested name.
 fn legacy_pick(
-    helpers: Vec<(&'static str, Vec<&'static str>)>,
+    helpers: Vec<(&'static str, Vec<String>)>,
     unavailable: &'static str,
 ) -> PickerOutcome {
     for (program, args) in helpers {

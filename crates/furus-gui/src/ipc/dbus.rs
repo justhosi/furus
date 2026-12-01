@@ -21,6 +21,7 @@
 //! name: when the owner that answered `Execute` is released or replaced, the
 //! event stream fails closed with a transport error instead of hanging.
 
+use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
@@ -33,7 +34,7 @@ use furus_proto::{
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{DBusProxy, NameOwnerChanged};
 
-use super::{CancelHandle, EventStream, HelperTransport, IpcError, Started};
+use super::{CancelHandle, EventStream, HelperTransport, IpcError, SaveRequest, Started};
 
 // The D-Bus name, path, interface and error names are the single-sourced
 // contract in `furus_proto` (shared with the helper and checked against the
@@ -83,6 +84,42 @@ impl HelperTransport for DbusTransport {
 
         let (session, connection) = ready_rx.recv().map_err(|_| {
             IpcError::Transport("D-Bus client ended before opening a session".to_string())
+        })??;
+        let cancel_connection = connection.clone();
+        let cancel_session = session.clone();
+        Ok(Started {
+            session: session.clone(),
+            events: EventStream::from_lines(
+                session,
+                std::iter::from_fn(move || line_rx.recv().ok()),
+            ),
+            cancel: CancelHandle::new(move || {
+                cancel_session_on_thread(cancel_connection, cancel_session)
+            }),
+        })
+    }
+}
+
+impl DbusTransport {
+    /// Start one read-only device save: the destination fd is owned by
+    /// the spawned client thread (the polkit wait happens there), and
+    /// the returned `Started` is the same shape a plan run produces —
+    /// session id, event stream, `Cancel` handle — so the GUI's run
+    /// machinery consumes a save like a write.
+    pub fn start_save(&mut self, request: &SaveRequest, fd: OwnedFd) -> Result<Started, IpcError> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (line_tx, line_rx) = mpsc::channel();
+        // The owned request moves into the client thread; only the fd
+        // travels further, into the `StartSave` message.
+        let request = request.clone();
+
+        thread::Builder::new()
+            .name("furus-dbus-save-client".to_string())
+            .spawn(move || run_save_session(request, fd, ready_tx, line_tx))
+            .map_err(|error| IpcError::Spawn(safe_text(&error.to_string())))?;
+
+        let (session, connection) = ready_rx.recv().map_err(|_| {
+            IpcError::Transport("D-Bus save client ended before opening a session".to_string())
         })??;
         let cancel_connection = connection.clone();
         let cancel_session = session.clone();
@@ -156,7 +193,7 @@ fn run_session(
         Ok::<_, IpcError>((session, connection, signals, owner_signals, owner))
     });
 
-    let (session, connection, mut signals, mut owner_signals, owner) = match opened {
+    let (session, connection, signals, owner_signals, owner) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -167,6 +204,27 @@ fn run_session(
         return;
     }
 
+    stream_events(signals, owner_signals, owner, session, lines);
+}
+
+/// The shared post-open event pump for `Execute` and `StartSave` runs:
+/// poll both streams (the helper's signals and the bus driver's
+/// owner-change stream) in one `block_on`, decode each helper event to
+/// a JSONL line, fail closed on an owner change or a malformed signal,
+/// and stop after the session's terminal `Done`.
+fn stream_events<S, O>(
+    mut signals: S,
+    mut owner_signals: O,
+    owner: String,
+    session: String,
+    lines: mpsc::Sender<Result<String, IpcError>>,
+) where
+    // The helper's signal stream yields plain messages; the generated
+    // owner stream yields already-typed signals (zbus 6 wraps errors
+    // inside the message decode, not the stream item).
+    S: Stream<Item = zbus::Message> + Unpin,
+    O: Stream<Item = NameOwnerChanged> + Unpin,
+{
     loop {
         // Poll both streams in one `block_on`: the helper's signal stream and
         // the bus driver's owner-change stream share this transport thread.
@@ -227,6 +285,85 @@ fn run_session(
             return;
         }
     }
+}
+
+/// Unprivileged system-bus save session (S40 4.16 slice 9c): the same
+/// open/subscribe/`StartSave` sequence [`run_session`] performs for
+/// `Execute`, with the destination passed as an already-open file
+/// descriptor instead of a plan. Both signal streams are subscribed
+/// before `StartSave`, the reply's sender is the watched owner, and
+/// cancellation goes through the same `Cancel` method.
+fn run_save_session(
+    request: SaveRequest,
+    fd: OwnedFd,
+    ready: mpsc::SyncSender<Result<(String, zbus::Connection), IpcError>>,
+    lines: mpsc::Sender<Result<String, IpcError>>,
+) {
+    let opened = zbus::block_on(async move {
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        let proxy = zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME)
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        // Install both subscriptions before StartSave: a fast helper must
+        // not emit an event or change ownership in the gap between method
+        // reply and subscribe (the Execute rule, kept).
+        let signals = proxy
+            .receive_all_signals()
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        let bus = DBusProxy::new(&connection)
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        let owner_signals = bus
+            .receive_name_owner_changed()
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::BeforeExecute))?;
+        let reply = connection
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE_NAME),
+                "StartSave",
+                &(
+                    request.device,
+                    request.format.as_str(),
+                    request.length,
+                    zbus::OwnedFd::from(fd),
+                ),
+            )
+            .await
+            .map_err(|error| map_bus_error(error, BusPhase::AfterExecute))?;
+        let session: String = reply
+            .body()
+            .deserialize()
+            .map_err(|error| map_bus_error(error, BusPhase::AfterExecute))?;
+        let owner = reply
+            .header()
+            .sender()
+            .map(|sender| sender.to_string())
+            .unwrap_or_default();
+        if owner.is_empty() {
+            return Err(transport_error(
+                "D-Bus StartSave reply had no sender; cannot watch helper ownership",
+            ));
+        }
+        Ok::<_, IpcError>((session, connection, signals, owner_signals, owner))
+    });
+
+    let (session, connection, signals, owner_signals, owner) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    if ready.send(Ok((session.clone(), connection))).is_err() {
+        return;
+    }
+
+    stream_events(signals, owner_signals, owner, session, lines);
 }
 
 /// Whether a parsed `NameOwnerChanged` means the helper that answered

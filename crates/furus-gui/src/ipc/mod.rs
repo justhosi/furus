@@ -4,10 +4,11 @@
 //! `furus-proto` and is not re-implemented here.
 
 use std::fmt;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use furus_proto::{Event, LineError, Plan, from_jsonl_line};
+use furus_proto::{Event, LineError, Plan, SaveFormat, from_jsonl_line};
 
 pub mod dbus;
 pub mod pkexec;
@@ -27,6 +28,20 @@ impl HelperTransport for TransportChoice {
         match self {
             Self::Dbus(transport) => transport.start(plan),
             Self::Pkexec(transport) => transport.start(plan),
+        }
+    }
+
+    fn start_save(&mut self, request: &SaveRequest, fd: OwnedFd) -> Result<Started, IpcError> {
+        match self {
+            Self::Dbus(transport) => transport.start_save(request, fd),
+            // The one-shot pkexec mode runs the helper's plan channel
+            // only; a save needs the system-bus `StartSave` method, so a
+            // bus-less system is a clear refusal, not a fallback.
+            Self::Pkexec(_) => Err(IpcError::Unavailable(
+                "saving a drive needs the system-bus helper (org.furuslinux.Helper1 StartSave); \
+                 the one-shot pkexec mode has no save channel"
+                    .to_string(),
+            )),
         }
     }
 }
@@ -154,6 +169,17 @@ pub struct Started {
     pub cancel: CancelHandle,
 }
 
+impl fmt::Debug for Started {
+    /// Manual because `EventStream` (a blocking iterator over a thread's
+    /// channel) has no meaningful `Debug`; only the session id matters.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Started")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Blocking iterator over one helper session's parsed events.
 pub struct EventStream {
     session: String,
@@ -208,6 +234,23 @@ impl Iterator for EventStream {
     }
 }
 
+/// The raw `StartSave` request the GUI hands to the helper (S40 4.16
+/// slice 9c): the source device path, the container format and the
+/// advisory source length. The destination travels separately as an
+/// already-open file descriptor (`furus_core::export::open_output`
+/// rules applied by the unprivileged caller itself), exactly like the
+/// CLI's `furus save`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveRequest {
+    /// Source device path, e.g. `/dev/sdz`; sanitised by the helper.
+    pub device: String,
+    /// Container format of the produced image.
+    pub format: SaveFormat,
+    /// Advisory source length in bytes; the helper re-checks it
+    /// against the opened device before streaming.
+    pub length: u64,
+}
+
 /// A transport that starts one helper run for a plan.
 pub trait HelperTransport {
     /// Start the plan and return its session-scoped event stream.
@@ -217,6 +260,20 @@ pub trait HelperTransport {
     /// take the entire authorization budget; it returns an error if that
     /// budget expires.
     fn start(&mut self, plan: &Plan) -> Result<Started, IpcError>;
+
+    /// Start one read-only device save (`StartSave`) and return its
+    /// session-scoped event stream.
+    ///
+    /// Only the system-bus transport implements this: the one-shot
+    /// pkexec mode has no save channel, so the default here is the
+    /// [`IpcError::Unavailable`] a caller surfaces as a note. Like
+    /// `start`, this may block for the whole polkit authorization
+    /// budget on the caller's thread.
+    fn start_save(&mut self, _request: &SaveRequest, _fd: OwnedFd) -> Result<Started, IpcError> {
+        Err(IpcError::Unavailable(
+            "this transport cannot start a device save".to_string(),
+        ))
+    }
 }
 
 /// In-memory transport for tests; replays JSONL through the production parser.
@@ -252,6 +309,7 @@ impl HelperTransport for MockTransport {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{os::fd::OwnedFd, process};
 
     use furus_proto::{
         DeviceRef, Event, Filesystem, ImageKind, ImageRef, Options, PLAN_VERSION, Plan, Scheme,
@@ -260,7 +318,7 @@ mod tests {
 
     use super::{
         CancelHandle, DbusTransport, EventStream, HelperTransport, IpcError, MockTransport,
-        PkexecTransport, Started, TransportChoice, open_helper, start_with_fallback,
+        PkexecTransport, SaveRequest, Started, TransportChoice, open_helper, start_with_fallback,
     };
 
     fn plan() -> Plan {
@@ -413,6 +471,30 @@ mod tests {
         fn assert_transport<T: HelperTransport>() {}
         assert_transport::<DbusTransport>();
         assert_transport::<PkexecTransport>();
+    }
+
+    #[test]
+    fn a_save_over_the_pkexec_choice_refuses_without_falling_back() {
+        // Slice 9c: `StartSave` is a system-bus method; the one-shot
+        // pkexec mode has no save channel, so the choice refuses with
+        // an explicit `Unavailable` instead of spawning anything.
+        let mut transport = open_helper(|| false);
+        let request = SaveRequest {
+            device: "/dev/sdz".to_string(),
+            format: furus_proto::SaveFormat::Vhd,
+            length: 32_010_928_128,
+        };
+        let path = std::env::temp_dir().join(format!("furus-ipc-save-{}-fd.vhd", process::id()));
+        let fd: OwnedFd = std::fs::File::create(&path)
+            .expect("the fixture file creates")
+            .into();
+        // The descriptor is all that travels; the scratch name is gone
+        // immediately (the open handle keeps the inode alive).
+        std::fs::remove_file(&path).expect("the fixture file removes");
+        let error = transport.start_save(&request, fd).expect_err("refuses");
+        assert!(
+            matches!(error, IpcError::Unavailable(message) if message.contains("no save channel"))
+        );
     }
 
     #[test]

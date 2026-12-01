@@ -25,6 +25,10 @@ export component MainWindow inherits Window {
     in property <[string]> device-model;
     in-out property <string> device-current;
     in property <string> device-info;
+    // Slice 9c: the drive-save action beside the device selector. Rust
+    // owns the enablement matrix (a device, no run, no busy dialog);
+    // this file only mirrors it.
+    in property <bool> save-enabled: false;
     // Slice 7b: reveals fixed/internal disks in the device list. Rust
     // re-filters the snapshot and owns the warning and the plan value.
     in-out property <bool> show-all-checked;
@@ -152,6 +156,8 @@ export component MainWindow inherits Window {
 
     // ---- UI -> Rust (every state change goes back through GuiState) ----
     callback device-selected(string);
+    // Slice 9c: the drive-save action beside the device selector.
+    callback save-clicked();
     // Slice 7b: the show-all checkbox routes through Rust like every
     // other toggle.
     callback show-all-toggled();
@@ -233,6 +239,14 @@ export component MainWindow inherits Window {
                 current-value <=> root.device-current;
                 enabled: root.form-enabled;
                 selected(value) => { root.device-selected(value); }
+            }
+            // Slice 9c: Rufus 4.16's "Save drive to image". A short
+            // caption like the neighbouring "CHECKSUM" button; the
+            // reason a click is refused lives in the status line.
+            Button {
+                text: "SAVE";
+                enabled: root.save-enabled;
+                clicked => { root.save-clicked(); }
             }
         }
 

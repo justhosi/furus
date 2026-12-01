@@ -81,14 +81,19 @@ pub enum StepLabel {
     Bootloader,
     /// `finalize` on the wire, `finalise` on screen.
     Finalise,
+    /// `save`, the read-only device export (S40 4.16 slice 9c): the
+    /// helper's save stream reports this op tag instead of a plan's
+    /// write-step tags.
+    Save,
 }
 
 impl StepLabel {
     /// Map a helper wire `op` tag onto its display label.
     ///
-    /// Only the seven tags the helper's `op_tag` writes are accepted; an
-    /// unknown tag returns `None` and the caller keeps the last known label
-    /// instead of inventing one.
+    /// Only the tags the helper writes are accepted: the plan run's
+    /// seven `op_tag` spellings plus the save stream's `save` (slice
+    /// 9c). An unknown tag returns `None` and the caller keeps the
+    /// last known label instead of inventing one.
     #[must_use]
     pub fn from_op(op: &str) -> Option<Self> {
         match op {
@@ -99,6 +104,7 @@ impl StepLabel {
             "write" => Some(Self::Write),
             "bootloader" => Some(Self::Bootloader),
             "finalize" => Some(Self::Finalise),
+            "save" => Some(Self::Save),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl StepLabel {
             Self::Write => "write",
             Self::Bootloader => "bootloader",
             Self::Finalise => "finalise",
+            Self::Save => "save",
         }
     }
 }
@@ -412,6 +419,26 @@ impl Run {
         };
         self.track = ProgressTrack::default();
         Ok(&prepared.plan)
+    }
+
+    /// Start a drive save (S40 4.16 slice 9c): the machine goes
+    /// straight to `Running` — a save has no plan and no confirmation
+    /// gate; the helper's `StartSave` is authorized by polkit on its
+    /// own read action. The helper's `save` progress events then map
+    /// onto [`StepLabel::Save`], and [`Run::cancel`] ends the save
+    /// exactly like a write.
+    pub fn begin_save(&mut self) -> Result<(), RunError> {
+        if self.state != RunState::Idle {
+            return Err(RunError::NotIdle);
+        }
+        self.state = RunState::Running {
+            step: None,
+            percent: None,
+            rate: None,
+            eta: None,
+        };
+        self.track = ProgressTrack::default();
+        Ok(())
     }
 
     /// Consume one helper event.

@@ -61,7 +61,10 @@ use furus_gui::clipboard::ClipboardOutcome;
 use furus_gui::config_bridge::GuiPrefs;
 use furus_gui::devices::{INTERNAL_DISK_WARNING, discover_candidates};
 use furus_gui::i18n_bridge::LocaleCatalog;
-use furus_gui::ipc::{IpcError, PkexecTransport, open_helper_with_cancel, start_with_fallback};
+use furus_gui::ipc::{
+    HelperTransport, IpcError, PkexecTransport, SaveRequest, open_helper, open_helper_with_cancel,
+    start_with_fallback,
+};
 use furus_gui::picker::PickerOutcome;
 use furus_gui::run::{CancelRequest, DeviceFacts, LogEntry, Run, RunState};
 use furus_gui::state::{GuiState, WindowsImageOption};
@@ -958,6 +961,18 @@ fn prefer_system_bus() -> bool {
 enum RunMessage {
     Event(Result<Event, IpcError>),
     Failed(String),
+    /// Slice 9c: the save dialog delivered a destination, the helper
+    /// accepted `StartSave`, and the save is now the run in flight.
+    SaveStarted {
+        output: String,
+    },
+    /// Slice 9c: the save never started (the dialog was cancelled, the
+    /// destination was refused, or the helper was unavailable). The
+    /// optional note is the status-line explanation; the busy flag is
+    /// cleared either way.
+    SaveAbandoned {
+        note: Option<String>,
+    },
     Stop,
 }
 
@@ -1003,6 +1018,98 @@ fn run_worker(plan: Plan, bridge: CancelBridge, sender: mpsc::Sender<RunMessage>
         }
         Err(error) => {
             let _ = sender.send(RunMessage::Failed(error.to_string()));
+        }
+    }
+}
+
+/// The save worker (slice 9c): pick the destination on the blocking
+/// dialog thread, open it with the export rules, and start the
+/// helper's `StartSave` over the system bus. Every failure before the
+/// session exists publishes [`RunMessage::SaveAbandoned`] — the run
+/// machine stays `Idle`, the form stays unlocked and the busy flag is
+/// cleared by the dispatcher — so only an accepted save locks the UI.
+///
+/// The overwrite decision is the dialog's own replacement
+/// confirmation (`save::overwrite_policy`); the destination is opened
+/// by this unprivileged side with `furus_core::export::open_output`
+/// and handed over as an fd, exactly like the CLI's `furus save`.
+fn save_worker(
+    device: String,
+    length: u64,
+    default_name: String,
+    bridge: CancelBridge,
+    sender: mpsc::Sender<RunMessage>,
+) {
+    let abandoned = |note: Option<String>| RunMessage::SaveAbandoned { note };
+    let path = match furus_gui::picker::pick_save_path(&default_name, false) {
+        PickerOutcome::Selected(path) => path,
+        PickerOutcome::Cancelled => {
+            // The user's decision; the form never changes.
+            let _ = sender.send(abandoned(None));
+            return;
+        }
+        PickerOutcome::Unavailable(message) => {
+            let _ = sender.send(abandoned(Some(message)));
+            return;
+        }
+    };
+    let format = furus_gui::save::format_from_extension(&path);
+    let overwrite = match furus_gui::save::overwrite_policy(true, &path) {
+        Ok(overwrite) => overwrite,
+        Err(message) => {
+            let _ = sender.send(abandoned(Some(message)));
+            return;
+        }
+    };
+    let file = match furus_core::export::open_output(&path, overwrite) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = sender.send(abandoned(Some(format!(
+                "Could not open the save destination {}: {error}",
+                path.display()
+            ))));
+            return;
+        }
+    };
+
+    let request = SaveRequest {
+        device,
+        format,
+        length,
+    };
+    // A save runs over the system bus only: the one-shot pkexec mode has
+    // no save channel, so `open_helper`'s choice reports a missing bus as
+    // an explicit `Unavailable` instead of falling back.
+    let mut transport = open_helper(prefer_system_bus);
+    match transport.start_save(&request, file.into()) {
+        Ok(started) => {
+            bridge.install({
+                let cancel = started.cancel.clone();
+                move || {
+                    let _ = cancel.cancel();
+                }
+            });
+            // Ordered through the same channel as the events below: the
+            // dispatcher switches the run into its save shape before the
+            // first event is applied.
+            if sender
+                .send(RunMessage::SaveStarted {
+                    output: path.display().to_string(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            for event in started.events {
+                if sender.send(RunMessage::Event(event)).is_err() {
+                    break;
+                }
+            }
+        }
+        Err(error) => {
+            let _ = sender.send(abandoned(Some(format!(
+                "Could not start the device save: {error}"
+            ))));
         }
     }
 }
@@ -1069,6 +1176,11 @@ struct Session {
     run: Run,
     cancel_bridge: CancelBridge,
     run_started: Option<Instant>,
+    /// Slice 9c: set while a save dialog/save start is being prepared,
+    /// so a second SAVE click (and a racing START) cannot open a second
+    /// dialog or steal the run. Cleared by the dispatcher when the save
+    /// is abandoned or has started.
+    save_busy: Arc<AtomicBool>,
     checksum: ChecksumCoordinator,
     checksum_visible: bool,
     checksum_result: Option<ChecksumResult>,
@@ -1138,6 +1250,7 @@ impl Session {
             run: Run::new(),
             cancel_bridge: CancelBridge::default(),
             run_started: None,
+            save_busy: Arc::new(AtomicBool::new(false)),
             checksum: ChecksumCoordinator::default(),
             checksum_visible: false,
             checksum_result: None,
@@ -1402,6 +1515,18 @@ impl Session {
                 self.note = Some(format!("Could not start helper: {text}"));
                 finish_run_as_failed(self, "ipc", text);
             }
+            RunMessage::SaveStarted { output } => {
+                self.begin_save(&output);
+                // The run now locks the form (and disables SAVE); the
+                // dialog-phase flag has done its job.
+                self.save_busy.store(false, Ordering::Release);
+            }
+            RunMessage::SaveAbandoned { note } => {
+                if let Some(note) = note {
+                    self.note = Some(note);
+                }
+                self.save_busy.store(false, Ordering::Release);
+            }
             RunMessage::Stop => {}
         }
     }
@@ -1410,6 +1535,39 @@ impl Session {
         self.new_run();
         self.start_pending_digest = false;
         self.note = None;
+    }
+
+    /// Gather the facts the save worker needs before the dialog opens:
+    /// the device path, its inspected capacity (`DeviceSelection`'s
+    /// discovery facts — the helper re-checks them against the opened
+    /// node, so nothing is duplicated) and the suggested file name.
+    /// Refuses without a selection.
+    fn save_request(&self) -> Result<(String, u64, String), String> {
+        let Some(device) = self.state.device.as_ref() else {
+            return Err("Select a device to save.".to_string());
+        };
+        Ok((
+            device.path.clone(),
+            device.size_bytes,
+            furus_gui::save::default_save_filename(
+                &device.path,
+                &furus_gui::save::current_date_compact(),
+            ),
+        ))
+    }
+
+    /// Switch the run machine into its save shape (slice 9c) and name
+    /// the destination in the status line. The click handler has
+    /// already retired a finished run and cloned the fresh cancel
+    /// bridge, so the machine is `Idle` here; a refusal is surfaced
+    /// and nothing else changes.
+    fn begin_save(&mut self, output: &str) {
+        if let Err(error) = self.run.begin_save() {
+            self.note = Some(error.to_string());
+            return;
+        }
+        self.run_started = Some(Instant::now());
+        self.note = Some(format!("Saving to {output}…"));
     }
 
     /// Persist GUI-only prefs and surface a save failure in the status line.
@@ -1634,6 +1792,14 @@ fn render(session: &Session, ui: &MainWindow) {
     ui.set_start_enabled(state.start_enabled() && run_view.start_enabled);
     ui.set_close_enabled(run_view.close_enabled);
 
+    // Slice 9c: the drive-save button mirrors the pure enablement
+    // matrix (a device, no run in flight, no save dialog open), and a
+    // disabled button carries its reason in the status line.
+    let run_active = session.run.configuration_locked();
+    let save_busy = session.save_busy.load(Ordering::Acquire);
+    let save_enabled =
+        furus_gui::save::save_button_enabled(state.device.is_some(), run_active, save_busy);
+
     let confirming = matches!(session.run.state(), RunState::Confirming);
     ui.set_confirm_visible(confirming);
     if confirming {
@@ -1668,6 +1834,16 @@ fn render(session: &Session, ui: &MainWindow) {
         status.push('\n');
         status.push_str(terminal);
     }
+    if !save_enabled
+        && let Some(reason) =
+            furus_gui::save::save_disabled_reason(state.device.is_some(), run_active, save_busy)
+    {
+        status.push('\n');
+        status.push_str("Save drive to image: ");
+        status.push_str(reason);
+        status.push('.');
+    }
+    ui.set_save_enabled(save_enabled);
     ui.set_status_text(SharedString::from(status_with_device_warning(
         &status,
         session.note.as_deref(),
@@ -1990,6 +2166,64 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
         });
     }
     {
+        // Slice 9c: the "SAVE" drive-to-image action. Like SELECT, the
+        // dialog is synchronous and runs on a dedicated worker thread;
+        // the session-owned busy flag prevents a second dialog (and a
+        // racing START) while one is open. The outcome rides the run
+        // channel, so the run dispatcher — the only place `Run` is
+        // mutated — applies SaveStarted/SaveAbandoned and the event
+        // stream in order. A finished run is retired *before* the
+        // fresh cancel bridge is cloned, so the worker installs its
+        // `Cancel` handle into exactly the bridge the new run owns.
+        let session = session.clone();
+        let weak = ui.as_weak();
+        let run_tx = run_tx.clone();
+        ui.on_save_clicked(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let (request, bridge) = {
+                let mut guard = session.borrow_mut();
+                if guard.save_busy.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if matches!(guard.run.state(), RunState::Finished(_)) {
+                    guard.new_run();
+                }
+                let request = guard.save_request();
+                let bridge = guard.cancel_bridge.clone();
+                (request, bridge)
+            };
+            let sender = run_tx.clone();
+            match request {
+                Ok((device, length, default_name)) => {
+                    render(&session.borrow(), &ui);
+                    // `render` rewrites the status from state on every
+                    // pass; set the dialog hint after it so the user
+                    // sees where the window is while the dialog is up.
+                    ui.set_status_text(SharedString::from("Choose where to save the drive image…"));
+                    if let Err(error) = thread::Builder::new()
+                        .name("furus-save".to_string())
+                        .spawn(move || save_worker(device, length, default_name, bridge, sender))
+                    {
+                        let mut guard = session.borrow_mut();
+                        guard.save_busy.store(false, Ordering::Release);
+                        guard.note = Some(format!("Could not start the save worker: {error}"));
+                        drop(guard);
+                        render(&session.borrow(), &ui);
+                    }
+                }
+                Err(message) => {
+                    let mut guard = session.borrow_mut();
+                    guard.save_busy.store(false, Ordering::Release);
+                    guard.note = Some(message);
+                    drop(guard);
+                    render(&session.borrow(), &ui);
+                }
+            }
+        });
+    }
+    {
         let session = session.clone();
         let sender = checksum_sender.clone();
         let weak = ui.as_weak();
@@ -2215,6 +2449,19 @@ fn run_gui(startup_path: Option<PathBuf>) -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            // Slice 9c: a save dialog is open (or its `StartSave` is
+            // being authorized); START would steal the run the save is
+            // about to occupy, so it waits with an explanation instead.
+            if session.borrow().save_busy.load(Ordering::Acquire) {
+                let mut guard = session.borrow_mut();
+                guard.note = Some(
+                    "A drive save is being prepared; finish or cancel it before starting a write."
+                        .to_string(),
+                );
+                drop(guard);
+                render(&session.borrow(), &ui);
+                return;
+            }
             // Slice 7b: a non-removable (fixed) device is confirmed by
             // typing its serial before anything is planned; on OK the
             // flow continues exactly as this handler would have.

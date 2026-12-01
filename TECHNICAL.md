@@ -6065,3 +6065,90 @@ forbidden crate-wide (the workspace `deny` holds; no new `allow`).
   and the partial-file sentence is the helper's only cleanup statement
   — the caller's file is never touched, which is the contract, not a
   gap.
+
+### slice 9/9 part c: GUI save action
+
+The GUI half of the read-only device export (Rufus 4.16's "Save drive
+to image"): a **SAVE** button beside the drive selector that picks a
+destination with a save dialog, opens it with the export rules, and
+streams the helper's `StartSave` events into the existing run
+machinery. The write path's UI logic is reused rather than forked:
+`Run::begin_save` moves the same state machine straight to `Running`
+(a save has no plan and no confirmation gate — polkit authorizes the
+helper's `StartSave` on its own `org.furuslinux.read-device` action),
+the helper's `save`-tagged progress maps onto a new
+`StepLabel::Save`, `Run::cancel` and the footer Cancel button cancel a
+save exactly like a write, and `run_view`/`render` render it unchanged.
+
+**Everything that decides** is pure and headless-tested in the new
+`furus_gui::save` module; the Slint side only mirrors:
+- `format_from_extension` — `.vhd` (ASCII case-insensitive) means
+  Fixed VHD, everything else (`.img`, no extension) is raw, the same
+  default `furus save` applies;
+- `default_save_filename(path, date_compact)` —
+  `<device-basename>-<YYYYMMDD>.vhd`; the basename is sanitised
+  (non-portable characters → `_`; an empty or all-underscore stem
+  degrades to `device`) and the date is **UTC** via
+  `furus_core::log::format_timestamp` (std has no local timezone
+  database; the name is a suggestion, so a UTC today is honest);
+- `save_button_enabled` / `save_disabled_reason` — the matrix
+  (device selected ∧ no run in flight ∧ no save dialog open), with the
+  first blocking reason appended to the status line when disabled;
+- `overwrite_policy(confirmed, path)` — an existing destination is
+  replaced only when **the dialog itself confirmed the replacement**
+  (the portal's save mode, `zenity --confirm-overwrite` and
+  `kdialog --getsavefilename` all ask before returning). The existence
+  probe is `symlink_metadata`, matching
+  `furus_core::export::open_output`, which then applies its own rules
+  again on the opened handle.
+
+**Dialog** (`picker::pick_save_path`): the XDG portal
+`FileChooser.SaveFile` with `current_name` and an extension-hint
+filter list (`vhd_only_hint` restricts the hint to `*.vhd`), falling
+back to `zenity --file-selection --save --confirm-overwrite
+--filename=…` then `kdialog --getsavefilename` under the picker's
+established chain rules (a user cancel is terminal; only a technical
+failure falls through). A non-absolute result is refused instead of
+opening a second dialog. `portal_open` was factored into a shared
+`portal_file_dialog` so the save variant adds only `current_name` and
+the `SaveFile` method; `legacy_pick` now takes owned argument strings.
+
+**Transport** (`ipc`): `SaveRequest { device, format, length }` plus a
+`HelperTransport::start_save(request, fd)` trait method whose default
+is `Unavailable`; `TransportChoice::Pkexec` refuses explicitly (the
+one-shot pkexec mode has no save channel — **a save is D-Bus only**).
+`DbusTransport::start_save` mirrors `start`: both signal streams are
+subscribed before `StartSave`, the reply's sender becomes the watched
+owner (a release/replacement fails the run closed), and the shared
+event pump was factored out of `run_session` as generic
+`stream_events` (zbus 6 yields plain `Message` from `SignalStream` and
+typed `NameOwnerChanged` from the generated stream). The GUI opens the
+destination itself (`open_output`, symlink refusal, create-new at
+0600, dev/ino-validated overwrite) and passes the fd in the method
+call, like the CLI.
+
+**Threading** mirrors SELECT: the dialog runs on a dedicated
+`furus-save` worker thread; a session-owned `save_busy` flag prevents
+a second dialog *and* a racing START (START refuses with an
+explanation while a save is being prepared). `SaveStarted` /
+`SaveAbandoned` ride the existing run channel, so the run dispatcher —
+the only place `Run` is mutated — applies them in order with the
+events; only an *accepted* save locks the form, every pre-session
+failure (dialog cancelled, destination refused, helper unavailable)
+abandons silently or with a note and leaves the run `Idle`. A finished
+run is retired before the fresh cancel bridge is cloned, so the
+worker's `Cancel` handle lands in exactly the bridge the new run owns.
+
+**Honest limits**: this environment has **no file dialog, no system
+bus and no polkit**, so no dialog, no live helper round trip and no
+polkit prompt was exercised; the fd plumbing is the helper side's
+direct-call harness from slice 9b, and this slice's proof is the
+pure-decision tests, the picker/transport unit tests and the
+session-level run-channel tests (which feed `RunMessage`s the worker
+would publish). **Cancel during the authorization wait is not wired
+for save**: the D-Bus transport has no early-cancel seam (that is the
+pkexec path's `authorization_cancel`), so `Cancel` fires only once the
+session id exists, via `bridge.install`; while `start_save` blocks on
+polkit the form stays unlocked and the busy flag keeps the buttons
+consistent. The partial-destination ownership statement is the
+helper's ("left as is", slice 9b); the GUI adds no cleanup of its own.
