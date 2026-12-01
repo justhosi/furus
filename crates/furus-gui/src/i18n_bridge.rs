@@ -31,6 +31,7 @@ pub const DEFAULT_LOCALE: &str = "en-US";
 /// The English literal is used only when the catalog returns the msgid
 /// unchanged (i.e. the id is not translated anywhere in that catalog).
 pub const CAPTIONS: &[(&str, &str)] = &[
+    ("MSG_138", "Language"),
     ("IDS_DEVICE_TXT", "Device"),
     ("IDS_BOOT_SELECTION_TXT", "Boot selection"),
     ("IDS_PARTITION_TYPE_TXT", "Partition scheme"),
@@ -43,12 +44,48 @@ pub const CAPTIONS: &[(&str, &str)] = &[
     ("IDS_LABEL_TXT", "Volume label"),
     ("IDC_EXTENDED_LABEL", "Create extended label and icon files"),
     ("IDC_QUICK_FORMAT", "Quick format"),
+    (
+        "IDC_UEFI_MEDIA_VALIDATION",
+        "Enable runtime UEFI media validation",
+    ),
     ("IDC_BAD_BLOCKS", "Check device for bad blocks"),
     ("IDC_START", "Start"),
     // `MSG_007` is the Cancel button in `IDD_DIALOG`; `IDCANCEL` is Close.
     // See TECHNICAL.md's S38 caption-ID deviation note.
     ("MSG_007", "Cancel"),
     ("IDCANCEL", "Close"),
+    ("MSG_327", "Windows User Experience"),
+    ("MSG_328", "Customize Windows installation?"),
+    (
+        "MSG_329",
+        "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0",
+    ),
+    (
+        "MSG_330",
+        "Remove requirement for an online Microsoft account",
+    ),
+    ("MSG_333", "Create a local account with username:"),
+    (
+        "MSG_334",
+        "Set regional options to the same values as this user's",
+    ),
+    (
+        "MSG_324",
+        "QoL improvements (Don't force Copilot, OneDrive, Outlook, Fast Startup, etc.)",
+    ),
+    (
+        "MSG_323",
+        "Apply SkuSiPolicy.p7b on installation (See KB5042562)",
+    ),
+    (
+        "MSG_331",
+        "Disable data collection (Skip privacy questions)",
+    ),
+    ("MSG_335", "Disable BitLocker automatic device encryption"),
+    (
+        "MSG_350",
+        "Use 'Windows CA 2023' signed bootloaders (Requires a compatible target PC)",
+    ),
 ];
 
 /// Private-use marker for a literal `&` while accelerator markers are
@@ -83,6 +120,7 @@ pub fn sanitize_caption(text: &str) -> String {
 /// locale combo and the `rtl` flag stay meaningful offline.
 const EMBEDDED_CATALOG: &str = "v 4.14\n\
 l \"en-US\" \"English (English)\"\n\
+t MSG_138 \"Language\"\n\
 t IDS_DEVICE_TXT \"Device\"\n\
 t IDS_BOOT_SELECTION_TXT \"Boot selection\"\n\
 t IDS_PARTITION_TYPE_TXT \"Partition scheme\"\n\
@@ -95,10 +133,22 @@ t IDS_IMAGE_OPTION_TXT \"Image option\"\n\
 t IDS_LABEL_TXT \"Volume label\"\n\
 t IDC_EXTENDED_LABEL \"Create extended label and icon files\"\n\
 t IDC_QUICK_FORMAT \"Quick format\"\n\
+t IDC_UEFI_MEDIA_VALIDATION \"Enable runtime UEFI media validation\"\n\
 t IDC_BAD_BLOCKS \"Check device for bad blocks\"\n\
 t IDC_START \"Start\"\n\
 t MSG_007 \"Cancel\"\n\
 t IDCANCEL \"Close\"\n\
+t MSG_327 \"Windows User Experience\"\n\
+t MSG_328 \"Customize Windows installation?\"\n\
+t MSG_329 \"Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0\"\n\
+t MSG_330 \"Remove requirement for an online Microsoft account\"\n\
+t MSG_333 \"Create a local account with username:\"\n\
+t MSG_334 \"Set regional options to the same values as this user's\"\n\
+t MSG_324 \"QoL improvements (Don't force Copilot, OneDrive, Outlook, Fast Startup, etc.)\"\n\
+t MSG_323 \"Apply SkuSiPolicy.p7b on installation (See KB5042562)\"\n\
+t MSG_331 \"Disable data collection (Skip privacy questions)\"\n\
+t MSG_335 \"Disable BitLocker automatic device encryption\"\n\
+t MSG_350 \"Use 'Windows CA 2023' signed bootloaders (Requires a compatible target PC)\"\n\
 l \"de-DE\" \"German (Deutsch)\"\n\
 b \"en-US\"\n\
 t IDS_DEVICE_TXT \"Gerät\"\n\
@@ -115,6 +165,7 @@ b \"en-US\"\n\
 l \"fa-IR\" \"Persian (پارسی)\"\n\
 a \"r\"\n\
 b \"en-US\"\n\
+t MSG_138 \"زبان\"\n\
 t IDS_DEVICE_TXT \"درایو USB (حافظه فلش یا سایر ابزارهای ذخیره‌سازی قابل‌حمل)\"\n\
 t IDS_BOOT_SELECTION_TXT \"نوع راه‌اندازی (Boot)\"\n\
 t IDS_PARTITION_TYPE_TXT \"نوع پارتیشن\"\n\
@@ -127,10 +178,22 @@ t IDS_IMAGE_OPTION_TXT \"تنظیمات ایمیج\"\n\
 t IDS_LABEL_TXT \"نام دلخواه برای درایو USB\"\n\
 t IDC_EXTENDED_LABEL \"ایجاد آیکون و نام‌گذاری درایو USB با استفاده از فایل autorun.inf\"\n\
 t IDC_QUICK_FORMAT \"فرمت کردن سریع (Quick format)\"\n\
-t IDC_BAD_BLOCKS \"بررسی وجود بدسکتور در درایو به روشی\"\n\
+t IDC_UEFI_MEDIA_VALIDATION \"فغال سازی زمان اجرا UEFI media  تایید\"\n\
+t IDC_BAD_BLOCKS \"بررسی وجود بدسکتور در درایو به روش\u{650}\"\n\
 t IDC_START \"شروع\"\n\
 t MSG_007 \"لغو\"\n\
 t IDCANCEL \"خروج\"\n\
+t MSG_327 \"تجربه کاربری ویندوز\"\n\
+t MSG_328 \"شخصی سازی نصب ویندوز؟\"\n\
+t MSG_329 \"نیاز به رم 4 گیگابایتی، Secure Boot و TPM 2.0 را حذف کنید\"\n\
+t MSG_330 \"نیاز به حساب آنلاین مایکروسافت را حذف کنید\"\n\
+t MSG_333 \"یک حساب کاربری محلی با نام کاربری ایجاد کنید:\"\n\
+t MSG_334 \"گزینه های منطقه ای را روی همان مقادیر این کاربر تنظیم کنید\"\n\
+t MSG_324 \"بهبود های QoL (Don't force Copilot, OneDrive, Outlook, Fast Startup, etc.)\"\n\
+t MSG_323 \"اعمال کردن SkuSiPolicy.p7b در هنگام نصب کردن  (نگاه کردن به KB5042562)\"\n\
+t MSG_331 \"غیرفعال کردن جمع آوری داده ها (رد شدن از سوالات حریم خصوصی)\"\n\
+t MSG_335 \"رمزگذاری خودکار دستگاه BitLocker را غیرفعال کنید\"\n\
+t MSG_350 \"استفاده از بوتلودر امضا شده 'Windows CA 2023' (نیازمند به یک کامپیوتر سازگار است)\"\n\
 l \"ur-PK\" \"Urdu (اردو)\"\n\
 a \"r\"\n\
 b \"en-US\"\n";
@@ -418,12 +481,21 @@ t CAP \"&Start && \u{202b}x\u{202c}\"\n";
             );
         }
 
-        // Every caption has a real fa-IR entry in the embedded catalog, so a
-        // dev build without FHS assets never falls back to an English label.
         for (id, english) in CAPTIONS {
+            let from_asset = real.translate("fa-IR", id);
             let text = embedded.translate("fa-IR", id);
+            assert_eq!(
+                from_asset, text,
+                "{id}: embedded fallback must match the shipped asset"
+            );
             assert_ne!(text, *english, "{id}: English default leaked into fa-IR");
             assert_ne!(text, *id, "{id}: untranslated id leaked into fa-IR");
         }
+        // Clean English fallback keys pass through the sanitizer untouched.
+        assert_eq!(
+            embedded.translate("en-US", "Show all devices"),
+            "Show all devices"
+        );
+        assert_eq!(embedded.translate("en-US", "&SAVE"), "SAVE");
     }
 }

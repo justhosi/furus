@@ -316,17 +316,16 @@ impl<'a> PeImage<'a> {
             .unwrap_or(&[])
     }
 
-    /// The Authenticode SHA-256 image hash: the standard PE image digest
-    /// — the whole file in order, except the 4-byte `CheckSum` field,
-    /// the 8-byte security data-directory entry and the certificate
-    /// table range `[VirtualAddress, VirtualAddress+Size)` when the size
-    /// is non-zero.
+    /// The Authenticode SHA-256 image hash per Microsoft's PE Authenticode
+    /// specification:
     ///
-    /// Refuses (rather than hashes garbage) when `SizeOfHeaders`
-    /// overruns the file, when the certificate range overruns the file,
-    /// or when any of those ranges overlap in a way that is not a clean
-    /// exclusion (cert table vs checksum/security-directory/section
-    /// data).
+    /// 1. Headers `[0..SizeOfHeaders]`, skipping the 4-byte `CheckSum` and
+    ///    the 8-byte `IMAGE_DIRECTORY_ENTRY_SECURITY` entry.
+    /// 2. All sections with `SizeOfRawData > 0`, sorted ascending by
+    ///    `PointerToRawData` (refusing overlapping or out-of-bounds ranges),
+    ///    accumulating `sum_of_bytes_hashed`.
+    /// 3. Trailing extra data in `[sum_of_bytes_hashed .. file_len - cert_size]`,
+    ///    excluding the trailing certificate table cleanly.
     pub(crate) fn authenticode_sha256(&self) -> Result<[u8; 32]> {
         let invalid = |reason: String| crate::error::CoreError::invalid(reason);
         let len = self.bytes.len();
@@ -338,82 +337,109 @@ impl<'a> PeImage<'a> {
                 "PE SizeOfHeaders {size_of_headers} overruns the {len} byte file"
             )));
         }
-        // The always-excluded header fields. Both sit inside the
-        // optional header, which the parser bounds-checked against the
-        // file, so these windows are always in range.
-        let checksum = self.checksum_offset..self.checksum_offset + 4;
-        let secdir = self.security_dir_offset..self.security_dir_offset + 8;
-        // The certificate table is only excluded when it exists.
-        let cert = if self.security_dir_size != 0 {
+        // Both excluded header windows must sit inside [0..SizeOfHeaders],
+        // with CheckSum strictly before IMAGE_DIRECTORY_ENTRY_SECURITY.
+        let checksum_end = self.checksum_offset + 4;
+        let secdir_end = self.security_dir_offset + 8;
+        if checksum_end > self.security_dir_offset || secdir_end > size_of_headers {
+            return Err(invalid(format!(
+                "PE header exclusion windows overrun SizeOfHeaders {size_of_headers}"
+            )));
+        }
+
+        // The certificate table is excluded when present and must sit at the
+        // tail of the file so [sum_of_bytes_hashed .. file_len - cert_size]
+        // cleanly omits it.
+        let cert_size = if self.security_dir_size != 0 {
             let start = usize::try_from(self.security_dir_va).map_err(|_| {
                 invalid("PE certificate table offset is not addressable".to_string())
             })?;
-            let end = start
-                .checked_add(usize::try_from(self.security_dir_size).map_err(|_| {
-                    invalid(
-                        "PE certificate table size does not fit this machine's address space"
-                            .to_string(),
-                    )
-                })?)
-                .ok_or_else(|| {
-                    invalid("PE certificate table range overflows the byte arithmetic".to_string())
-                })?;
+            let size = usize::try_from(self.security_dir_size).map_err(|_| {
+                invalid(
+                    "PE certificate table size does not fit this machine's address space"
+                        .to_string(),
+                )
+            })?;
+            let end = start.checked_add(size).ok_or_else(|| {
+                invalid("PE certificate table range overflows the byte arithmetic".to_string())
+            })?;
             if end > len {
                 return Err(invalid(format!(
                     "PE certificate table ({} bytes at {start}) overruns the {len} byte file",
                     self.security_dir_size
                 )));
             }
-            Some(start..end)
+            if end != len {
+                return Err(invalid(format!(
+                    "PE certificate table ({} bytes at {start}) does not end at EOF ({len}): refusing an ambiguous exclusion",
+                    self.security_dir_size
+                )));
+            }
+            if start < size_of_headers {
+                return Err(invalid(
+                    "PE certificate table overlaps the PE headers: refusing an ambiguous exclusion"
+                        .to_string(),
+                ));
+            }
+            size
         } else {
-            None
+            0
         };
-        if let Some(cert) = &cert {
-            let overlaps = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| {
-                a.start < b.end && b.start < a.end
-            };
-            if overlaps(cert, &checksum) || overlaps(cert, &secdir) {
-                return Err(invalid(
-                    "PE certificate table overlaps the CheckSum field or the security \
-                     data-directory entry: refusing an ambiguous exclusion"
-                        .to_string(),
-                ));
-            }
-            for section in &self.sections {
-                if section.size_of_raw_data == 0 {
-                    continue;
-                }
-                let start = section.pointer_to_raw_data as usize;
-                let raw = start..start + section.size_of_raw_data as usize;
-                if overlaps(cert, &raw) {
-                    return Err(invalid(format!(
-                        "PE section '{}' overlaps the certificate table: refusing an \
-                         ambiguous exclusion",
-                        section.name
-                    )));
-                }
-            }
-        }
-        // Hash in file order, skipping the exclusion windows (sorted,
-        // non-overlapping by the checks above — the two header windows
-        // can never overlap each other because the security entry sits
-        // past the checksum in the optional header).
-        let mut exclusions = vec![checksum, secdir];
-        exclusions.extend(cert);
-        exclusions.sort_by_key(|range| range.start);
+        let hash_end = len - cert_size;
+
+        // a) Hash headers [0..SizeOfHeaders] skipping CheckSum and
+        // IMAGE_DIRECTORY_ENTRY_SECURITY.
         let mut hasher = Sha256::new();
-        let mut at = 0usize;
-        for window in &exclusions {
-            if window.start < at {
-                return Err(invalid(
-                    "PE exclusion windows overlap: refusing an ambiguous Authenticode hash"
-                        .to_string(),
-                ));
+        hasher.update(&self.bytes[..self.checksum_offset]);
+        hasher.update(&self.bytes[checksum_end..self.security_dir_offset]);
+        hasher.update(&self.bytes[secdir_end..size_of_headers]);
+        let mut sum_of_bytes_hashed = size_of_headers;
+
+        // b) Hash all sections with SizeOfRawData > 0 sorted ascending by
+        // PointerToRawData, rejecting overlapping or out-of-bounds ranges.
+        let mut sections: Vec<(usize, usize, &str)> = self
+            .sections
+            .iter()
+            .filter(|section| section.size_of_raw_data > 0)
+            .map(|section| {
+                (
+                    section.pointer_to_raw_data as usize,
+                    section.size_of_raw_data as usize,
+                    section.name.as_str(),
+                )
+            })
+            .collect();
+        sections.sort_by_key(|&(ptr, _, _)| ptr);
+
+        let mut prev_end = size_of_headers;
+        for (ptr, size, name) in sections {
+            let end = ptr.checked_add(size).ok_or_else(|| {
+                invalid(format!(
+                    "PE section '{name}' raw range overflows the byte arithmetic"
+                ))
+            })?;
+            if end > hash_end {
+                return Err(invalid(format!(
+                    "PE section '{name}' ({size} bytes at {ptr}) overlaps the certificate table or overruns the hashable image end ({hash_end})"
+                )));
             }
-            hasher.update(&self.bytes[at..window.start]);
-            at = window.end;
+            if ptr < prev_end {
+                return Err(invalid(format!(
+                    "PE section '{name}' at {ptr} overlaps headers or an earlier section ending at {prev_end}"
+                )));
+            }
+            hasher.update(&self.bytes[ptr..end]);
+            prev_end = end;
+            sum_of_bytes_hashed = sum_of_bytes_hashed.checked_add(size).ok_or_else(|| {
+                invalid("PE Authenticode hashed byte count overflows".to_string())
+            })?;
         }
-        hasher.update(&self.bytes[at..]);
+
+        // c) Hash trailing extra data in [sum_of_bytes_hashed .. file_len - cert_size].
+        if hash_end > sum_of_bytes_hashed {
+            hasher.update(&self.bytes[sum_of_bytes_hashed..hash_end]);
+        }
+
         Ok(hasher.finalize().into())
     }
 }
@@ -1392,5 +1418,145 @@ mod tests {
             paths,
             vec!["/efi/boot/bootia32.efi", "/efi/boot/bootx64.efi"]
         );
+    }
+
+    #[test]
+    fn authenticode_hashes_unsorted_sections_in_ascending_file_offset_order() {
+        // Build a two-section PE where section table entry 0 (.data) sits at
+        // a higher PointerToRawData than section table entry 1 (.text), plus a
+        // zero-size .bss section (PointerToRawData = 0, SizeOfRawData = 0).
+        let mut pe = synthetic_pe(
+            0x8664,
+            &[(".data", b"DDDD"), (".text", b"TTTT"), (".bss", b"")],
+        );
+        // Table starts at 0x58 + 240 = 0x148; SizeOfHeaders = 0x148 + 3 * 40 = 0x1C0.
+        let table = 0x58 + 240;
+        let size_of_headers = table + 3 * 40;
+        // Swap the raw pointers of .data and .text so .data points past .text,
+        // and zero .bss's PointerToRawData.
+        let text_ptr = size_of_headers as u32;
+        let data_ptr = (size_of_headers + 4) as u32;
+        pe[size_of_headers..size_of_headers + 4].copy_from_slice(b"TTTT");
+        pe[size_of_headers + 4..size_of_headers + 8].copy_from_slice(b"DDDD");
+        // Entry 0 (.data) -> data_ptr
+        pe[table + 20..table + 24].copy_from_slice(&data_ptr.to_le_bytes());
+        // Entry 1 (.text) -> text_ptr
+        pe[table + 40 + 20..table + 40 + 24].copy_from_slice(&text_ptr.to_le_bytes());
+        // Entry 2 (.bss) -> 0
+        pe[table + 80 + 20..table + 80 + 24].copy_from_slice(&0u32.to_le_bytes());
+
+        let parsed = PeImage::parse(&pe).expect("unsorted PE parses");
+        let actual = parsed.authenticode_sha256().expect("hashes cleanly");
+
+        // Compute the spec digest directly: headers (minus checksum/secdir) +
+        // .text + .data.
+        let checksum_off = 0x58 + 64;
+        let secdir_off = 0x58 + 112 + 32;
+        let mut expected = Sha256::new();
+        expected.update(&pe[..checksum_off]);
+        expected.update(&pe[checksum_off + 4..secdir_off]);
+        expected.update(&pe[secdir_off + 8..size_of_headers]);
+        expected.update(b"TTTT");
+        expected.update(b"DDDD");
+        let expected: [u8; 32] = expected.finalize().into();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn authenticode_handles_header_and_inter_section_gaps_and_trailing_data() {
+        // Layout:
+        //   [0..size_of_headers] : PE headers (0x198 bytes)
+        //   [0x198..0x200]       : header padding gap (0xAA)
+        //   [0x200..0x210]       : .text (16 bytes of 0x11)
+        //   [0x210..0x240]       : inter-section gap (0xBB)
+        //   [0x240..0x250]       : .data (16 bytes of 0x22)
+        //   [0x250..0x280]       : trailing overlay data (0xCC)
+        //   [0x280..0x2C0]       : certificate table (64 bytes of 0xFF)
+        let mut pe = synthetic_pe(0x8664, &[(".text", &[]), (".data", &[])]);
+        let table = 0x58 + 240;
+        let size_of_headers = table + 2 * 40; // 0x198
+        pe.resize(0x2C0, 0);
+        // Header gap
+        pe[size_of_headers..0x200].fill(0xAA);
+        // .text
+        pe[0x200..0x210].fill(0x11);
+        pe[table + 16..table + 20].copy_from_slice(&16u32.to_le_bytes());
+        pe[table + 20..table + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // Inter-section gap
+        pe[0x210..0x240].fill(0xBB);
+        // .data
+        pe[0x240..0x250].fill(0x22);
+        pe[table + 40 + 16..table + 40 + 20].copy_from_slice(&16u32.to_le_bytes());
+        pe[table + 40 + 20..table + 40 + 24].copy_from_slice(&0x240u32.to_le_bytes());
+        // Trailing overlay
+        pe[0x250..0x280].fill(0xCC);
+        // Certificate table at EOF
+        pe[0x280..0x2C0].fill(0xFF);
+        let pe = with_security_entry(with_checksum(pe, 0xCAFE_BABE), 0x280, 64);
+
+        let parsed = PeImage::parse(&pe).expect("gapped PE parses");
+        let actual = parsed.authenticode_sha256().expect("hashes per spec");
+
+        let checksum_off = 0x58 + 64;
+        let secdir_off = 0x58 + 112 + 32;
+        let sum_of_bytes_hashed = size_of_headers + 16 + 16;
+        let hash_end = 0x2C0 - 64;
+        let mut expected = Sha256::new();
+        expected.update(&pe[..checksum_off]);
+        expected.update(&pe[checksum_off + 4..secdir_off]);
+        expected.update(&pe[secdir_off + 8..size_of_headers]);
+        expected.update(&pe[0x200..0x210]);
+        expected.update(&pe[0x240..0x250]);
+        expected.update(&pe[sum_of_bytes_hashed..hash_end]);
+        let expected: [u8; 32] = expected.finalize().into();
+
+        assert_eq!(actual, expected);
+
+        // Mutating the trailing overlay changes the hash; mutating the cert
+        // table does not.
+        let mut overlay_mut = pe.clone();
+        overlay_mut[0x260] ^= 0x01;
+        assert_ne!(
+            PeImage::parse(&overlay_mut)
+                .unwrap()
+                .authenticode_sha256()
+                .unwrap(),
+            actual
+        );
+        let mut cert_mut = pe;
+        cert_mut[0x2A0] ^= 0x01;
+        assert_eq!(
+            PeImage::parse(&cert_mut)
+                .unwrap()
+                .authenticode_sha256()
+                .unwrap(),
+            actual
+        );
+    }
+
+    #[test]
+    fn authenticode_refuses_overlapping_sections_and_non_trailing_cert_table() {
+        // Overlapping sections: .text and .data share file bytes.
+        let mut overlapping = synthetic_pe(0x8664, &[(".text", b"12345678"), (".data", b"abcd")]);
+        let table = 0x58 + 240;
+        let size_of_headers = (table + 2 * 40) as u32;
+        overlapping[table + 40 + 20..table + 40 + 24]
+            .copy_from_slice(&(size_of_headers + 4).to_le_bytes());
+        let err = PeImage::parse(&overlapping)
+            .expect("parses")
+            .authenticode_sha256()
+            .expect_err("overlapping sections must be refused");
+        assert!(err.to_string().contains("overlaps"), "{err}");
+
+        // Non-trailing certificate table (bytes exist after VirtualAddress + Size).
+        let mut non_trailing =
+            with_security_entry(synthetic_pe(0x8664, &[(".text", b"code")]), 0x200, 32);
+        non_trailing.resize(0x240, 0xEE);
+        let err = PeImage::parse(&non_trailing)
+            .expect("parses")
+            .authenticode_sha256()
+            .expect_err("non-trailing certificate table must be refused");
+        assert!(err.to_string().contains("does not end at EOF"), "{err}");
     }
 }

@@ -1386,7 +1386,9 @@ fn start_save_consults_only_the_read_grant() {
         Arc::new(FixedAuthorizer(false)),
         &sessions,
     );
-    let registry = registry.with_read_authorization(Arc::new(FixedAuthorizer(true)));
+    let registry = registry
+        .with_read_authorization(Arc::new(FixedAuthorizer(true)))
+        .with_regular_save_source_for_test();
     let (fd, dest) = save_destination(&fixture, "read-grant-out.img");
     let session = registry
         .start_save(
@@ -1483,6 +1485,7 @@ fn a_running_write_keeps_a_save_busy_and_a_running_save_keeps_a_write_busy() {
     // shares the write fixture's env, so validation accepts the plan.
     let (good, env, _device) = fixture.good(true);
     let (registry, _emitter) = registry_with(env, Arc::new(FixedAuthorizer(true)), &sessions);
+    let registry = registry.with_regular_save_source_for_test();
     let plan = finalize_only(good);
     let barrier = Arc::new(Barrier::new(2));
     let parked = barrier.clone();
@@ -1547,6 +1550,7 @@ fn only_the_save_owner_may_cancel_it_and_a_cancelled_save_leaves_the_partial_fil
         Arc::new(FixedAuthorizer(true)),
         &sessions,
     );
+    let registry = registry.with_regular_save_source_for_test();
 
     // Park the save between "session exists" and "first byte".
     let barrier = Arc::new(Barrier::new(2));
@@ -1604,6 +1608,7 @@ fn a_save_runs_end_to_end_with_an_fd_and_streams_save_progress() {
         Arc::new(FixedAuthorizer(true)),
         &sessions,
     );
+    let registry = registry.with_regular_save_source_for_test();
 
     let (fd, dest) = save_destination(&fixture, "e2e-out.img");
     let session = registry
@@ -1663,4 +1668,48 @@ fn a_save_runs_end_to_end_with_an_fd_and_streams_save_progress() {
         event,
         Event::Log(line) if line.message.contains("save: wrote")
     )));
+}
+
+#[test]
+fn start_save_refuses_a_regular_file_in_production_configuration() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    // Default production Registry configuration (no test-only regular-file
+    // override): regular files such as /etc/shadow must be refused.
+    let (registry, emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(true)),
+        &sessions,
+    );
+
+    let (fd, dest) = save_destination(&fixture, "prod-refuses-regular-out.img");
+    let session = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect("session starts to report refusal");
+    wait_idle(&registry);
+
+    let completions = wait_completions(&emitter);
+    assert_eq!(completions.len(), 1, "exactly one terminal event");
+    assert_eq!(completions[0].session, session);
+    match &completions[0].outcome {
+        furus_proto::Outcome::Refused { message, .. } => {
+            assert!(
+                message.contains("not a block device"),
+                "unexpected refusal message: {message}"
+            );
+        }
+        other => panic!("production StartSave must refuse regular files, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&dest).expect("the destination reads").len(),
+        0,
+        "no byte may be copied from a refused regular file"
+    );
 }

@@ -861,3 +861,89 @@ fn rtl_persian_captions_render_cleanly() {
     ui.hide()
         .expect("hide must succeed on the offscreen window");
 }
+
+/// Min-height (560x520) renders both the scrollable main form (with advanced
+/// options, log drawer, MS-DOS row and WIM edition row visible) and the
+/// scrollable WUE modal cleanly without clipping past the scrim cap.
+#[test]
+fn min_height_main_form_and_wue_modal_scroll_without_overflow() {
+    const MIN_W: usize = 560;
+    const MIN_H: usize = 520;
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_platform_once();
+    let window = fresh_window();
+    window.set_size(PhysicalSize::new(MIN_W as u32, MIN_H as u32));
+
+    let ui = MainWindow::new().expect("MainWindow must instantiate offscreen");
+    ui.set_locale_model(strings(&["English"]));
+    ui.set_locale_current(SharedString::from("English"));
+    ui.set_device_model(strings(&["/dev/sdb — 8 GB"]));
+    ui.set_device_current(SharedString::from("/dev/sdb — 8 GB"));
+    ui.set_boot_model(strings(&["MS-DOS"]));
+    ui.set_boot_current(SharedString::from("MS-DOS"));
+    ui.set_msdos_visible(true);
+    ui.set_msdos_dir(SharedString::from("/tmp/dos"));
+    ui.set_image_option_visible(true);
+    ui.set_image_option_model(strings(&["Windows To Go"]));
+    ui.set_image_option_current(SharedString::from("Windows To Go"));
+    ui.set_wim_edition_visible(true);
+    ui.set_wim_edition_model(strings(&["Windows 11 Pro"]));
+    ui.set_wim_edition_current(SharedString::from("Windows 11 Pro"));
+    ui.set_scheme_model(strings(&["GPT"]));
+    ui.set_scheme_current(SharedString::from("GPT"));
+    ui.set_target_model(strings(&["UEFI"]));
+    ui.set_target_current(SharedString::from("UEFI"));
+    ui.set_fs_model(strings(&["NTFS"]));
+    ui.set_fs_current(SharedString::from("NTFS"));
+    ui.set_cluster_model(strings(&["4 KB"]));
+    ui.set_cluster_current(SharedString::from("4 KB"));
+    ui.set_passes_model(strings(&["1"]));
+    ui.set_passes_current(SharedString::from("1"));
+    ui.set_advanced_visible(true);
+    ui.set_log_open(true);
+    ui.set_log_text(SharedString::from("line 1\nline 2"));
+
+    ui.show()
+        .expect("show must succeed on the offscreen window");
+    slint::platform::update_timers_and_animations();
+    ui.window().request_redraw();
+
+    let mut form_buf = vec![RgbPixel::default(); MIN_W * MIN_H];
+    let mut redrew = false;
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut form_buf, MIN_W);
+        redrew = true;
+    });
+    assert!(redrew);
+    assert!(form_buf.iter().any(|pixel| *pixel != RgbPixel::default()));
+
+    // Now show the WUE modal at min-height 520px with an error line visible
+    // so its preferred height exceeds the window height and ScrollView caps it
+    // cleanly within parent.height - 32px.
+    ui.set_wue_error(SharedString::from("Validation error line"));
+    ui.set_wue_visible(true);
+    slint::platform::update_timers_and_animations();
+    ui.window().request_redraw();
+
+    let mut wue_buf = vec![RgbPixel::default(); MIN_W * MIN_H];
+    let mut redrew = false;
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut wue_buf, MIN_W);
+        redrew = true;
+    });
+    assert!(redrew);
+
+    // The top 16px margin (y=4) sits on the dimming scrim, while the center
+    // sits on the bounded card.
+    let top_scrim = wue_buf[4 * MIN_W + MIN_W / 2];
+    let center = wue_buf[(MIN_H / 2) * MIN_W + MIN_W / 2];
+    assert_ne!(
+        top_scrim, center,
+        "WUE card must stay capped inside parent.height - 32px at min-height 520px"
+    );
+
+    ui.hide()
+        .expect("hide must succeed on the offscreen window");
+}

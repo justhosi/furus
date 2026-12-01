@@ -543,6 +543,63 @@ fn show_all_toggle_off_keeps_a_surviving_removable_selection() {
     );
 }
 
+/// A stale watcher snapshot whose epoch was superseded by a user selection
+/// must be rejected without overwriting `raw_devices`, so toggling
+/// `show_all` afterwards never resurrects the stale snapshot.
+#[test]
+fn a_stale_rejected_epoch_does_not_overwrite_raw_devices_across_show_all_toggle() {
+    let current = fixture_device("sdb");
+    let stale_removed = fixture_device("sdc");
+    let stale_fixed = fixed_fixture_device("sda");
+    let mut session = Session::new(Discovery {
+        devices: vec![current.clone()],
+        warning: None,
+    });
+    let label = device_label(&current);
+    let new_epoch = session
+        .select_device(&label)
+        .expect("selecting current device advances the epoch");
+    assert!(new_epoch > 0);
+
+    // An in-flight snapshot from the old epoch (0) arrives late and is rejected.
+    let accepted = session.apply_devices(DeviceUpdate {
+        epoch: 0,
+        sequence: 1,
+        devices: vec![stale_fixed, stale_removed],
+        warning: None,
+        error: None,
+    });
+    assert!(!accepted, "stale epoch snapshot must be rejected");
+
+    // Toggling show_all re-filters `raw_devices`: the rejected snapshot must
+    // never appear.
+    session.set_show_all(true);
+    let names_after_on: Vec<&str> = session
+        .device_list
+        .devices()
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(names_after_on, vec!["sdb"]);
+
+    session.set_show_all(false);
+    let names_after_off: Vec<&str> = session
+        .device_list
+        .devices()
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(names_after_off, vec!["sdb"]);
+    assert_eq!(
+        session
+            .state
+            .device
+            .as_ref()
+            .map(|device| device.path.as_str()),
+        Some("/dev/sdb")
+    );
+}
+
 /// Slice 7b end to end at session level: START refuses a fixed device
 /// with a clear serial message and never opens the confirmation gate;
 /// after the typed serial is accepted (the modal's OK equivalent),

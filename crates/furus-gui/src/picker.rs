@@ -417,6 +417,31 @@ fn pick_directory_via_fallbacks() -> PickerOutcome {
     )
 }
 
+fn save_fallback_helpers(default_name: &str) -> Vec<(&'static str, Vec<String>)> {
+    vec![
+        (
+            "zenity",
+            vec![
+                "--file-selection".to_string(),
+                "--save".to_string(),
+                "--confirm-overwrite".to_string(),
+                format!("--filename={default_name}"),
+                "--title=Save drive to image".to_string(),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--title".to_string(),
+                "Save drive to image".to_string(),
+                "--getsavefilename".to_string(),
+                format!("./{default_name}"),
+                "*.vhd *.img|Disk images".to_string(),
+            ],
+        ),
+    ]
+}
+
 /// Legacy save-dialog helpers (slice 9c), same chain rules: zenity's
 /// `--save --confirm-overwrite` with the suggested `--filename`, and
 /// kdialog's `--getsavefilename` (which confirms replacements itself).
@@ -425,28 +450,7 @@ fn pick_directory_via_fallbacks() -> PickerOutcome {
 /// acts on.
 fn pick_save_via_fallbacks(default_name: &str) -> PickerOutcome {
     legacy_pick(
-        vec![
-            (
-                "zenity",
-                vec![
-                    "--file-selection".to_string(),
-                    "--save".to_string(),
-                    "--confirm-overwrite".to_string(),
-                    format!("--filename={default_name}"),
-                    "--title=Save drive to image".to_string(),
-                ],
-            ),
-            (
-                "kdialog",
-                vec![
-                    "--title".to_string(),
-                    "Save drive to image".to_string(),
-                    "--getsavefilename".to_string(),
-                    ".".to_string(),
-                    default_name.to_string(),
-                ],
-            ),
-        ],
+        save_fallback_helpers(default_name),
         "No file picker found: install xdg-desktop-portal (recommended), or zenity/kdialog.",
     )
 }
@@ -477,7 +481,7 @@ fn legacy_pick(
 mod tests {
     use super::{
         LegacyOutcome, PickerOutcome, classify_legacy_output, decode_file_uri, request_object_path,
-        resolve_chain,
+        resolve_chain, save_fallback_helpers,
     };
 
     #[test]
@@ -593,5 +597,34 @@ mod tests {
                 "exit={exit_code:?} stdout={stdout:?}"
             );
         }
+    }
+
+    #[test]
+    fn save_fallback_helpers_pass_kdialog_start_dir_and_filter() {
+        let helpers = save_fallback_helpers("sdb-20261201.vhd");
+        assert_eq!(helpers.len(), 2);
+
+        let (zenity, zenity_args) = &helpers[0];
+        assert_eq!(*zenity, "zenity");
+        assert!(zenity_args.contains(&"--save".to_string()));
+        assert!(zenity_args.contains(&"--confirm-overwrite".to_string()));
+        assert!(zenity_args.contains(&"--filename=sdb-20261201.vhd".to_string()));
+
+        let (kdialog, kdialog_args) = &helpers[1];
+        assert_eq!(*kdialog, "kdialog");
+        let pos = kdialog_args
+            .iter()
+            .position(|arg| arg == "--getsavefilename")
+            .expect("kdialog passes --getsavefilename");
+        assert_eq!(
+            kdialog_args.get(pos + 1).map(String::as_str),
+            Some("./sdb-20261201.vhd"),
+            "first argument after --getsavefilename must be [startDir] with suggested name"
+        );
+        assert_eq!(
+            kdialog_args.get(pos + 2).map(String::as_str),
+            Some("*.vhd *.img|Disk images"),
+            "second argument after --getsavefilename must be [filter]"
+        );
     }
 }

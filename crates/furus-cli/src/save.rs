@@ -128,10 +128,9 @@ fn format_from_output(output: &Path) -> SaveFormat {
 }
 
 /// The advisory source length: a block device's capacity comes from the
-/// same sysfs discovery `plan` uses (`probe_device`), a regular file's
-/// from its own metadata, and anything else is a device-class refusal
-/// (the helper would refuse it too, but the request cannot even name a
-/// length for it).
+/// same sysfs discovery `plan` uses (`probe_device`), and anything else
+/// is a device-class refusal (the helper refuses regular files and
+/// non-sysfs sources too, and only accepts whole block devices).
 fn source_length(device: &Path, sysfs: &SysfsRoot) -> Result<u64, Fail> {
     let meta = std::fs::metadata(device).map_err(|err| Fail {
         exit: Exit::Device,
@@ -152,16 +151,11 @@ fn source_length(device: &Path, sysfs: &SysfsRoot) -> Result<u64, Fail> {
             });
         };
         Ok(facts.size_bytes)
-    } else if meta.is_file() {
-        Ok(meta.len())
     } else {
         Err(Fail {
             exit: Exit::Device,
             kind: "device",
-            message: format!(
-                "{} is neither a block device nor a regular file",
-                device.display()
-            ),
+            message: format!("{} is not a block device", device.display()),
         })
     }
 }
@@ -602,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_regular_file_source_lengths_from_its_own_metadata() {
+    fn a_regular_file_source_is_a_device_class_refusal() {
         let dir = tempfile::tempdir().expect("scratch dir");
         let path = dir.path().join("in.img");
         let mut file = std::fs::OpenOptions::new()
@@ -614,11 +608,15 @@ mod tests {
         file.write_all(b"0123456789").expect("the fixture writes");
         drop(file);
 
-        let length = match source_length(&path, &empty_host_paths().sysfs()) {
-            Ok(length) => length,
-            Err(error) => panic!("a file length: {}", error.message),
-        };
-        assert_eq!(length, 10);
+        let error = source_length(&path, &empty_host_paths().sysfs())
+            .expect_err("a regular file source refuses");
+        assert_eq!(error.exit, Exit::Device);
+        assert_eq!(error.kind, "device");
+        assert!(
+            error.message.contains("is not a block device"),
+            "{:?}",
+            error.message
+        );
     }
 
     #[test]
@@ -634,9 +632,7 @@ mod tests {
             source_length(dir.path(), &paths.sysfs()).expect_err("a directory source refuses");
         assert_eq!(error.exit, Exit::Device);
         assert!(
-            error
-                .message
-                .contains("neither a block device nor a regular file"),
+            error.message.contains("is not a block device"),
             "{:?}",
             error.message
         );

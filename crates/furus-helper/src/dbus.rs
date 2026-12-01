@@ -549,6 +549,10 @@ struct SaveWorker {
     /// The test pause hook (same seam as [`WorkerRun`]'s, so a save
     /// can be parked between "session exists" and "first byte").
     pause: Option<RunPause>,
+    /// Test-only flag permitting regular-file source fixtures; absent in
+    /// non-test production builds.
+    #[cfg(test)]
+    allow_regular_source_for_test: bool,
 }
 
 impl SaveWorker {
@@ -584,6 +588,27 @@ impl SaveWorker {
         }
 
         let mut sink = SignalSink::new(self.emitter.clone());
+        #[cfg(test)]
+        let outcome = if self.allow_regular_source_for_test {
+            save::run_save_for_test(
+                &self.request,
+                self.destination,
+                &self.sysfs,
+                &mut sink,
+                &self.cancel,
+                &id,
+            )
+        } else {
+            save::run_save(
+                &self.request,
+                self.destination,
+                &self.sysfs,
+                &mut sink,
+                &self.cancel,
+                &id,
+            )
+        };
+        #[cfg(not(test))]
         let outcome = save::run_save(
             &self.request,
             self.destination,
@@ -696,6 +721,10 @@ pub struct Registry {
     unmounter: Arc<dyn Unmounter>,
     /// The test pause hook — see [`RunPause`] and `install_run_pause`.
     pause: Mutex<Option<RunPause>>,
+    /// Test-only opt-in for regular-file `StartSave` source fixtures.
+    /// Production binaries never compile this field.
+    #[cfg(test)]
+    allow_regular_save_source_for_test: bool,
 }
 
 impl Registry {
@@ -768,7 +797,17 @@ impl Registry {
             runner,
             unmounter,
             pause: Mutex::new(None),
+            #[cfg(test)]
+            allow_regular_save_source_for_test: false,
         }
+    }
+
+    /// Test-only opt-in allowing regular-file source fixtures in `start_save`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_regular_save_source_for_test(mut self) -> Registry {
+        self.allow_regular_save_source_for_test = true;
+        self
     }
 
     /// Replace the gate [`Registry::start_save`] consults (the
@@ -1030,6 +1069,8 @@ impl Registry {
             emitter: self.emitter.clone(),
             tx,
             pause,
+            #[cfg(test)]
+            allow_regular_source_for_test: self.allow_regular_save_source_for_test,
         };
         match std::thread::Builder::new()
             .name(SAVE_THREAD_NAME.to_owned())

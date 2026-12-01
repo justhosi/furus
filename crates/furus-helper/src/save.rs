@@ -1,5 +1,5 @@
-//! The read-only device save (S40 4.16 slice 9b): stream a device or an
-//! image file into an image container, on the helper, from an fd.
+//! The read-only device save (S40 4.16 slice 9b): stream a whole block
+//! device into an image container, on the helper, from an fd.
 //!
 //! The request arrives over D-Bus (`StartSave`): the *unprivileged*
 //! caller opens its own destination with
@@ -9,8 +9,10 @@
 //! string** — it receives the fd, owns a `File` over it, and writes
 //! there. The source is what the helper opens, and it opens it
 //! read-only (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`),
-//! refusing a symlink leaf and a source that is neither a block device
-//! nor a regular file before the open, on `symlink_metadata`.
+//! refusing a symlink leaf, refusing regular files and non-block nodes
+//! before the open on `symlink_metadata`, and accepting ONLY whole block
+//! devices discovered under sysfs. (Regular-file fixture support exists
+//! strictly under `#[cfg(test)]`.)
 //!
 //! # Why the read side runs no `safety::judge`
 //!
@@ -21,16 +23,16 @@
 //! checks it gets here: (a) the leaf is inspected with
 //! `symlink_metadata` and the open itself carries `O_NOFOLLOW`, so a
 //! link is refused before and during the open (a link may not silently
-//! redirect a root read); (b) only a whole block device or a regular
-//! file is accepted (a directory, fifo, socket or character device
-//! refuses — the export semantics are byte streams over those two node
-//! kinds only): checked on the pre-open leaf, re-checked on the opened
-//! handle; (c) the actual length is re-resolved on the opened
-//! handle/sysfs and must equal the advisory length the caller
-//! planned with, so a size that changed between the caller's inspection
-//! and the run is caught before a byte moves. Mounts do not gate a
-//! read, and no destination path is ever re-resolved here, so nothing
-//! else can silently change under this run.
+//! redirect a root read); (b) in production only a whole block device
+//! discovered under sysfs is accepted (regular files, directories,
+//! FIFOs, sockets, character devices, partitions, and non-sysfs paths
+//! are all refused — checked on the pre-open leaf, against sysfs
+//! discovery, and re-checked on the opened handle via `fstat`); (c) the
+//! actual length is resolved from sysfs and must equal the advisory
+//! length the caller planned with, so a size that changed between the
+//! caller's inspection and the run is caught before a byte moves. Mounts
+//! do not gate a read, and no destination path is ever re-resolved here,
+//! so nothing else can silently change under this run.
 //!
 //! # The event and cancellation plumbing (reused, not reinvented)
 //!
@@ -127,22 +129,51 @@ impl SaveRequest {
     }
 }
 
+/// Which source node kinds [`open_source_with_policy`] permits.
+///
+/// Production builds compile only [`SourceKindPolicy::BlockDeviceOnly`]:
+/// regular files are refused unconditionally so `org.furuslinux.read-device`
+/// can never dump arbitrary root-readable files such as `/etc/shadow`.
+/// Regular-file fixture support exists strictly under `#[cfg(test)]` so unit
+/// tests can exercise streaming, progress, and cancellation without root block
+/// devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKindPolicy {
+    BlockDeviceOnly,
+    #[cfg(test)]
+    AllowRegularFileForTest,
+}
+
 /// Open the save source `O_RDONLY` under the read-side identity rules,
 /// and resolve the source's actual length.
 ///
-/// Returns the opened handle and its length in bytes. See the module
-/// docs for why this is the complete read-side identity check and why
-/// `safety::judge` is deliberately not consulted.
+/// Production accepts ONLY whole block devices discovered under sysfs; regular
+/// files and non-block nodes are refused. See the module docs for why this is
+/// the complete read-side identity check and why `safety::judge` is
+/// deliberately not consulted.
 fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError> {
+    open_source_with_policy(device, sysfs, SourceKindPolicy::BlockDeviceOnly)
+}
+
+fn open_source_with_policy(
+    device: &str,
+    sysfs: &SysfsRoot,
+    policy: SourceKindPolicy,
+) -> Result<(File, u64), CoreError> {
     let path = Path::new(device);
+    let allow_regular = match policy {
+        SourceKindPolicy::BlockDeviceOnly => false,
+        #[cfg(test)]
+        SourceKindPolicy::AllowRegularFileForTest => true,
+    };
 
     // The leaf is inspected first so a symlink is refused with a
-    // sentence about symlinks, and a non-regular, non-block leaf (a
-    // directory, fifo, socket or character device) is refused right
-    // here — cheaply, and, for a FIFO, before the open could ever
-    // park: an `O_RDONLY` open of a FIFO with no writer blocks until
-    // one appears, which would hold the device claim past any
-    // `Cancel`.
+    // sentence about symlinks, and a disallowed node (a regular file in
+    // production, or a directory, fifo, socket or character device) is
+    // refused right here — cheaply, and, for a FIFO, before the open
+    // could ever park: an `O_RDONLY` open of a FIFO with no writer
+    // blocks until one appears, which would hold the device claim past
+    // any `Cancel`.
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(CoreError::invalid(format!(
@@ -150,9 +181,14 @@ fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError
                 path.display()
             )));
         }
-        Ok(meta) if !(meta.is_file() || meta.file_type().is_block_device()) => {
+        Ok(meta) if !(meta.file_type().is_block_device() || (allow_regular && meta.is_file())) => {
+            let reason = if allow_regular {
+                "it is neither a block device nor a regular file"
+            } else {
+                "it is not a block device"
+            };
             return Err(CoreError::invalid(format!(
-                "refusing save source {}: it is neither a block device nor a regular file",
+                "refusing save source {}: {reason}",
                 path.display()
             )));
         }
@@ -160,14 +196,29 @@ fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError
         Err(source) => return Err(CoreError::io(path, source)),
     }
 
+    // Production accepts ONLY whole block devices discovered under sysfs
+    // (partitions, non-`/dev/` block nodes, and files outside sysfs
+    // enumeration refuse before any open).
+    let sysfs_length = if !allow_regular {
+        let probe = furus_linux::probe_device(path, sysfs);
+        let Some(facts) = probe.facts else {
+            return Err(CoreError::invalid(format!(
+                "refusing save source {}: it is not a whole block device discovered under {}",
+                path.display(),
+                sysfs.root.join("class").join("block").display()
+            )));
+        };
+        Some(facts.size_bytes)
+    } else {
+        None
+    };
+
     // Read-only, always: the save never writes a byte to its source,
     // and NOFOLLOW/CLOEXEC keep the open itself honest. NONBLOCK keeps
     // a leaf swapped in after the check above from reintroducing the
     // block: an `O_RDONLY|O_NONBLOCK` open of a FIFO returns at once
     // (a zero-writer handle) instead of waiting for a writer, and the
     // kind re-check on the opened handle below still refuses it.
-    // Regular files and block devices ignore the flag, so it changes
-    // nothing for the two kinds that pass the gate.
     let fd = rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
@@ -180,25 +231,30 @@ fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError
     let file = File::from(fd);
 
     // Node-kind re-check on the *opened handle* (fstat, not a path
-    // re-read): exactly the two node kinds the export streams over.
-    // Belt and braces over the pre-open gate: a leaf swapped in after
-    // that check is caught here, its open having been unblocked by
-    // the NONBLOCK flag above.
+    // re-read): belt and braces over the pre-open gate so a leaf
+    // swapped in after that check is caught here, its open having been
+    // unblocked by the NONBLOCK flag above.
     let meta = file
         .metadata()
         .map_err(|source| CoreError::io(path, source))?;
-    if !(meta.is_file() || meta.file_type().is_block_device()) {
+    if !(meta.file_type().is_block_device() || (allow_regular && meta.is_file())) {
+        let reason = if allow_regular {
+            "it is neither a block device nor a regular file"
+        } else {
+            "it is not a block device"
+        };
         return Err(CoreError::invalid(format!(
-            "refusing save source {}: it is neither a block device nor a regular file",
+            "refusing save source {}: {reason}",
             path.display()
         )));
     }
 
-    // The actual length: a regular file's own fstat; a block device's
-    // sysfs capacity (the same discovery `furus_linux::probe_device`
-    // fills for the front ends — a block node's fstat size is 0). A
-    // block device outside sysfs discovery refuses rather than guessing.
-    let length = if meta.is_file() {
+    // The actual length: a sysfs-discovered whole block device's capacity
+    // (a block node's fstat size is 0); regular-file fixtures exist only
+    // under `#[cfg(test)]`.
+    let length = if let Some(size_bytes) = sysfs_length {
+        size_bytes
+    } else if meta.is_file() {
         meta.len()
     } else {
         let probe = furus_linux::probe_device(path, sysfs);
@@ -243,6 +299,48 @@ pub fn run_save(
     cancel: &exec::Cancel,
     session: &str,
 ) -> Outcome {
+    run_save_with_policy(
+        request,
+        destination,
+        sysfs,
+        sink,
+        cancel,
+        session,
+        SourceKindPolicy::BlockDeviceOnly,
+    )
+}
+
+/// Test-only entry point allowing regular-file fixtures when unit tests
+/// exercise streaming, progress, and cancellation without root block devices.
+#[cfg(test)]
+pub(crate) fn run_save_for_test(
+    request: &SaveRequest,
+    destination: File,
+    sysfs: &SysfsRoot,
+    sink: &mut dyn ProgressSink,
+    cancel: &exec::Cancel,
+    session: &str,
+) -> Outcome {
+    run_save_with_policy(
+        request,
+        destination,
+        sysfs,
+        sink,
+        cancel,
+        session,
+        SourceKindPolicy::AllowRegularFileForTest,
+    )
+}
+
+fn run_save_with_policy(
+    request: &SaveRequest,
+    destination: File,
+    sysfs: &SysfsRoot,
+    sink: &mut dyn ProgressSink,
+    cancel: &exec::Cancel,
+    session: &str,
+    policy: SourceKindPolicy,
+) -> Outcome {
     let session = device_text(session);
     sink.event(&Event::Log(LogLine {
         session: session.clone(),
@@ -255,7 +353,14 @@ pub fn run_save(
 
     // Failures before the stream are plain refusals/failures with no
     // partial destination to explain: nothing was written yet.
-    let (mut source, actual) = match open_source(&request.device, sysfs) {
+    let opened = match policy {
+        SourceKindPolicy::BlockDeviceOnly => open_source(&request.device, sysfs),
+        #[cfg(test)]
+        SourceKindPolicy::AllowRegularFileForTest => {
+            open_source_with_policy(&request.device, sysfs, policy)
+        }
+    };
+    let (mut source, actual) = match opened {
         Ok(opened) => opened,
         Err(error) => return outcome_from_core_error(error),
     };
@@ -422,7 +527,7 @@ mod tests {
             .expect("the request parses");
         let mut sink = VecSink::new();
         let sysfs = SysfsRoot::new(dir.join("no-sysfs"));
-        let outcome = run_save(&request, file, &sysfs, &mut sink, cancel, "s-save");
+        let outcome = run_save_for_test(&request, file, &sysfs, &mut sink, cancel, "s-save");
         (outcome, sink, dest.to_path_buf())
     }
 
@@ -587,7 +692,7 @@ mod tests {
                 events: Vec::new(),
             };
             let sysfs = SysfsRoot::new(dir.path().join("no-sysfs"));
-            let outcome = run_save(&request, file, &sysfs, &mut sink, &cancel, "s-save");
+            let outcome = run_save_for_test(&request, file, &sysfs, &mut sink, &cancel, "s-save");
 
             assert_eq!(outcome, Outcome::Cancelled, "{outcome:?}");
             // Exactly one warn log names the partial file's fate.
@@ -712,6 +817,41 @@ mod tests {
             std::fs::read(&dest).expect("the destination reads").len(),
             0,
             "no byte moved on a refused request"
+        );
+    }
+
+    #[test]
+    fn production_open_source_and_run_save_refuse_a_regular_file() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let data = source_bytes(4096);
+        let secret = seed_source(dir.path(), "shadow-standin", &data);
+        let dest = dir.path().join("out.img");
+        let sysfs = SysfsRoot::new(dir.path().join("no-sysfs"));
+
+        let err = open_source(&secret.display().to_string(), &sysfs)
+            .expect_err("production open_source must refuse regular files");
+        assert!(
+            err.to_string().contains("not a block device"),
+            "unexpected refusal: {err}"
+        );
+
+        let file = open_output(&dest, false).expect("the destination opens");
+        let request = SaveRequest::parse(
+            &secret.display().to_string(),
+            SaveFormat::Raw.as_str(),
+            data.len() as u64,
+        )
+        .expect("the request parses");
+        let mut sink = VecSink::new();
+        let outcome = run_save(&request, file, &sysfs, &mut sink, &Cancel::new(), "s-save");
+        let Outcome::Refused { message, .. } = outcome else {
+            panic!("production run_save must refuse regular files: {outcome:?}");
+        };
+        assert!(message.contains("not a block device"), "{message}");
+        assert_eq!(
+            std::fs::read(&dest).expect("the destination reads").len(),
+            0,
+            "no byte moved on a refused regular file"
         );
     }
 }

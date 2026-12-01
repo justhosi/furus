@@ -365,9 +365,9 @@ pub(crate) enum Command {
         extended_label: bool,
     },
 
-    /// Save a device (or a regular image file) to a raw or fixed-VHD
-    /// image file (Rufus 4.16's "Save drive to image", S40 4.16 slice
-    /// 9b), through the root helper over D-Bus.
+    /// Save a whole block device to a raw or fixed-VHD image file
+    /// (Rufus 4.16's "Save drive to image", S40 4.16 slice 9b), through
+    /// the root helper over D-Bus.
     ///
     /// This unprivileged command opens the destination itself (symlink
     /// refusal, create-new at mode 0600, dev/ino-validated overwrite)
@@ -378,7 +378,7 @@ pub(crate) enum Command {
     /// object per stdout line, exactly like `write`; failures go to
     /// stderr in both modes so the JSONL stream stays parseable.
     Save {
-        /// Source device path, e.g. /dev/sdb (or a regular image file).
+        /// Source whole block device path, e.g. /dev/sdb.
         #[arg(long, value_name = "DEV")]
         device: PathBuf,
         /// Destination image file path (a `.vhd` name defaults the

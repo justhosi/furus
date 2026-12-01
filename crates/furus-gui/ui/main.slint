@@ -12,7 +12,7 @@
 // *value* string (combo models, status text, volume label, device info)
 // comes from Rust.
 
-import { Button, CheckBox, ComboBox, LineEdit, Palette, ProgressIndicator } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
     title: "Furus";
@@ -89,8 +89,15 @@ export component MainWindow inherits Window {
     in-out property <bool> hash-sha512-checked;
     // Static captions are translated in Rust; the English source ids live
     // in the Rust i18n bridge, not in this file.
+    in property <string> caption-language: "Language";
     in property <string> caption-device;
+    in property <string> caption-save: "SAVE";
+    in property <string> caption-show-all: "Show all devices";
     in property <string> caption-boot;
+    in property <string> caption-checksum: "CHECKSUM";
+    in property <string> caption-msdos-folder: "MS-DOS folder";
+    in property <string> caption-browse: "Browse…";
+    in property <string> caption-wim-edition: "Windows edition";
     in property <string> caption-partition;
     in property <string> caption-target;
     in property <string> caption-fs;
@@ -100,11 +107,39 @@ export component MainWindow inherits Window {
     in property <string> caption-image-option: "Image option";
     in property <string> caption-volume-label: "Volume label";
     in property <string> caption-extended-label: "Create extended label and icon files";
+    in property <string> caption-advanced-options: "Advanced options";
     in property <string> caption-quick-format: "Quick format";
+    in property <string> caption-runtime-validation: "Enable runtime UEFI media validation";
+    in property <string> caption-verify: "Read-back verification";
+    in property <string> caption-persistence: "Linux persistence";
     in property <string> caption-bad-blocks: "Check device for bad blocks";
+    in property <string> caption-passes: "passes";
+    in property <string> caption-show-log: "Show log";
+    in property <string> caption-hide-log: "Hide log";
+    in property <string> caption-copy-log: "Copy log";
+    in property <string> caption-no-log: "No log entries yet.";
     in property <string> caption-start: "Start";
     in property <string> caption-cancel: "Cancel";
     in property <string> caption-close: "Close";
+    in property <string> caption-confirm-title: "CONFIRM DESTRUCTIVE WRITE";
+    in property <string> caption-go-back: "GO BACK";
+    in property <string> caption-confirm-write: "CONFIRM AND WRITE";
+    in property <string> caption-wue-title: "Windows User Experience";
+    in property <string> caption-wue-prompt: "Customize Windows installation?";
+    in property <string> caption-wue-bypass-tpm: "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0";
+    in property <string> caption-wue-bypass-nro: "Remove requirement for an online Microsoft account";
+    in property <string> caption-wue-create-local: "Create a local account with username:";
+    in property <string> caption-wue-match-locale: "Set regional options to the same values as this user's";
+    in property <string> caption-wue-match-time-zone: "Match host timezone";
+    in property <string> caption-wue-qol: "QoL improvements (Don't force Copilot, OneDrive, Outlook, Fast Startup, etc.)";
+    in property <string> caption-wue-sku-si: "Apply SkuSiPolicy.p7b on installation (See KB5042562)";
+    in property <string> caption-wue-disable-privacy: "Disable data collection (Skip privacy questions)";
+    in property <string> caption-wue-disable-bitlocker: "Disable BitLocker automatic device encryption";
+    in property <string> caption-wue-ca-2023: "Use 'Windows CA 2023' signed bootloaders (Requires a compatible target PC)";
+    in property <string> caption-ok: "OK";
+    in property <string> caption-serial-title: "CONFIRM INTERNAL DISK";
+    in property <string> caption-serial-label: "serial";
+    in property <string> caption-serial-prompt: "Type the device's serial exactly (case-sensitive) to confirm:";
 
     // ---- S25 run wiring (all values/callbacks come from Rust) ----
     // One flag locks every configuration control while a run is in flight.
@@ -204,367 +239,372 @@ export component MainWindow inherits Window {
     callback advanced-visible-toggled();
     callback copy-log-clicked();
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-        alignment: start;
+    main-scroll := ScrollView {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
 
-        // Locale selection: the model of display names and the mapping back
-        // to locale tags are both provided by the Rust bridge.
-        HorizontalLayout {
+        VerticalLayout {
+            width: main-scroll.visible-width;
+            padding: 12px;
             spacing: 8px;
-            Text {
-                text: "Language";
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.locale-model;
-                current-value <=> root.locale-current;
-                selected(value) => { root.locale-selected(value); }
-            }
-        }
+            alignment: start;
 
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-device;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            device-combo := ComboBox {
-                model: root.device-model;
-                current-value <=> root.device-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.device-selected(value); }
-            }
-            // Slice 9c: Rufus 4.16's "Save drive to image". A short
-            // caption like the neighbouring "CHECKSUM" button; the
-            // reason a click is refused lives in the status line.
-            Button {
-                text: "SAVE";
-                enabled: root.save-enabled;
-                clicked => { root.save-clicked(); }
-            }
-        }
-
-        Text {
-            text: root.device-info;
-            overflow: elide;
-        }
-
-        // Slice 7b: reveals internal fixed disks in the device list. The
-        // re-filtering, the destruction warning and the plan's show_all
-        // flag all live in Rust; this checkbox only reports the choice.
-        CheckBox {
-            text: "Show all devices";
-            checked <=> root.show-all-checked;
-            enabled: root.form-enabled;
-            toggled => { root.show-all-toggled(); }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-boot;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            boot-combo := ComboBox {
-                model: root.boot-model;
-                current-value <=> root.boot-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.boot-selected(value); }
-            }
-            Button {
-                text: root.caption-select;
-                enabled: root.form-enabled && root.select-enabled;
-                clicked => { root.select-clicked(); }
-            }
-            Button {
-                text: "CHECKSUM";
-                enabled: root.form-enabled && root.checksum-enabled;
-                clicked => { root.checksum-clicked(); }
-            }
-        }
-
-        // Slice 7c: the MS-DOS system-files folder. Visible only while
-        // the MS-DOS boot mode is selected; Rust owns the path, its
-        // validation and the status/error text — this row only shows
-        // what was picked and opens the folder picker.
-        HorizontalLayout {
-            spacing: 8px;
-            visible: root.msdos-visible;
-            Text {
-                text: "MS-DOS folder";
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            Text {
-                text: root.msdos-dir;
-                overflow: elide;
-                vertical-alignment: center;
-                color: Palette.foreground;
-            }
-            Button {
-                text: "Browse…";
-                enabled: root.form-enabled;
-                clicked => { root.msdos-browse-clicked(); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            visible: root.image-option-visible;
-            Text {
-                text: root.caption-image-option;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.image-option-model;
-                current-value <=> root.image-option-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.image-option-selected(value); }
-            }
-        }
-
-        // S40 Windows To Go edition picker. Visible only while the
-        // Windows To Go option is selected and the analysed image
-        // publishes a WIM edition list (Rust owns both facts); the
-        // model and the selection mapping live in `GuiState`.
-        HorizontalLayout {
-            spacing: 8px;
-            visible: root.wim-edition-visible;
-            Text {
-                text: "Windows edition";
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.wim-edition-model;
-                current-value <=> root.wim-edition-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.wim-edition-selected(value); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-partition;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.scheme-model;
-                current-value <=> root.scheme-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.scheme-selected(value); }
-            }
-            Text {
-                text: root.caption-target;
-                vertical-alignment: center;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.target-model;
-                current-value <=> root.target-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.target-selected(value); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-fs;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.fs-model;
-                current-value <=> root.fs-current;
-                enabled: root.form-enabled && root.fs-enabled;
-                selected(value) => { root.fs-selected(value); }
-            }
-            Text {
-                text: root.caption-cluster;
-                vertical-alignment: center;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            ComboBox {
-                model: root.cluster-model;
-                current-value <=> root.cluster-current;
-                enabled: root.form-enabled;
-                selected(value) => { root.cluster-selected(value); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-volume-label;
-                vertical-alignment: center;
-                width: 110px;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            LineEdit {
-                text <=> root.volume-label;
-                enabled: root.form-enabled;
-                edited(value) => { root.label-edited(value); }
-            }
-        }
-
-        CheckBox {
-            text: root.caption-extended-label;
-            checked <=> root.extended-label-checked;
-            enabled: root.form-enabled;
-            toggled => { root.extended-label-toggled(); }
-        }
-
-        // Advanced-options visibility is a persisted GUI preference. The
-        // checkbox only flips a display flag; every underlying toggle still
-        // routes through its Rust callback.
-        CheckBox {
-            text: "Advanced options";
-            checked <=> root.advanced-visible;
-            toggled => { root.advanced-visible-toggled(); }
-        }
-
-        if root.advanced-visible : VerticalLayout {
-            spacing: 8px;
-            Text {
-                text: root.caption-format-options;
-                font-weight: 700;
-                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            }
-            CheckBox {
-                text: root.caption-quick-format;
-                checked <=> root.quick-format-checked;
-                enabled: root.form-enabled;
-                toggled => { root.quick-format-toggled(); }
-            }
-            // S40 part b: runtime media validation (Rufus 4.16). English
-            // literal like the "Advanced options" row above; no i18n
-            // msgid was minted for it.
-            CheckBox {
-                text: "Verify copied media at boot (uefi-md5sum)";
-                checked <=> root.runtime-validation-checked;
-                enabled: root.form-enabled;
-                toggled => { root.runtime-validation-toggled(); }
-            }
-            // Slice 7a: read-back verification and the Linux persistence
-            // partition. English literals like the runtime-validation row
-            // above; no i18n msgid was minted for them. Persistence is
-            // additionally gated by the analysed image's persistence mode.
-            CheckBox {
-                text: "Read-back verification";
-                checked <=> root.verify-checked;
-                enabled: root.form-enabled;
-                toggled => { root.verify-toggled(); }
-            }
-            CheckBox {
-                text: "Linux persistence";
-                checked <=> root.persistence-checked;
-                enabled: root.form-enabled && root.persistence-available;
-                toggled => { root.persistence-toggled(); }
-            }
+            // Locale selection: the model of display names and the mapping back
+            // to locale tags are both provided by the Rust bridge.
             HorizontalLayout {
                 spacing: 8px;
-                bad-blocks-check := CheckBox {
-                    text: root.caption-bad-blocks;
-                    checked <=> root.bad-blocks-checked;
-                    enabled: root.form-enabled;
-                    toggled => { root.bad-blocks-toggled(); }
-                }
                 Text {
-                    text: "passes";
+                    text: root.caption-language;
                     vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 }
                 ComboBox {
-                    model: root.passes-model;
-                    current-value <=> root.passes-current;
-                    enabled: root.form-enabled && root.passes-enabled;
-                    selected(value) => { root.passes-selected(value); }
+                    model: root.locale-model;
+                    current-value <=> root.locale-current;
+                    selected(value) => { root.locale-selected(value); }
                 }
             }
-        }
 
-        ProgressIndicator {
-            progress: root.progress-value;
-        }
-
-        Text {
-            text: root.step-text;
-            wrap: word-wrap;
-        }
-
-        Text {
-            text: root.status-text;
-            wrap: word-wrap;
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            Button {
-                text: root.log-open ? "Hide log" : "Show log";
-                horizontal-stretch: 1;
-                clicked => { root.log-open = !root.log-open; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-device;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                device-combo := ComboBox {
+                    model: root.device-model;
+                    current-value <=> root.device-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.device-selected(value); }
+                }
+                // Slice 9c: Rufus 4.16's "Save drive to image". A short
+                // caption like the neighbouring "CHECKSUM" button; the
+                // reason a click is refused lives in the status line.
+                Button {
+                    text: root.caption-save;
+                    enabled: root.save-enabled;
+                    clicked => { root.save-clicked(); }
+                }
             }
-            Button {
-                text: "Copy log";
-                enabled: root.log-text != "";
-                clicked => { root.copy-log-clicked(); }
+
+            Text {
+                text: root.device-info;
+                overflow: elide;
             }
-        }
-        if root.log-open : Rectangle {
-            min-height: 120px;
-            background: Palette.alternate-background;
-            border-width: 1px;
-            border-color: Palette.border;
-            border-radius: 4px;
-            clip: true;
-            Flickable {
-                width: 100%;
-                height: 100%;
-                content-height: log-text.preferred-height + 16px;
-                log-text := Text {
-                    x: 8px;
-                    y: 8px;
-                    width: parent.width - 16px;
+
+            // Slice 7b: reveals internal fixed disks in the device list. The
+            // re-filtering, the destruction warning and the plan's show_all
+            // flag all live in Rust; this checkbox only reports the choice.
+            CheckBox {
+                text: root.caption-show-all;
+                checked <=> root.show-all-checked;
+                enabled: root.form-enabled;
+                toggled => { root.show-all-toggled(); }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-boot;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                boot-combo := ComboBox {
+                    model: root.boot-model;
+                    current-value <=> root.boot-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.boot-selected(value); }
+                }
+                Button {
+                    text: root.caption-select;
+                    enabled: root.form-enabled && root.select-enabled;
+                    clicked => { root.select-clicked(); }
+                }
+                Button {
+                    text: root.caption-checksum;
+                    enabled: root.form-enabled && root.checksum-enabled;
+                    clicked => { root.checksum-clicked(); }
+                }
+            }
+
+            // Slice 7c: the MS-DOS system-files folder. Visible only while
+            // the MS-DOS boot mode is selected; Rust owns the path, its
+            // validation and the status/error text — this row only shows
+            // what was picked and opens the folder picker.
+            HorizontalLayout {
+                spacing: 8px;
+                visible: root.msdos-visible;
+                Text {
+                    text: root.caption-msdos-folder;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                Text {
+                    text: root.msdos-dir;
+                    overflow: elide;
+                    vertical-alignment: center;
                     color: Palette.foreground;
-                    wrap: word-wrap;
-                    text: root.log-text != "" ? root.log-text : "No log entries yet.";
+                }
+                Button {
+                    text: root.caption-browse;
+                    enabled: root.form-enabled;
+                    clicked => { root.msdos-browse-clicked(); }
                 }
             }
-        }
 
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            Button {
-                text: root.caption-cancel;
-                enabled: root.cancel-enabled;
-                clicked => { root.cancel-clicked(); }
+            HorizontalLayout {
+                spacing: 8px;
+                visible: root.image-option-visible;
+                Text {
+                    text: root.caption-image-option;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.image-option-model;
+                    current-value <=> root.image-option-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.image-option-selected(value); }
+                }
             }
-            Button {
-                text: root.caption-start;
-                enabled: root.form-enabled && root.start-enabled;
-                clicked => { root.start-clicked(); }
+
+            // S40 Windows To Go edition picker. Visible only while the
+            // Windows To Go option is selected and the analysed image
+            // publishes a WIM edition list (Rust owns both facts); the
+            // model and the selection mapping live in `GuiState`.
+            HorizontalLayout {
+                spacing: 8px;
+                visible: root.wim-edition-visible;
+                Text {
+                    text: root.caption-wim-edition;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.wim-edition-model;
+                    current-value <=> root.wim-edition-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.wim-edition-selected(value); }
+                }
             }
-            Button {
-                text: root.caption-close;
-                enabled: root.close-enabled;
-                clicked => { root.close-clicked(); }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-partition;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.scheme-model;
+                    current-value <=> root.scheme-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.scheme-selected(value); }
+                }
+                Text {
+                    text: root.caption-target;
+                    vertical-alignment: center;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.target-model;
+                    current-value <=> root.target-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.target-selected(value); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-fs;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.fs-model;
+                    current-value <=> root.fs-current;
+                    enabled: root.form-enabled && root.fs-enabled;
+                    selected(value) => { root.fs-selected(value); }
+                }
+                Text {
+                    text: root.caption-cluster;
+                    vertical-alignment: center;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                ComboBox {
+                    model: root.cluster-model;
+                    current-value <=> root.cluster-current;
+                    enabled: root.form-enabled;
+                    selected(value) => { root.cluster-selected(value); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-volume-label;
+                    vertical-alignment: center;
+                    width: 110px;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                LineEdit {
+                    text <=> root.volume-label;
+                    enabled: root.form-enabled;
+                    edited(value) => { root.label-edited(value); }
+                }
+            }
+
+            CheckBox {
+                text: root.caption-extended-label;
+                checked <=> root.extended-label-checked;
+                enabled: root.form-enabled;
+                toggled => { root.extended-label-toggled(); }
+            }
+
+            // Advanced-options visibility is a persisted GUI preference. The
+            // checkbox only flips a display flag; every underlying toggle still
+            // routes through its Rust callback.
+            CheckBox {
+                text: root.caption-advanced-options;
+                checked <=> root.advanced-visible;
+                toggled => { root.advanced-visible-toggled(); }
+            }
+
+            if root.advanced-visible : VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.caption-format-options;
+                    font-weight: 700;
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                }
+                CheckBox {
+                    text: root.caption-quick-format;
+                    checked <=> root.quick-format-checked;
+                    enabled: root.form-enabled;
+                    toggled => { root.quick-format-toggled(); }
+                }
+                // S40 part b: runtime media validation (Rufus 4.16).
+                CheckBox {
+                    text: root.caption-runtime-validation;
+                    checked <=> root.runtime-validation-checked;
+                    enabled: root.form-enabled;
+                    toggled => { root.runtime-validation-toggled(); }
+                }
+                // Slice 7a: read-back verification and the Linux persistence
+                // partition. Persistence is additionally gated by the analysed
+                // image's persistence mode.
+                CheckBox {
+                    text: root.caption-verify;
+                    checked <=> root.verify-checked;
+                    enabled: root.form-enabled;
+                    toggled => { root.verify-toggled(); }
+                }
+                CheckBox {
+                    text: root.caption-persistence;
+                    checked <=> root.persistence-checked;
+                    enabled: root.form-enabled && root.persistence-available;
+                    toggled => { root.persistence-toggled(); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    bad-blocks-check := CheckBox {
+                        text: root.caption-bad-blocks;
+                        checked <=> root.bad-blocks-checked;
+                        enabled: root.form-enabled;
+                        toggled => { root.bad-blocks-toggled(); }
+                    }
+                    Text {
+                        text: root.caption-passes;
+                        vertical-alignment: center;
+                    }
+                    ComboBox {
+                        model: root.passes-model;
+                        current-value <=> root.passes-current;
+                        enabled: root.form-enabled && root.passes-enabled;
+                        selected(value) => { root.passes-selected(value); }
+                    }
+                }
+            }
+
+            ProgressIndicator {
+                progress: root.progress-value;
+            }
+
+            Text {
+                text: root.step-text;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: root.status-text;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: root.log-open ? root.caption-hide-log : root.caption-show-log;
+                    horizontal-stretch: 1;
+                    clicked => { root.log-open = !root.log-open; }
+                }
+                Button {
+                    text: root.caption-copy-log;
+                    enabled: root.log-text != "";
+                    clicked => { root.copy-log-clicked(); }
+                }
+            }
+            if root.log-open : Rectangle {
+                min-height: 120px;
+                background: Palette.alternate-background;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 4px;
+                clip: true;
+                Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-height: log-text.preferred-height + 16px;
+                    log-text := Text {
+                        x: 8px;
+                        y: 8px;
+                        width: parent.width - 16px;
+                        color: Palette.foreground;
+                        wrap: word-wrap;
+                        text: root.log-text != "" ? root.log-text : root.caption-no-log;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: root.caption-cancel;
+                    enabled: root.cancel-enabled;
+                    clicked => { root.cancel-clicked(); }
+                }
+                Button {
+                    text: root.caption-start;
+                    enabled: root.form-enabled && root.start-enabled;
+                    clicked => { root.start-clicked(); }
+                }
+                Button {
+                    text: root.caption-close;
+                    enabled: root.close-enabled;
+                    clicked => { root.close-clicked(); }
+                }
             }
         }
     }
@@ -609,7 +649,7 @@ export component MainWindow inherits Window {
                 padding: 20px;
                 spacing: 12px;
                 Text {
-                    text: "CONFIRM DESTRUCTIVE WRITE";
+                    text: root.caption-confirm-title;
                     color: Palette.foreground;
                     font-weight: 700;
                     font-size: 16px;
@@ -623,11 +663,11 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
                     Button {
-                        text: "GO BACK";
+                        text: root.caption-go-back;
                         clicked => { root.discard-clicked(); }
                     }
                     Button {
-                        text: "CONFIRM AND WRITE";
+                        text: root.caption-confirm-write;
                         clicked => { root.confirm-clicked(); }
                     }
                 }
@@ -667,7 +707,7 @@ export component MainWindow inherits Window {
                 padding: 20px;
                 spacing: 10px;
                 Text {
-                    text: "CHECKSUM";
+                    text: root.caption-checksum;
                     color: Palette.foreground;
                     font-weight: 700;
                     font-size: 16px;
@@ -762,12 +802,12 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
                     Button {
-                        text: "CANCEL";
+                        text: root.caption-cancel;
                         enabled: root.checksum-cancel-enabled;
                         clicked => { root.checksum-cancel-clicked(); }
                     }
                     Button {
-                        text: "CLOSE";
+                        text: root.caption-close;
                         clicked => { root.checksum-close-clicked(); }
                     }
                 }
@@ -797,7 +837,7 @@ export component MainWindow inherits Window {
 
         Rectangle {
             width: min(parent.width - 48px, 560px);
-            height: wue-content.preferred-height;
+            height: min(wue-content.preferred-height, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Palette.background;
@@ -806,91 +846,97 @@ export component MainWindow inherits Window {
             border-radius: 8px;
             clip: true;
 
-            wue-content := VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-                Text {
-                    text: "Windows User Experience";
-                    color: Palette.foreground;
-                    font-weight: 700;
-                    font-size: 16px;
-                }
-                Text {
-                    text: "Customize Windows installation?";
-                    color: Palette.foreground;
-                    wrap: word-wrap;
-                }
-                CheckBox {
-                    text: "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0";
-                    checked <=> root.wue-bypass-tpm;
-                }
-                CheckBox {
-                    text: "Remove requirement for an online Microsoft account";
-                    checked <=> root.wue-bypass-nro;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
+            wue-scroll := ScrollView {
+                width: 100%;
+                height: 100%;
+
+                wue-content := VerticalLayout {
+                    width: wue-scroll.visible-width;
+                    padding: 20px;
+                    spacing: 12px;
+                    Text {
+                        text: root.caption-wue-title;
+                        color: Palette.foreground;
+                        font-weight: 700;
+                        font-size: 16px;
+                    }
+                    Text {
+                        text: root.caption-wue-prompt;
+                        color: Palette.foreground;
+                        wrap: word-wrap;
+                    }
                     CheckBox {
-                        text: "Create a local account with username:";
-                        checked <=> root.wue-create-local-account;
+                        text: root.caption-wue-bypass-tpm;
+                        checked <=> root.wue-bypass-tpm;
                     }
-                    LineEdit {
-                        text <=> root.wue-local-username;
-                        enabled: root.wue-create-local-account;
-                    }
-                }
-                CheckBox {
-                    text: "Set regional options to the same values as this user's";
-                    checked <=> root.wue-match-locale;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
                     CheckBox {
-                        text: "Match host timezone";
-                        checked <=> root.wue-match-time-zone;
+                        text: root.caption-wue-bypass-nro;
+                        checked <=> root.wue-bypass-nro;
                     }
-                    LineEdit {
-                        text <=> root.wue-time-zone;
-                        enabled: !root.wue-match-time-zone;
-                        placeholder-text: root.wue-host-time-zone;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        CheckBox {
+                            text: root.caption-wue-create-local;
+                            checked <=> root.wue-create-local-account;
+                        }
+                        LineEdit {
+                            text <=> root.wue-local-username;
+                            enabled: root.wue-create-local-account;
+                        }
                     }
-                }
-                CheckBox {
-                    text: "Improve Windows setup / usability";
-                    checked <=> root.wue-qol-tweaks;
-                }
-                CheckBox {
-                    text: "Copy SkuSiPolicy.p7b";
-                    checked <=> root.wue-sku-si-policy;
-                }
-                CheckBox {
-                    text: "Disable data collection (Skip privacy questions)";
-                    checked <=> root.wue-disable-privacy;
-                }
-                CheckBox {
-                    text: "Disable BitLocker automatic device encryption";
-                    checked <=> root.wue-disable-bitlocker;
-                }
-                CheckBox {
-                    text: "Use 'Windows CA 2023' signed bootloaders";
-                    checked <=> root.wue-ca-2023;
-                }
-                Text {
-                    text: root.wue-error;
-                    visible: root.wue-error != "";
-                    color: Palette.foreground;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    Button {
-                        text: "Cancel";
-                        clicked => { root.wue-cancel-clicked(); }
+                    CheckBox {
+                        text: root.caption-wue-match-locale;
+                        checked <=> root.wue-match-locale;
                     }
-                    Button {
-                        text: "OK";
-                        clicked => { root.wue-ok-clicked(); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        CheckBox {
+                            text: root.caption-wue-match-time-zone;
+                            checked <=> root.wue-match-time-zone;
+                        }
+                        LineEdit {
+                            text <=> root.wue-time-zone;
+                            enabled: !root.wue-match-time-zone;
+                            placeholder-text: root.wue-host-time-zone;
+                        }
+                    }
+                    CheckBox {
+                        text: root.caption-wue-qol;
+                        checked <=> root.wue-qol-tweaks;
+                    }
+                    CheckBox {
+                        text: root.caption-wue-sku-si;
+                        checked <=> root.wue-sku-si-policy;
+                    }
+                    CheckBox {
+                        text: root.caption-wue-disable-privacy;
+                        checked <=> root.wue-disable-privacy;
+                    }
+                    CheckBox {
+                        text: root.caption-wue-disable-bitlocker;
+                        checked <=> root.wue-disable-bitlocker;
+                    }
+                    CheckBox {
+                        text: root.caption-wue-ca-2023;
+                        checked <=> root.wue-ca-2023;
+                    }
+                    Text {
+                        text: root.wue-error;
+                        visible: root.wue-error != "";
+                        color: Palette.foreground;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button {
+                            text: root.caption-cancel;
+                            clicked => { root.wue-cancel-clicked(); }
+                        }
+                        Button {
+                            text: root.caption-ok;
+                            clicked => { root.wue-ok-clicked(); }
+                        }
                     }
                 }
             }
@@ -932,7 +978,7 @@ export component MainWindow inherits Window {
                 padding: 20px;
                 spacing: 12px;
                 Text {
-                    text: "CONFIRM INTERNAL DISK";
+                    text: root.caption-serial-title;
                     color: Palette.foreground;
                     font-weight: 700;
                     font-size: 16px;
@@ -943,12 +989,12 @@ export component MainWindow inherits Window {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: root.serial-device-path + " — serial: " + root.serial-device-serial;
+                    text: root.serial-device-path + " — " + root.caption-serial-label + ": " + root.serial-device-serial;
                     color: Palette.foreground;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "Type the device's serial exactly (case-sensitive) to confirm:";
+                    text: root.caption-serial-prompt;
                     color: Palette.foreground;
                     wrap: word-wrap;
                 }
@@ -965,11 +1011,11 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
                     Button {
-                        text: "Cancel";
+                        text: root.caption-cancel;
                         clicked => { root.serial-cancel-clicked(); }
                     }
                     Button {
-                        text: "OK";
+                        text: root.caption-ok;
                         clicked => { root.serial-ok-clicked(); }
                     }
                 }

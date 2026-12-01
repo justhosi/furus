@@ -1308,10 +1308,16 @@ impl Session {
     }
 
     fn apply_devices(&mut self, update: furus_gui::devices::DeviceUpdate) -> bool {
-        // The raw snapshot is remembered so a show-all toggle can
-        // re-filter the same facts immediately (slice 7b).
-        self.raw_devices = update.devices.clone();
-        self.push_devices(update.devices, update.error, update.epoch)
+        let raw = update.devices.clone();
+        if self.push_devices(update.devices, update.error, update.epoch) {
+            // The raw snapshot is remembered only when the epoch/sequence
+            // guard accepts it, so a rejected stale snapshot never
+            // overwrites raw_devices and resurrects on show_all toggle.
+            self.raw_devices = raw;
+            true
+        } else {
+            false
+        }
     }
 
     /// Apply one raw snapshot through the current show-all filter and
@@ -1618,12 +1624,23 @@ fn render(session: &Session, ui: &MainWindow) {
     ));
     ui.set_locale_current(SharedString::from(bridge.display_name(lang)));
     ui.set_rtl(bridge.rtl(lang));
+    ui.set_caption_language(SharedString::from(caption(bridge, lang, "MSG_138")));
     ui.set_caption_device(SharedString::from(caption(bridge, lang, "IDS_DEVICE_TXT")));
+    ui.set_caption_save(SharedString::from(caption(bridge, lang, "SAVE")));
+    ui.set_caption_show_all(SharedString::from(caption(
+        bridge,
+        lang,
+        "Show all devices",
+    )));
     ui.set_caption_boot(SharedString::from(caption(
         bridge,
         lang,
         "IDS_BOOT_SELECTION_TXT",
     )));
+    ui.set_caption_checksum(SharedString::from(caption(bridge, lang, "CHECKSUM")));
+    ui.set_caption_msdos_folder(SharedString::from(caption(bridge, lang, "MS-DOS folder")));
+    ui.set_caption_browse(SharedString::from(caption(bridge, lang, "Browse…")));
+    ui.set_caption_wim_edition(SharedString::from(caption(bridge, lang, "Windows edition")));
     ui.set_caption_partition(SharedString::from(caption(
         bridge,
         lang,
@@ -1661,17 +1678,85 @@ fn render(session: &Session, ui: &MainWindow) {
         lang,
         "IDC_EXTENDED_LABEL",
     )));
+    ui.set_caption_advanced_options(SharedString::from(caption(
+        bridge,
+        lang,
+        "Advanced options",
+    )));
     ui.set_caption_quick_format(SharedString::from(caption(
         bridge,
         lang,
         "IDC_QUICK_FORMAT",
     )));
+    ui.set_caption_runtime_validation(SharedString::from(caption(
+        bridge,
+        lang,
+        "IDC_UEFI_MEDIA_VALIDATION",
+    )));
+    ui.set_caption_verify(SharedString::from(caption(
+        bridge,
+        lang,
+        "Read-back verification",
+    )));
+    ui.set_caption_persistence(SharedString::from(caption(
+        bridge,
+        lang,
+        "Linux persistence",
+    )));
     ui.set_caption_bad_blocks(SharedString::from(caption(bridge, lang, "IDC_BAD_BLOCKS")));
+    ui.set_caption_passes(SharedString::from(caption(bridge, lang, "passes")));
+    ui.set_caption_show_log(SharedString::from(caption(bridge, lang, "Show log")));
+    ui.set_caption_hide_log(SharedString::from(caption(bridge, lang, "Hide log")));
+    ui.set_caption_copy_log(SharedString::from(caption(bridge, lang, "Copy log")));
+    ui.set_caption_no_log(SharedString::from(caption(
+        bridge,
+        lang,
+        "No log entries yet.",
+    )));
     ui.set_caption_start(SharedString::from(caption(bridge, lang, "IDC_START")));
     // `MSG_007` is Cancel in IDD_DIALOG; `IDCANCEL` is Close there. `IDOK`
     // (OK/بستن) lives only in the About box and is deliberately not used.
     ui.set_caption_cancel(SharedString::from(caption(bridge, lang, "MSG_007")));
     ui.set_caption_close(SharedString::from(caption(bridge, lang, "IDCANCEL")));
+    ui.set_caption_confirm_title(SharedString::from(caption(
+        bridge,
+        lang,
+        "CONFIRM DESTRUCTIVE WRITE",
+    )));
+    ui.set_caption_go_back(SharedString::from(caption(bridge, lang, "GO BACK")));
+    ui.set_caption_confirm_write(SharedString::from(caption(
+        bridge,
+        lang,
+        "CONFIRM AND WRITE",
+    )));
+    ui.set_caption_wue_title(SharedString::from(caption(bridge, lang, "MSG_327")));
+    ui.set_caption_wue_prompt(SharedString::from(caption(bridge, lang, "MSG_328")));
+    ui.set_caption_wue_bypass_tpm(SharedString::from(caption(bridge, lang, "MSG_329")));
+    ui.set_caption_wue_bypass_nro(SharedString::from(caption(bridge, lang, "MSG_330")));
+    ui.set_caption_wue_create_local(SharedString::from(caption(bridge, lang, "MSG_333")));
+    ui.set_caption_wue_match_locale(SharedString::from(caption(bridge, lang, "MSG_334")));
+    ui.set_caption_wue_match_time_zone(SharedString::from(caption(
+        bridge,
+        lang,
+        "Match host timezone",
+    )));
+    ui.set_caption_wue_qol(SharedString::from(caption(bridge, lang, "MSG_324")));
+    ui.set_caption_wue_sku_si(SharedString::from(caption(bridge, lang, "MSG_323")));
+    ui.set_caption_wue_disable_privacy(SharedString::from(caption(bridge, lang, "MSG_331")));
+    ui.set_caption_wue_disable_bitlocker(SharedString::from(caption(bridge, lang, "MSG_335")));
+    ui.set_caption_wue_ca_2023(SharedString::from(caption(bridge, lang, "MSG_350")));
+    ui.set_caption_ok(SharedString::from(caption(bridge, lang, "OK")));
+    ui.set_caption_serial_title(SharedString::from(caption(
+        bridge,
+        lang,
+        "CONFIRM INTERNAL DISK",
+    )));
+    ui.set_caption_serial_label(SharedString::from(caption(bridge, lang, "serial")));
+    ui.set_caption_serial_prompt(SharedString::from(caption(
+        bridge,
+        lang,
+        "Type the device's serial exactly (case-sensitive) to confirm:",
+    )));
 
     let prefs = &session.prefs;
     ui.set_advanced_visible(prefs.advanced_visible());
