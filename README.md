@@ -303,8 +303,9 @@ refused it (a corrupt or truncated image), or reading the image failed:
 a broken ISO never turns `analyze` into an error.
 
 Beside the write pipeline, `furus save --device <DEV> --output <PATH>
-[--format raw|vhd]` copies a drive (or any regular file) read-only into
-a raw image or a Fixed-VHD; the destination is opened by the unprivileged
+[--format raw|vhd]` copies a sysfs-discovered whole block device read-only into
+a raw image or a Fixed-VHD (refusing regular files and symlinks); the destination
+is opened by the unprivileged
 caller and handed to the helper as a file descriptor, so the helper never
 opens a caller-supplied output path. It is authorized by its own
 `org.furuslinux.read-device` Polkit action rather than the write action.
@@ -437,13 +438,13 @@ holding the downloaded files (the `./` makes your package manager use the local
 file, and the glob matches whichever architecture you downloaded):
 
 * Ubuntu/Debian: `sudo apt install ./furus-*.deb`
-  (e.g. `furus-0.1.1-x86_64-unknown-linux-gnu.deb` or
-  `furus-0.1.1-aarch64-unknown-linux-gnu.deb`)
+  (e.g. `furus-0.2.0-x86_64-unknown-linux-gnu.deb` or
+  `furus-0.2.0-aarch64-unknown-linux-gnu.deb`)
 * Fedora: `sudo dnf install ./furus-*.rpm`
-  (e.g. `furus-0.1.1-1.fc45.x86_64.rpm` or `furus-0.1.1-1.fc45.aarch64.rpm`)
+  (e.g. `furus-0.2.0-1.fc45.x86_64.rpm` or `furus-0.2.0-1.fc45.aarch64.rpm`)
 * Arch Linux: `sudo pacman -U ./furus-*.pkg.tar.zst`
-  (e.g. `furus-0.1.1-1-x86_64.pkg.tar.zst` or
-  `furus-0.1.1-1-aarch64.pkg.tar.zst`)
+  (e.g. `furus-0.2.0-1-x86_64.pkg.tar.zst` or
+  `furus-0.2.0-1-aarch64.pkg.tar.zst`)
 
 The single `SHA256SUMS` has one line per package (eight in total). Verify your
 downloads against it from the same directory:
