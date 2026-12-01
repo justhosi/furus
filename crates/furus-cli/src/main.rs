@@ -59,6 +59,7 @@ use crate::commands::cmd_log;
 use crate::commands::cmd_plan;
 use crate::commands::cmd_version;
 use crate::commands::cmd_write;
+use crate::save::cmd_save;
 
 mod cli;
 mod commands;
@@ -66,6 +67,7 @@ mod image;
 mod output;
 mod plan;
 mod preflight;
+mod save;
 
 // ---------------------------------------------------------------------------
 // Exit codes and failure reporting
@@ -521,6 +523,12 @@ fn dispatch(cli: &Cli, paths: &HostPaths) -> Result<Exit, Fail> {
             *runtime_validation,
             *extended_label,
         ),
+        Command::Save {
+            device,
+            output,
+            format,
+            overwrite,
+        } => cmd_save(json, device, output, *format, *overwrite, paths),
         Command::Log { lines } => cmd_log(json, *lines),
     }
 }
@@ -561,14 +569,14 @@ fn main() {
     match dispatch(&cli, &paths) {
         Ok(exit) => std::process::exit(exit.code()),
         Err(fail) => {
-            // `write` failures go to stderr in both modes: `--json`
-            // streams one `Event` object per stdout line, and a
+            // `write` and `save` failures go to stderr in both modes:
+            // `--json` streams one `Event` object per stdout line, and a
             // pretty-printed error object on stdout would break that
             // stream (see the module docs). Every other command keeps
             // the `--json` error object on stdout. A failure to render
             // the object itself (practically impossible) restores the
             // human line on stderr so the failure is never dropped.
-            let is_write = matches!(cli.command, Command::Write { .. });
+            let is_write = matches!(cli.command, Command::Write { .. } | Command::Save { .. });
             if is_write {
                 if cli.json {
                     match serde_json::to_string(&json_error(fail.kind, &fail.message)) {

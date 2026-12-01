@@ -101,9 +101,18 @@ pub use events::{
 pub mod service;
 
 pub use service::{
-    BUS_NAME, ERROR_BUSY, ERROR_INVALID_PLAN, ERROR_NOT_AUTHORIZED, ERROR_UNKNOWN_SESSION,
-    HELPER_BIN_PATH, HELPER_DBUS_ARG, INTERFACE_NAME, OBJECT_PATH, POLKIT_ACTION,
+    BUS_NAME, ERROR_BUSY, ERROR_INVALID_PLAN, ERROR_INVALID_SAVE, ERROR_NOT_AUTHORIZED,
+    ERROR_UNKNOWN_SESSION, HELPER_BIN_PATH, HELPER_DBUS_ARG, INTERFACE_NAME, OBJECT_PATH,
+    POLKIT_ACTION, POLKIT_SAVE_ACTION,
 };
+
+// S40 4.16 slice 9b: the read-only device save (Rufus's "Save drive to
+// image") shares the same boundary. Its wire types live in one small
+// module so the CLI, the GUI and the helper cannot drift on the format
+// tags.
+pub mod save;
+
+pub use save::SaveFormat;
 
 /// Schema version of [`Plan`]. v6 added the `windows`
 /// [`BootloaderMode`] variant, and refuses v1/v2/v3/v4/v5 plans,

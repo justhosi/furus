@@ -11,6 +11,11 @@ serde_json = { workspace = true }
 furus-core = { workspace = true }
 furus-linux = { workspace = true }
 furus-proto = { workspace = true }
+# S40 4.16 slice 9b: `save` is a system-bus client of the root helper
+# (StartSave/Cancel + the Progress/Log/Done signals), like the GUI's
+# ipc/dbus.rs transport. zbus 6 is async-only; the client drives it with
+# `zbus::block_on` on its own (non-runtime) thread.
+zbus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

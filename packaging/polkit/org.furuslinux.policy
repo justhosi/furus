@@ -3,12 +3,19 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!--
-  Furus for Linux — the one privileged action (PLAN §6).
+  Furus for Linux — the two privileged actions (PLAN §6, S40 4.16 slice 9b).
 
-  The helper (org.furuslinux.Helper1) checks this action for the calling
+  The helper (org.furuslinux.Helper1) checks the action for the calling
   user before it validates anything. `auth_admin_keep` means an
   administrator's password is asked for, and remembered for the rest of
-  the session: a write is one deliberate act, not one per sector.
+  the session: a write is one deliberate act, not one per sector — and so
+  is a save.
+
+  * org.furuslinux.write-device: Execute(plan_json) — the plan write.
+  * org.furuslinux.read-device: StartSave(...) — the read-only device
+    save (S40 4.16 slice 9b). A deliberately distinct, smaller grant
+    than write-device: a caller allowed to read a device to an image is
+    not thereby allowed to wipe one, and vice versa.
 
   Installed as /usr/share/polkit-1/actions/org.furuslinux.policy.
 -->
@@ -19,6 +26,17 @@
   <action id="org.furuslinux.write-device">
     <description>Write an image to a disk device</description>
     <message>Authentication is required to write a disk image to a device</message>
+    <icon_name>media-removable</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.furuslinux.read-device">
+    <description>Read a disk device and save it to an image file</description>
+    <message>Authentication is required to read a disk device and save it to an image file</message>
     <icon_name>media-removable</icon_name>
     <defaults>
       <allow_any>no</allow_any>

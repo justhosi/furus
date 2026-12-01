@@ -33,6 +33,14 @@ pub const INTERFACE_NAME: &str = "org.furuslinux.Helper1";
 /// The one polkit action a caller must hold before a plan is read.
 pub const POLKIT_ACTION: &str = "org.furuslinux.write-device";
 
+/// The polkit action a caller must hold before a read-only device save
+/// (S40 4.16 slice 9b) runs. Deliberately distinct from [`POLKIT_ACTION`]:
+/// reading a device into an image is a smaller grant than writing one, so a
+/// caller that may save must not automatically be counted as one that may
+/// wipe — and one that may wipe is not silently counted as one that may
+/// read either (the helper refuses to guess: `save` carries its own action).
+pub const POLKIT_SAVE_ACTION: &str = "org.furuslinux.read-device";
+
 /// D-Bus error name for a caller that is not authorized (or whose check
 /// failed — fail closed).
 pub const ERROR_NOT_AUTHORIZED: &str = "org.furuslinux.Error.NotAuthorized";
@@ -42,6 +50,10 @@ pub const ERROR_BUSY: &str = "org.furuslinux.Error.Busy";
 
 /// D-Bus error name for a plan that failed to parse or to validate.
 pub const ERROR_INVALID_PLAN: &str = "org.furuslinux.Error.InvalidPlan";
+
+/// D-Bus error name for a save request that failed to parse or to
+/// validate (an unknown format, a missing source, a zero length).
+pub const ERROR_INVALID_SAVE: &str = "org.furuslinux.Error.InvalidSave";
 
 /// D-Bus error name for a `Cancel` naming nothing running.
 pub const ERROR_UNKNOWN_SESSION: &str = "org.furuslinux.Error.UnknownSession";

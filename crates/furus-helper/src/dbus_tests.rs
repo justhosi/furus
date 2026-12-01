@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
+use furus_core::export::open_output;
 use furus_core::hash::hash_file;
 use furus_linux::Device;
 use furus_linux::SysfsRoot;
@@ -34,6 +35,7 @@ use super::Authorizer;
 use super::BUS_NAME;
 use super::ERROR_BUSY;
 use super::ERROR_INVALID_PLAN;
+use super::ERROR_INVALID_SAVE;
 use super::ERROR_NOT_AUTHORIZED;
 use super::ERROR_UNKNOWN_SESSION;
 use super::EVENT_STREAM_VERSION;
@@ -41,6 +43,7 @@ use super::EventEmitter;
 use super::Handoff;
 use super::OBJECT_PATH;
 use super::POLKIT_ACTION;
+use super::POLKIT_SAVE_ACTION;
 use super::Registry;
 use super::ServiceError;
 use super::UNKNOWN_PERCENT;
@@ -603,10 +606,12 @@ fn wire_names_are_pinned_for_the_bus_half() {
     assert_eq!(BUS_NAME, "org.furuslinux.Helper1");
     assert_eq!(OBJECT_PATH, "/org/furuslinux/Helper1");
     assert_eq!(POLKIT_ACTION, "org.furuslinux.write-device");
+    assert_eq!(POLKIT_SAVE_ACTION, "org.furuslinux.read-device");
     assert_eq!(ERROR_NOT_AUTHORIZED, "org.furuslinux.Error.NotAuthorized");
     assert_eq!(ERROR_BUSY, "org.furuslinux.Error.Busy");
     assert_eq!(ERROR_UNKNOWN_SESSION, "org.furuslinux.Error.UnknownSession");
     assert_eq!(ERROR_INVALID_PLAN, "org.furuslinux.Error.InvalidPlan");
+    assert_eq!(ERROR_INVALID_SAVE, "org.furuslinux.Error.InvalidSave");
     // CARGO-LOCKED: the stream version the `Done` events must carry.
     assert_eq!(EVENT_STREAM_VERSION, 1);
 }
@@ -1306,4 +1311,289 @@ fn registry_and_service_error_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Registry>();
     assert_send_sync::<ServiceError>();
+}
+
+// ----------------------------------------------------------------------
+// S40 4.16 slice 9b: the read-only save (`StartSave` → `Registry::start_save`).
+// The registry here has no bus and no polkit: the fakes answer, and the
+// destination arrives as a real opened fd exactly the bus method would
+// pass (the fd plumbing itself over a live bus is not testable in this
+// environment — see the handoff).
+// ----------------------------------------------------------------------
+
+const SAVE_SOURCE_BYTES: u64 = 2 * 1024 * 1024; // two 1 MiB chunks
+
+/// A sparse fixture source file of `SAVE_SOURCE_BYTES` zero bytes.
+fn save_source(fixture: &Fixture) -> (PathBuf, u64) {
+    let path = fixture.sparse("save-src.img", SAVE_SOURCE_BYTES);
+    (path, SAVE_SOURCE_BYTES)
+}
+
+/// Open a destination with the unprivileged-caller rules and take the
+/// fd the bus method would pass. `name` must be unique per test (a
+/// refused save leaves its destination file behind, like production).
+fn save_destination(fixture: &Fixture, name: &str) -> (std::os::fd::OwnedFd, PathBuf) {
+    let dest = fixture.root.join(name);
+    let file = open_output(&dest, false).expect("the destination opens");
+    let path = dest;
+    (file.into(), path)
+}
+
+#[test]
+fn a_denied_save_names_the_read_action_and_runs_nothing() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, _emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(false)),
+        &sessions,
+    );
+
+    let (fd, _dest) = save_destination(&fixture, "denied-out.img");
+    let refused = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect_err("an unauthorized caller is refused");
+    assert_eq!(refused.code(), ERROR_NOT_AUTHORIZED);
+    assert!(
+        refused.to_string().contains(POLKIT_SAVE_ACTION),
+        "the message names the read action, not the write one: {refused}"
+    );
+    assert!(registry.is_idle(), "a refused save holds no claim");
+}
+
+#[test]
+fn malformed_save_requests_refuse_and_leave_the_service_idle() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, _emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(true)),
+        &sessions,
+    );
+
+    for (device, format, length, needle) in [
+        ("", "raw", length, "no source device"),
+        (
+            &source.display().to_string(),
+            "qcow2",
+            length,
+            "unknown save format",
+        ),
+        (
+            &source.display().to_string(),
+            "raw",
+            0,
+            "planned source length is zero",
+        ),
+    ] {
+        let (fd, _dest) = save_destination(&fixture, &format!("malformed-{needle}.img"));
+        let refused = registry
+            .start_save("com.example.gui", device, format, length, fd)
+            .expect_err("a malformed request is refused");
+        assert_eq!(refused.code(), ERROR_INVALID_SAVE, "{needle}: {refused}");
+        assert!(refused.to_string().contains(needle), "{needle}: {refused}");
+        assert!(
+            registry.is_idle(),
+            "the claim is released before the error returns ({needle})"
+        );
+    }
+}
+
+#[test]
+fn a_running_write_keeps_a_save_busy_and_a_running_save_keeps_a_write_busy() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    // Park a plan write: a save must be refused Busy. The registry
+    // shares the write fixture's env, so validation accepts the plan.
+    let (good, env, _device) = fixture.good(true);
+    let (registry, _emitter) = registry_with(env, Arc::new(FixedAuthorizer(true)), &sessions);
+    let plan = finalize_only(good);
+    let barrier = Arc::new(Barrier::new(2));
+    let parked = barrier.clone();
+    registry.install_run_pause(Some(Arc::new(move || {
+        parked.wait();
+    })));
+    let write_session = registry
+        .execute("com.example.gui", &execute_json(&plan))
+        .expect("the write claims the service");
+    let refused = {
+        let (fd, _dest) = save_destination(&fixture, "busy-while-write.img");
+        registry
+            .start_save(
+                "com.example.gui",
+                &source.display().to_string(),
+                "raw",
+                length,
+                fd,
+            )
+            .expect_err("a claimed service refuses a save")
+    };
+    assert_eq!(refused.code(), ERROR_BUSY);
+    barrier.wait();
+    wait_idle(&registry);
+    let _ = write_session;
+
+    // Park a save: a write must be refused Busy too — one slot, one job.
+    let barrier = Arc::new(Barrier::new(2));
+    let parked = barrier.clone();
+    registry.install_run_pause(Some(Arc::new(move || {
+        parked.wait();
+    })));
+    let (fd, _dest) = save_destination(&fixture, "busy-while-save.img");
+    let save_session = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect("the save claims the service");
+    let refused = registry
+        .execute("com.example.gui", &execute_json(&plan))
+        .expect_err("a claimed service refuses a write");
+    assert_eq!(refused.code(), ERROR_BUSY);
+    // Cancel the parked save so the test can end: the owner cancels.
+    registry
+        .cancel("com.example.gui", &save_session)
+        .expect("the owner's cancel sets the flag");
+    barrier.wait();
+    wait_idle(&registry);
+}
+
+#[test]
+fn only_the_save_owner_may_cancel_it_and_a_cancelled_save_leaves_the_partial_file() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(true)),
+        &sessions,
+    );
+
+    // Park the save between "session exists" and "first byte".
+    let barrier = Arc::new(Barrier::new(2));
+    let parked = barrier.clone();
+    registry.install_run_pause(Some(Arc::new(move || {
+        parked.wait();
+    })));
+    let (fd, dest) = save_destination(&fixture, "cancelled-out.img");
+    let session = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect("the save claims the service");
+
+    // A foreign caller must not even learn that the save exists.
+    let foreign = registry
+        .cancel("com.example.other", &session)
+        .expect_err("a foreign cancel is refused");
+    assert_eq!(foreign.code(), ERROR_UNKNOWN_SESSION);
+
+    // The owner cancels; the worker then sees the flag before its first
+    // chunk, so the stream ends Cancelled.
+    registry
+        .cancel("com.example.gui", &session)
+        .expect("the owner's cancel sets the flag");
+    barrier.wait();
+    wait_idle(&registry);
+
+    let completions = wait_completions(&emitter);
+    assert_eq!(completions.len(), 1, "exactly one terminal event");
+    assert_eq!(completions[0].session, session, "the id is echoed");
+    assert_eq!(completions[0].outcome, furus_proto::Outcome::Cancelled);
+
+    // The destination is the caller's file: the partial bytes (none
+    // reached it — the cancel fired before the first chunk) stay, the
+    // file itself is never deleted.
+    assert_eq!(
+        fs::read(&dest).expect("the destination reads").len(),
+        0,
+        "the caller-owned destination file is left as is"
+    );
+}
+
+#[test]
+fn a_save_runs_end_to_end_with_an_fd_and_streams_save_progress() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(true)),
+        &sessions,
+    );
+
+    let (fd, dest) = save_destination(&fixture, "e2e-out.img");
+    let session = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect("the save claims the service");
+    assert!(registry.running().as_deref() == Some(session.as_str()));
+    wait_idle(&registry);
+
+    let completions = wait_completions(&emitter);
+    assert_eq!(completions.len(), 1, "exactly one terminal event");
+    assert_eq!(completions[0].session, session);
+    assert_eq!(completions[0].outcome, furus_proto::Outcome::Ok);
+
+    // The destination (a file this test opened and passed as an fd) is
+    // byte-identical to the source.
+    assert_eq!(
+        fs::read(&dest).expect("the destination reads"),
+        fs::read(&source).expect("the source reads"),
+        "the raw save is byte-identical"
+    );
+
+    // The streamed events: per-chunk progress tagged "save", plus the
+    // opening and closing log lines.
+    let events = emitter.snapshot();
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Progress(progress) => Some(progress.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        progress,
+        vec![
+            furus_proto::Progress::new(&session, 0, "save", 1024 * 1024, Some(SAVE_SOURCE_BYTES),),
+            furus_proto::Progress::new(
+                &session,
+                0,
+                "save",
+                SAVE_SOURCE_BYTES,
+                Some(SAVE_SOURCE_BYTES),
+            ),
+        ],
+        "one progress per 1 MiB chunk, all on the save step"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Log(line) if line.message.contains("save: opening")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Log(line) if line.message.contains("save: wrote")
+    )));
 }

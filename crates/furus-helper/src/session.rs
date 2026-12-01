@@ -202,13 +202,18 @@ impl Session {
     /// Claim the single-session lock and prepare the session directory
     /// for `plan`.
     ///
+    /// `plan` is the canonical plan JSON the run executes; a **save**
+    /// run (S40 4.16 slice 9b) has no plan — its request rides the
+    /// `StartSave` D-Bus call — and passes `None`, which records only
+    /// the pid (there is nothing to seal).
+    ///
     /// Fail-closed properties (PLAN §2): the session id comes from
     /// fresh entropy or the run aborts; the directory mode is 0700
     /// regardless of the umask; the plan copy is the canonical JSON the
     /// confirm hash covers (so an executor, S17+, can prove it runs the
     /// validated bytes); and any failure after the lock was claimed
     /// releases the lock again, so an EACCES can never wedge the box.
-    pub fn create(root: &Path, plan: &Plan) -> Result<Session, SessionError> {
+    pub fn create(root: &Path, plan: Option<&Plan>) -> Result<Session, SessionError> {
         // Fresh randomness first: a run without a real id aborts before
         // it touches any filesystem state.
         let id = SessionId::generate()?;
@@ -356,10 +361,11 @@ fn ensure_owner_only(root: &Path) -> Result<(), SessionError> {
     }
 }
 
-/// Build the session directory: the box, its mode, the pid record and
-/// the canonical plan copy. Everything it does is per-session state
-/// under `dir`; on failure `create` removes the partial directory.
-fn prepare_dir(dir: &Path, plan: &Plan) -> Result<(), SessionError> {
+/// Build the session directory: the box, its mode, the pid record and —
+/// when a plan was given — the canonical plan copy. Everything it does
+/// is per-session state under `dir`; on failure `create` removes the
+/// partial directory.
+fn prepare_dir(dir: &Path, plan: Option<&Plan>) -> Result<(), SessionError> {
     fs::create_dir(dir)
         .map_err(|source| SessionError::io(dir, "create the session directory", source))?;
     // The umask must never loosen the session directory.
@@ -367,6 +373,11 @@ fn prepare_dir(dir: &Path, plan: &Plan) -> Result<(), SessionError> {
         .map_err(|source| SessionError::io(dir, "set the 0700 mode on", source))?;
     fs::write(dir.join(PID_FILENAME), format!("{}\n", std::process::id()))
         .map_err(|source| SessionError::io(dir, "record the run's pid in", source))?;
+    let Some(plan) = plan else {
+        // A save session carries no plan: its request rode the D-Bus
+        // call, and there is nothing to seal or re-read later.
+        return Ok(());
+    };
     // Canonical compact JSON, exactly what `Plan::confirm` hashes.
     let bytes = serde_json::to_vec(plan).map_err(|source| SessionError {
         code: "io".to_string(),
@@ -531,7 +542,7 @@ mod tests {
         let root = scratch.path().join("run");
         let plan = sample_plan();
 
-        let session = Session::create(&root, &plan).expect("a fresh root claims the lock");
+        let session = Session::create(&root, Some(&plan)).expect("a fresh root claims the lock");
         let meta = fs::metadata(&root).expect("root exists");
         assert_eq!(
             meta.mode() & 0o777,
@@ -549,7 +560,8 @@ mod tests {
         let root = scratch.path();
         let plan = sample_plan();
 
-        let session = Session::create(root, &plan).expect("a fresh root claims the lock at once");
+        let session =
+            Session::create(root, Some(&plan)).expect("a fresh root claims the lock at once");
 
         assert_eq!(session.id().len(), 32, "the id rides on the session");
         let meta = fs::symlink_metadata(session.dir()).expect("session dir exists");
@@ -580,9 +592,10 @@ mod tests {
         let scratch = tempfile::tempdir().expect("scratch dir");
         let root = scratch.path();
         let plan = sample_plan();
-        let first = Session::create(root, &plan).expect("first session claims");
+        let first = Session::create(root, Some(&plan)).expect("first session claims");
 
-        let err = Session::create(root, &plan).expect_err("the lock is held by the first run");
+        let err =
+            Session::create(root, Some(&plan)).expect_err("the lock is held by the first run");
         assert_eq!(err.code, "busy");
         assert!(
             err.message.contains("another session is running"),
@@ -609,7 +622,7 @@ mod tests {
     fn drop_removes_the_session_dir_but_keeps_the_lock_inode() {
         let scratch = tempfile::tempdir().expect("scratch dir");
         let root = scratch.path();
-        let session = Session::create(root, &sample_plan()).expect("fresh session");
+        let session = Session::create(root, Some(&sample_plan())).expect("fresh session");
         let dir_path = session.dir().to_path_buf();
         let lock = root.join(".lock");
         assert!(dir_path.exists());

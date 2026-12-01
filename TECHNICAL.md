@@ -5820,3 +5820,239 @@ open rules. No new crates; no protocol, plan or helper changes;
   16+16 bits. Real-device read behaviour (reading from an actual
   block device through the CLI) is part b's slice; this slice's
   sources are ordinary `Read + Seek` values.
+
+### slice 9/9 part b: helper and CLI export
+
+The other half of slice 9: the save now runs **on the helper** and is
+driven from the **CLI**, over the same D-Bus contract a plan write
+uses. The unprivileged front end never reads the device itself (a
+`/dev` node needs root anyway); the helper never opens an output
+*path* — the front end owns the destination file, the helper receives
+it as an already-open descriptor. No new crates; `unsafe` still
+forbidden crate-wide (the workspace `deny` holds; no new `allow`).
+
+- **Wire contract** (`furus-proto`): two new single-sourced
+  identifiers in `crates/furus-proto/src/service.rs` —
+  `POLKIT_SAVE_ACTION = "org.furuslinux.read-device"` and
+  `ERROR_INVALID_SAVE = "org.furuslinux.Error.InvalidSave"` — plus a
+  new `save` module exporting `SaveFormat { Raw, Vhd }`, the one
+  spelling of the container tags the CLI flag, the D-Bus argument and
+  the helper's parser all share (ASCII case-insensitive
+  `raw`/`vhd`; anything else refuses). The request is deliberately
+  *not* a `Plan`: a save is one read-only stream, and a plan's
+  confirm-hash machinery would be dead weight.
+- **Polkit**: the read action is **separate from the write action**
+  on purpose — reading a device into an image is a smaller grant than
+  writing one, so a caller allowed to save must not thereby be
+  counted as one allowed to wipe, and vice versa (the helper refuses
+  to guess; each method carries its own action). Declared in
+  `packaging/polkit/org.furuslinux.policy` as
+  `org.furuslinux.read-device` ("Read a disk device and save it to an
+  image file", `auth_admin_keep`, same defaults as the write action)
+  — `xtask contract --check` stays green because it only asserts the
+  write action's presence. `PolkitAuthorizer` gained
+  `for_action(action, connection)` (`new` keeps the write action);
+  `Registry` gained a `read_authorization` gate plus a
+  `with_read_authorization` builder, whose default is **the write
+  gate** — a stricter fail-closed fallback, so a registry that never
+  says otherwise refuses saves rather than serving them through an
+  unintended hole; `serve()` wires the real read action
+  (`PolkitAuthorizer::for_action(furus_proto::POLKIT_SAVE_ACTION, …)`).
+- **`StartSave`** (`Helper1` at `/org/furuslinux/Helper1`): takes
+  `(device: String, format: String, length: u64, destination:
+  zbus::OwnedFd)` and replies with the session id, exactly like
+  `Execute` (polkit-prompting authorization plus parsing run on a
+  short-lived `furus-save-accept` thread behind the `Handoff`; the
+  runtime task only awaits). The **destination is an already-open
+  write fd the unprivileged caller opened itself** with
+  `furus_core::export::open_output` (symlink refusal whether or not
+  overwrite was asked, `create_new` at mode 0600, dev/ino-validated
+  overwrite — never a silent replace); the helper converts the wire
+  fd to an owned fd and a `File`, and **never opens an output path
+  string** — so the caller keeps full control over what file receives
+  the image and what happens to its partial remains.
+- **Service layer** (`Registry::start_save`): mirrors `execute` in
+  order — read-action authorization first (an unauthorized caller
+  learns nothing about the source), then the **same single busy
+  claim** (a save occupies the service like a plan run: one job at a
+  time; a running write refuses a save `Busy` and vice versa), then
+  request parsing (`SaveRequest::parse` → `InvalidSave` on a blank
+  device, an unknown format, a zero length, claim released before the
+  error returns), then a `furus-save` worker thread whose shape is
+  `WorkerRun`'s minus everything a *write* needs and a read does not:
+  no image-digest verify, no host unmount (mounts never gate a read),
+  no mount-namespace isolation. The session is
+  `session::Session::create(root, None)` — the signature became
+  `Option<&Plan>` so a save session claims the **same single-session
+  flock** and 0700 directory without sealing a plan copy it does not
+  have; publish-before-report, the shared `Claim`/`Opening`/
+  `finish_run` plumbing and therefore the owner-scoped
+  `Cancel(caller, session_id)` all work unchanged.
+- **Read side** (`furus-helper/src/save.rs`, `open_source`): opens
+  the source `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` (rustix) — **never
+  write** — after a `symlink_metadata` leaf check that refuses a
+  symlink with its own sentence (the open's `O_NOFOLLOW` catches a
+  link swapped in after the check); the *opened handle* (fstat) must
+  be a regular file or a block device, anything else (directory,
+  fifo, socket, char device) refuses. `safety::judge` is
+  deliberately **not** called: it is the *write-target* verdict
+  (wipe semantics, mounts, system disk) and none of those questions
+  applies to a read — the checks above are the complete read-side
+  identity gate (a link may not redirect a root read, and only the
+  two node kinds the export streams over are accepted; the actual
+  length re-check below closes the size race). The advisory length
+  is re-checked against the **actual** length — a regular file's own
+  fstat, a block device's sysfs capacity via
+  `furus_linux::probe_device` over the same discovery view a plan
+  validates with (a block node's fstat size is 0); a block device
+  outside sysfs discovery refuses rather than guessing. A mismatch
+  refuses **naming both counts** ("save source X is N bytes but the
+  caller planned M bytes: the inspection changed under the request;
+  nothing was written") before a byte moves.
+- **The read grant's real scope (review note)**: `open_source`
+  checks the leaf's *kind* and identity, not *which* device was
+  named — the path is not matched against a fresh `furus_linux`
+  enumeration the way a plan's device is (`validate::resolve_device`:
+  the kernel name and the `/dev/<name>` node path must both match).
+  So `org.furuslinux.read-device` buys "the helper opens this path
+  read-only as root and streams it to a file the caller already
+  owns": any block device (the internal disk and LVs included) *and*
+  any regular file root can read (`/etc/shadow`, another user's
+  keys). Under the shipped policy that is not a boundary crossing —
+  `auth_admin_keep` means the caller authenticated as an
+  administrator, who can read those files directly — but it is wider
+  than the action's own description ("Read a disk device") implies,
+  so a deployment must not delegate `read-device` to a group it would
+  not delegate root-level *reads* to: it is a smaller grant than
+  `write-device` in what it can *destroy* (nothing, the source is
+  opened `O_RDONLY`), not in what it can *disclose*. Narrowing it to
+  enumerated block devices — and letting the unprivileged CLI copy a
+  regular-file source itself — is the follow-up. The destination side
+  is sound either way: the helper writes only through the fd the
+  caller opened, so what it may write stays bounded by the caller's
+  own file permissions.
+- **A FIFO source hangs the open (review note)**: the node-kind
+  refusal is made on the *opened handle*, so `open(2)` runs first —
+  and `O_RDONLY` without `O_NONBLOCK` blocks on a FIFO until a writer
+  appears. The CLI refuses a non-regular/non-block source before the
+  bus (`source_length`, exit 2), so `furus save` cannot reach it, but
+  a direct `StartSave` caller holding the read grant can park the
+  `furus-save` thread inside `open` with the busy claim held — a
+  `Cancel` cannot interrupt it, so the helper stays busy until it is
+  restarted. Fix: refuse from the `symlink_metadata` already in hand
+  and add `O_NONBLOCK` to the open (a no-op for regular files and
+  block devices), so a swapped-in FIFO cannot stall a root thread.
+- **Streaming and events**: `furus_core::export` (slice 9a) runs
+  unchanged; progress is one `Progress` event per 1 MiB chunk on the
+  dedicated step op **`"save"`** (step index 0, `total` = the checked
+  length), bracketed by `save: opening …` / `save: wrote …` log
+  lines, all through the existing `SignalSink` → `Progress`/`Log`/
+  `Done` signals. Cancellation is the shared `exec::Cancel` the
+  D-Bus `Cancel` method sets, probed before every chunk. On
+  cancellation or failure the partial destination is **left as is** —
+  the helper never deletes a caller-owned fd's file — and the error
+  says so: a bare cancellation gets a `warn` log ("cancelled: the
+  partial destination file is left as is (the caller owns it)") plus
+  `Outcome::Cancelled`; a failure's message gets
+  "; the partial destination file is left as is (the caller owns it)"
+  appended by the reused `pipeline::outcome_from_core_error` mapping.
+  The VHD flavour draws a fresh GUID per export (`Uuid::new_v4`) and
+  the footer timestamp from the clock clamped into the footer's u32.
+- **CLI** (`crates/furus-cli/src/save.rs`):
+  `furus save --device <DEV> --output <PATH> [--format raw|vhd]
+  [--overwrite]`; an omitted `--format` defaults from the output
+  name — a `.vhd` extension (ASCII case-insensitive) means Fixed VHD,
+  anything else raw. Order of refusals, all bus-free: the advisory
+  source length (block device → the same `probe_device` facts `plan`
+  uses; regular file → its own metadata; anything else device class,
+  exit 2), then the `open_output` destination (an existing file
+  without `--overwrite` exits 1 with open_output's "pass overwrite
+  to replace it" sentence; a symlink refuses outright) — only then
+  the bus. The command installs the write path's SIGINT flag
+  (`furus_linux::Cancel`) and turns it into exactly one
+  `Cancel(session_id)`; a cancel of an already-finished session is
+  success (the GUI's rule). `--json` streams one `Event` object per
+  stdout line — the same JSONL contract `write --json` keeps — and
+  failures go to **stderr in both modes** so the stream stays
+  parseable (the `write` rule extended to `Save`); human mode
+  prints the `HumanReporter`-shaped progress line (1 Hz throttle) on
+  stderr and one outcome line on stdout. Exit codes are the outcome
+  table: 0 ok, 3 refused (polkit denial is safety class, naming the
+  read action), 4 failed, 6 cancelled; transport failures (no bus,
+  helper went away, signal stream ended) are I/O class with the
+  partial-file sentence where it matters.
+- **The D-Bus client** mirrors `furus-gui/src/ipc/dbus.rs` rather
+  than inventing a new one: both signal streams (the helper's events
+  and the bus driver's `NameOwnerChanged`) are subscribed **before**
+  the `StartSave` call, the reply's sender is recorded as the
+  session's owner, and a release/replacement of exactly that owner
+  fails the run closed instead of waiting for a `Done` that can
+  never come. zbus 6 is async-only; the client drives it with
+  `zbus::block_on` on the CLI's own (non-runtime) thread, the same
+  rule the GUI transport obeys.
+- **Tests** (all headless, no bus, no root): the helper's
+  `save::tests` cover request parsing (blank device, unknown format,
+  zero length, trimming), the raw save of a fixture file
+  byte-identical with the per-chunk `(done, total)` progress pinned
+  on the `"save"` step, the VHD save = bytes + footer accepted by
+  `furus_core::image::open_image` with the exact virtual size, a
+  mid-stream cancellation (a sink that sets the shared flag on the
+  first progress event) ending `Cancelled` with exactly one
+  partial-file warning and a real 1 MiB partial file left on disk, a
+  symlinked source refused with its target untouched, a directory
+  source refused, and an advisory-length mismatch refusing naming
+  both counts with nothing written. `dbus::tests` gains the wire
+  pins for the two new identifiers, the denied-save refusal naming
+  `org.furuslinux.read-device`, the malformed-request refusals
+  releasing the claim, the busy cross-claim in **both** directions
+  (a parked write refuses a save, a parked save refuses a write),
+  owner-scoped cancellation of a parked save (a foreign caller is
+  refused without learning the save exists), and one end-to-end save
+  through `Registry::start_save` **with a real opened fd passed as
+  the destination** — byte-identical output and the exact progress
+  stream. The CLI's `save` tests cover the format defaulting, the
+  source-length rules, the exit mapping, the human outcome line and
+  the pure D-Bus signal decoding (`zbus::Message` builders, the GUI
+  tests' style) plus the owner-watch and error-class decisions.
+- **fd-over-a-real-bus round trip**: this environment has **no
+  system bus and no polkit**, so no in-repo test can exercise the
+  live helper; the fd plumbing is pinned in-repo by the
+  direct-call harness above (a real opened fd flows into
+  `run_save`/`start_save` and the export writes through it). A
+  throwaway probe *outside the repo* (`/tmp/opencode/fdprobe`, zbus
+  6.2.0, a two-connection server/client pair over the session bus at
+  `DBUS_SESSION_BUS_ADDRESS`, one method taking `zbus::OwnedFd` plus
+  a payload and writing through the received descriptor) ran green:
+
+  ```
+  REPLY wrote
+  FD_ROUND_TRIP_OK 64 bytes through the fd
+  ```
+
+  — i.e. zvariant 5.15.1 / zbus 6.2.0 pass a file descriptor inside a
+  method argument over a real bus in both directions (the caller's
+  fd is cloned out of the message, the server writes through its own
+  copy). The probe says nothing about the *system* bus or polkit,
+  which it did not exercise; system-bus fd forwarding (dbus-daemon's
+  fd negotiation) is the one link still only documented, not
+  measured.
+- **Verification** — gates all green, nothing committed: `cargo fmt
+  --all -- --check` clean; `cargo clippy --workspace --all-targets
+  -- -D warnings` clean; `cargo test -p furus-helper` 181+11 passed /
+  0 failed; `cargo test -p furus-cli` 36+75 passed / 0 failed;
+  `TMPDIR=/var/tmp/furus-test-tmp cargo test --workspace
+  --no-fail-fast` 30 suites, 0 failures; `cargo xtask contract
+  --check` all PASS. (One pre-existing CLI integration test fails
+  under a full `/tmp` with `Disk quota exceeded` and passes under
+  the gate's `TMPDIR` — an environment note, not a code change.)
+- **Limitations** — a save is whole-node only (a partition path
+  resolves no sysfs facts and refuses naming the size, which is
+  honest but could name "whole disk" more kindly); the source path is
+  trusted as named (see "the read grant's real scope" above) and a
+  FIFO source parks the open (see the note above); the CLI cannot
+  cancel without the SIGINT handler reaching the bus (a hung bus
+  call blocks the loop, like the GUI's); no fsync before the `Done`
+  (the kernel's own writeback is trusted, as `write`'s pipeline
+  does); and the partial-file sentence is the helper's only cleanup
+  statement — the caller's file is never touched, which is the
+  contract, not a gap.

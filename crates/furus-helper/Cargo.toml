@@ -18,6 +18,10 @@ publish.workspace = true
 rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# S40 4.16 slice 9b: the save's fixed-VHD footer needs a fresh disk GUID
+# per export (the workspace uuid with the `v4` feature, as the GPT
+# planner uses).
+uuid = { workspace = true }
 furus-core = { workspace = true }
 furus-proto = { workspace = true }
 furus-linux = { workspace = true }

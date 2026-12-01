@@ -365,6 +365,36 @@ pub(crate) enum Command {
         extended_label: bool,
     },
 
+    /// Save a device (or a regular image file) to a raw or fixed-VHD
+    /// image file (Rufus 4.16's "Save drive to image", S40 4.16 slice
+    /// 9b), through the root helper over D-Bus.
+    ///
+    /// This unprivileged command opens the destination itself (symlink
+    /// refusal, create-new at mode 0600, dev/ino-validated overwrite)
+    /// and passes that already-open file descriptor to the helper's
+    /// `StartSave`; the helper opens the source read-only and streams.
+    /// Needs the system-bus helper running and polkit to grant
+    /// `org.furuslinux.read-device`. `--json` streams one `Event`
+    /// object per stdout line, exactly like `write`; failures go to
+    /// stderr in both modes so the JSONL stream stays parseable.
+    Save {
+        /// Source device path, e.g. /dev/sdb (or a regular image file).
+        #[arg(long, value_name = "DEV")]
+        device: PathBuf,
+        /// Destination image file path (a `.vhd` name defaults the
+        /// format to vhd; see --format).
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Container format (default: vhd when --output ends in .vhd,
+        /// otherwise raw).
+        #[arg(long, value_parser = parse_save_format)]
+        format: Option<furus_proto::SaveFormat>,
+        /// Replace an existing output file. The replacement is still
+        /// dev/ino-validated on open and a symlinked leaf is refused.
+        #[arg(long)]
+        overwrite: bool,
+    },
+
     /// Print the log file location and the last N log lines.
     ///
     /// The GUI/helper write `$XDG_STATE_HOME/furus-linux/furus.log` from
@@ -425,6 +455,14 @@ fn parse_filesystem(text: &str) -> Result<furus_proto::Filesystem, String> {
             "invalid filesystem '{other}' (expected fat32, exfat, ntfs, ext2, ext3, ext4 or udf)"
         )),
     }
+}
+
+/// `raw`/`vhd` (ASCII, case-insensitive) → [`furus_proto::SaveFormat`],
+/// the one shared spelling of the save container tags (the helper
+/// parses the same strings on the other side of the bus).
+fn parse_save_format(text: &str) -> Result<furus_proto::SaveFormat, String> {
+    furus_proto::SaveFormat::parse(text)
+        .ok_or_else(|| format!("invalid format '{text}' (expected raw or vhd)"))
 }
 
 /// Cluster size gate for `plan --cluster` (S03 review): a power of two,

@@ -47,6 +47,7 @@ mod namespace;
 mod pipeline;
 mod process;
 mod progress;
+mod save;
 mod session;
 mod unmount;
 mod validate;
@@ -236,12 +237,21 @@ fn serve() -> i32 {
         std::sync::Arc::new(dbus::PolkitAuthorizer::new(connection.clone()));
     let emitter: std::sync::Arc<dyn dbus::EventEmitter> =
         std::sync::Arc::new(dbus::SignalEmitter::new(connection.clone()));
-    let registry = std::sync::Arc::new(dbus::Registry::new(
-        PathBuf::from(session::SESSION_ROOT),
-        validate::Env::live(),
-        authorization,
-        emitter,
-    ));
+    // The save gate is the *read* action, a distinct (smaller) grant
+    // than the write one; `Registry::new` would default it to the write
+    // gate, so the service says otherwise explicitly here.
+    let read_authorization: std::sync::Arc<dyn dbus::Authorizer> = std::sync::Arc::new(
+        dbus::PolkitAuthorizer::for_action(furus_proto::POLKIT_SAVE_ACTION, connection.clone()),
+    );
+    let registry = std::sync::Arc::new(
+        dbus::Registry::new(
+            PathBuf::from(session::SESSION_ROOT),
+            validate::Env::live(),
+            authorization,
+            emitter,
+        )
+        .with_read_authorization(read_authorization),
+    );
     if let Err(err) = zbus::block_on(
         connection
             .object_server()
@@ -314,7 +324,10 @@ fn run(args: &RunArgs) -> i32 {
                 // the real runner opens it under the same root — no
                 // re-enumeration, no second view of the system.
                 let runner = pipeline::RealRunner::new(env.sysfs.clone());
-                match session::Session::create(Path::new(session::SESSION_ROOT), &validated.plan) {
+                match session::Session::create(
+                    Path::new(session::SESSION_ROOT),
+                    Some(&validated.plan),
+                ) {
                     Err(err) => Outcome::Failed {
                         code: err.code,
                         message: err.message,

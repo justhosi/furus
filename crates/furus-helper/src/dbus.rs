@@ -127,6 +127,7 @@ use crate::namespace;
 use crate::pipeline::PlanRunner;
 use crate::pipeline::RealRunner;
 use crate::progress::ProgressSink;
+use crate::save;
 use crate::session;
 use crate::unmount::LiveUnmounter;
 use crate::unmount::Unmounter;
@@ -149,6 +150,10 @@ pub const OBJECT_PATH: &str = service::OBJECT_PATH;
 /// plan).
 pub const POLKIT_ACTION: &str = service::POLKIT_ACTION;
 
+/// The polkit action a caller must hold to run a read-only save (S40
+/// 4.16 slice 9b): a distinct, smaller grant than [`POLKIT_ACTION`].
+pub const POLKIT_SAVE_ACTION: &str = service::POLKIT_SAVE_ACTION;
+
 /// D-Bus error name of an authorization that denied a caller, or whose
 /// check itself failed — the name [`ServiceError::code`] maps.
 pub const ERROR_NOT_AUTHORIZED: &str = service::ERROR_NOT_AUTHORIZED;
@@ -162,10 +167,18 @@ pub const ERROR_UNKNOWN_SESSION: &str = service::ERROR_UNKNOWN_SESSION;
 /// D-Bus error name of a plan that failed to parse or to validate.
 pub const ERROR_INVALID_PLAN: &str = service::ERROR_INVALID_PLAN;
 
+/// D-Bus error name of a save request that failed to parse or to
+/// validate.
+pub const ERROR_INVALID_SAVE: &str = service::ERROR_INVALID_SAVE;
+
 /// Name of the worker thread one accepted run executes on (pinned for
 /// `top`/reporting; the worker shares no state with the bus except
 /// through [`Registry`]'s own locks).
 const WORKER_THREAD_NAME: &str = "furus-session";
+
+/// Name of the worker thread one accepted save executes on (pinned for
+/// the same reason as [`WORKER_THREAD_NAME`]).
+const SAVE_THREAD_NAME: &str = "furus-save";
 
 /// One method-call failure of the service. `code` is always the ASCII
 /// class the bus half maps onto a D-Bus error name — one of the
@@ -203,6 +216,16 @@ impl ServiceError {
     fn invalid_plan(message: String) -> Self {
         Self {
             code: ERROR_INVALID_PLAN,
+            message,
+        }
+    }
+
+    /// A save request that failed to parse or validate (unknown format,
+    /// missing source, zero length). Never an authorization or busy
+    /// answer: the caller's request was merely malformed.
+    fn invalid_save(message: String) -> Self {
+        Self {
+            code: ERROR_INVALID_SAVE,
             message,
         }
     }
@@ -386,7 +409,7 @@ impl WorkerRun {
         // The session: its fresh random id, its 0700 directory, the
         // single-session lock — the argv pipeline's call, byte for
         // byte.
-        let session = match session::Session::create(&root, &plan.plan) {
+        let session = match session::Session::create(&root, Some(&plan.plan)) {
             Ok(session) => session,
             Err(err) => {
                 // Without a session id there is no stream: the failure
@@ -496,6 +519,83 @@ impl WorkerRun {
     }
 }
 
+/// One accepted save (S40 4.16 slice 9b): from `start_save`'s claim to
+/// the worker's end. The shape is [`WorkerRun`]'s, minus everything a
+/// *write* needs and a read does not: no image digest to verify, no
+/// host mounts to release (mounts never gate a read), no mount
+/// namespace to isolate — the run is `create` → `run_save` → exactly
+/// one `Done`, with the claim, the session and the cancel flag shared
+/// with the plan machinery so `Cancel(caller, session_id)` works
+/// unchanged.
+struct SaveWorker {
+    /// The claim's backing state, shared with [`Registry`]; the
+    /// [`ClaimGuard`] clears it when this frame ends.
+    state: Arc<Mutex<Option<Claim>>>,
+    /// The sessions root (a scratch tempdir in tests).
+    root: PathBuf,
+    /// The sysfs root the source device's capacity is re-resolved
+    /// from (the same discovery view validation uses for a plan).
+    sysfs: furus_linux::SysfsRoot,
+    /// The parsed, validated save request.
+    request: save::SaveRequest,
+    /// The caller's destination, received over D-Bus as an fd and
+    /// never re-resolved through a path here.
+    destination: std::fs::File,
+    /// The claim's cancel flag.
+    cancel: exec::Cancel,
+    emitter: Arc<dyn EventEmitter>,
+    /// The one shot to report [`Opening`] back to `start_save`.
+    tx: mpsc::Sender<Opening>,
+    /// The test pause hook (same seam as [`WorkerRun`]'s, so a save
+    /// can be parked between "session exists" and "first byte").
+    pause: Option<RunPause>,
+}
+
+impl SaveWorker {
+    /// The whole save, on its own thread: create → publish → (pause) →
+    /// stream → exactly one `Done`.
+    fn run(self) {
+        // First binding on purpose, like [`WorkerRun::run`]: the claim
+        // is released when this frame ends, however it ends.
+        let _claim_guard = ClaimGuard {
+            state: self.state.clone(),
+        };
+
+        // The session: fresh random id, 0700 directory, the
+        // single-session lock — a save occupies the box exactly like a
+        // plan run (there is no plan copy to seal: `None`).
+        let session = match session::Session::create(&self.root, None) {
+            Ok(session) => session,
+            Err(err) => {
+                let _ = self.tx.send(Opening::Failed(err.code, err.message));
+                return;
+            }
+        };
+        let id = session.id().to_string();
+        // Publish before reporting, exactly like [`WorkerRun`]: a
+        // reported id is a cancellable id.
+        reserve_id(&self.state, &id);
+        let _ = self.tx.send(Opening::Started(id.clone()));
+
+        // The test pause: parked here, the save is claimed, its id is
+        // known, and no byte has moved.
+        if let Some(pause) = self.pause.clone() {
+            pause();
+        }
+
+        let mut sink = SignalSink::new(self.emitter.clone());
+        let outcome = save::run_save(
+            &self.request,
+            self.destination,
+            &self.sysfs,
+            &mut sink,
+            &self.cancel,
+            &id,
+        );
+        finish_run(session, &id, &mut sink, outcome);
+    }
+}
+
 /// Close the run: the session reclaimed (its directory and the lock
 /// go with its [`Drop`]), then the stream's exactly-one `Done` — the
 /// run's result, whatever it was.
@@ -571,6 +671,14 @@ pub struct Registry {
     /// thread, in step 3 of `execute`.
     env: validate::Env,
     authorization: Arc<dyn Authorizer>,
+    /// The gate for [`Registry::start_save`] (the read-only save
+    /// action). `new`/`with_runner`/`with_unmounter` default it to the
+    /// same authorizer as `authorization` — a *stricter* fallback (the
+    /// write gate), so a registry that never says otherwise refuses
+    /// saves rather than serving them through an unintended hole. The
+    /// service wires the real read action through
+    /// [`Registry::with_read_authorization`].
+    read_authorization: Arc<dyn Authorizer>,
     emitter: Arc<dyn EventEmitter>,
     /// The busy claim, behind an `Arc` so the worker's guard can
     /// release it after `execute` has returned: `Some` exactly while
@@ -653,13 +761,26 @@ impl Registry {
         Registry {
             sessions_root,
             env,
-            authorization,
+            authorization: authorization.clone(),
+            read_authorization: authorization,
             emitter,
             state: Arc::new(Mutex::new(None)),
             runner,
             unmounter,
             pause: Mutex::new(None),
         }
+    }
+
+    /// Replace the gate [`Registry::start_save`] consults (the
+    /// read-only save action). The service calls this once, with a
+    /// [`PolkitAuthorizer::for_action`] over [`POLKIT_SAVE_ACTION`];
+    /// tests use it to give saves their own yes/no fake so the two
+    /// grants stay independent. The plan-write authorization is
+    /// untouched.
+    #[must_use]
+    pub fn with_read_authorization(mut self, read: Arc<dyn Authorizer>) -> Registry {
+        self.read_authorization = read;
+        self
     }
 
     /// Accept a plan JSON for `caller`, run it on the
@@ -802,6 +923,140 @@ impl Registry {
                 Err(ServiceError::internal(
                     "io",
                     "the furus-session worker ended without reporting its session (a helper bug)"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Accept a read-only save request (S40 4.16 slice 9b) for
+    /// `caller`, run it on the `furus-save` thread, and return the
+    /// session id as soon as the session exists — the outcome arrives
+    /// through the [`EventEmitter`] as the stream's final `Done`, like
+    /// a plan run.
+    ///
+    /// The request is the raw `StartSave` arguments: the source device
+    /// path, the container format, the advisory source length and the
+    /// **already-open destination file descriptor** the unprivileged
+    /// caller opened itself (with `furus_core::export::open_output`).
+    /// This side never opens an output path string — it takes the fd,
+    /// so the caller keeps full control over what file receives the
+    /// image and what happens to its partial remains.
+    ///
+    /// Refusals, in the order they can happen (fail closed):
+    /// 1. the *read* authorizer (a distinct, smaller grant than the
+    ///    write action) denies `caller`, or its check fails → the
+    ///    source is never looked at;
+    /// 2. a session (a plan run *or* another save) is running → `Busy`:
+    ///    one job at a time, the same slot `execute` claims;
+    /// 3. the request does not parse or validate → `InvalidSave`
+    ///    (a missing source, an unknown format, a zero length), with
+    ///    the claim released before the error returns.
+    ///
+    /// A returned `Ok` holds the busy claim until the save worker
+    /// exits; the pre-run session-creation failure surfaces here like
+    /// `execute`'s does.
+    pub fn start_save(
+        &self,
+        caller: &str,
+        device: &str,
+        format: &str,
+        length: u64,
+        destination: std::os::fd::OwnedFd,
+    ) -> Result<String, ServiceError> {
+        // 1. Authorization decides first, through the read gate — an
+        //    unauthorized caller learns nothing about the source.
+        match self.read_authorization.authorize(caller) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ServiceError::not_authorized(device_text(&format!(
+                    "the action {POLKIT_SAVE_ACTION} is not allowed for {caller}"
+                ))));
+            }
+            Err(detail) => {
+                return Err(ServiceError::not_authorized(device_text(&format!(
+                    "the authorization check for {caller} itself failed: {detail}"
+                ))));
+            }
+        }
+
+        // 2. Claim the single slot under ONE lock acquisition, with a
+        //    fresh `Cancel` (a save is cancellable exactly like a plan
+        //    run, through the same `Claim` and the same `Cancel`
+        //    method — the id published below is a cancellable id).
+        let (cancel, pause, tx, rx) = {
+            let mut state = self.lock_state();
+            if state.is_some() {
+                return Err(ServiceError::busy(
+                    "another session is running; cancel it or wait for it to finish".to_string(),
+                ));
+            }
+            let (tx, rx) = mpsc::channel();
+            let claim = Claim {
+                cancel: exec::Cancel::new(),
+                id: None,
+                owner: caller.to_string(),
+            };
+            let cancel = claim.cancel.clone();
+            *state = Some(claim);
+            let pause = self
+                .pause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            (cancel, pause, tx, rx)
+        };
+
+        // 3. Parse the request synchronously; the claim makes any
+        //    concurrent run refuse first.
+        let request = match save::SaveRequest::parse(device, format, length) {
+            Ok(request) => request,
+            Err(message) => {
+                self.release_claim();
+                return Err(ServiceError::invalid_save(message));
+            }
+        };
+
+        // 4. The worker owns the claim (and the caller's destination
+        //    fd) from here; its guard releases the claim when the
+        //    thread's frame ends, unwinding included.
+        let worker = SaveWorker {
+            state: self.state.clone(),
+            root: self.sessions_root.clone(),
+            sysfs: self.env.sysfs.clone(),
+            request,
+            destination: std::fs::File::from(destination),
+            cancel,
+            emitter: self.emitter.clone(),
+            tx,
+            pause,
+        };
+        match std::thread::Builder::new()
+            .name(SAVE_THREAD_NAME.to_owned())
+            .spawn(move || worker.run())
+        {
+            Ok(_join) => {}
+            Err(source) => {
+                self.release_claim();
+                return Err(ServiceError::internal(
+                    "io",
+                    device_text(&format!("cannot run the save in its own thread: {source}")),
+                ));
+            }
+        }
+
+        // The wait is the same one `execute` makes (see its comment).
+        match rx.recv() {
+            Ok(Opening::Started(session)) => Ok(session),
+            Ok(Opening::Failed(code, message)) => {
+                self.release_claim();
+                Err(ServiceError::from_session(code, message))
+            }
+            Err(_disconnected) => {
+                self.release_claim();
+                Err(ServiceError::internal(
+                    "io",
+                    "the furus-save worker ended without reporting its session (a helper bug)"
                         .to_string(),
                 ))
             }
@@ -968,10 +1223,11 @@ pub fn polkit_subject(caller: &str) -> zbus::Variant<'static> {
 
 /// The verdict of a polkit `CheckAuthorization` reply
 /// `(is_authorized, is_challenge, details)`: only an explicit `true`
-/// authorises a disk write. This is the gate between a local bus
-/// caller and a disk write, so it deliberately reads nothing else —
-/// a challenge that was not answered is polkit's business (the S06
-/// action is `auth_admin_keep`) and stays a denial, and the details
+/// authorises the requested action (a plan write or a read-only save —
+/// the gate is shared). This is the gate between a local bus
+/// caller and the device, so it deliberately reads nothing else —
+/// a challenge that was not answered is polkit's business (the actions
+/// are `auth_admin_keep`) and stays a denial, and the details
 /// map is advisory text that can never upgrade a `false` into a
 /// grant. Kept a free function so the gate is unit-testable without
 /// a bus or running polkit.
@@ -981,24 +1237,43 @@ fn polkit_disk_write_verdict(reply: (bool, bool, HashMap<String, String>)) -> bo
 }
 
 /// The real [`Authorizer`]: ask polkit's authority whether `caller` may
-/// run [`POLKIT_ACTION`] (S06: `auth_admin_keep`).
+/// run the configured action (the write action for [`Registry::execute`],
+/// the read-only [`POLKIT_SAVE_ACTION`] for [`Registry::start_save`]; the
+/// S06 write action is `auth_admin_keep`).
 ///
 /// **Where it may be called from:** every bus call below is `async`
 /// and is driven with [`zbus::block_on`], which panics inside a task
 /// the connection's runtime is driving. The sync [`Registry`] path
 /// therefore runs this only on plain worker threads (the
-/// `furus-session` worker via [`Registry::execute`], itself invoked
-/// from the `furus-accept` thread — see [`Helper1::execute`]), never
-/// on the object server's own task.
+/// `furus-session` worker via [`Registry::execute`], the
+/// `furus-save` worker via [`Registry::start_save`], each itself
+/// invoked from a short-lived accept thread — see
+/// [`Helper1::execute`]), never on the object server's own task.
 pub struct PolkitAuthorizer {
     connection: zbus::Connection,
+    /// The action id this instance asks about. Two instances over one
+    /// connection keep the two grants distinct: a caller holding the
+    /// write action is not thereby counted as holding the read one,
+    /// and vice versa.
+    action: String,
 }
 
 impl PolkitAuthorizer {
-    /// Wrap an already-open (system) bus connection.
+    /// Wrap an already-open (system) bus connection for the plan-write
+    /// action — the historical default.
     #[must_use]
     pub fn new(connection: zbus::Connection) -> Self {
-        Self { connection }
+        Self::for_action(service::POLKIT_ACTION, connection)
+    }
+
+    /// Wrap an already-open (system) bus connection for `action`: the
+    /// read-only save gate is built with [`POLKIT_SAVE_ACTION`].
+    #[must_use]
+    pub fn for_action(action: &str, connection: zbus::Connection) -> Self {
+        Self {
+            connection,
+            action: action.to_owned(),
+        }
     }
 
     /// The async body of [`Authorizer::authorize`], driven with
@@ -1018,7 +1293,7 @@ impl PolkitAuthorizer {
                 "CheckAuthorization",
                 &(
                     polkit_subject(caller),
-                    POLKIT_ACTION,
+                    self.action.as_str(),
                     details,
                     POLKIT_FLAG_ALLOW_USER_INTERACTION,
                     "",
@@ -1212,9 +1487,10 @@ fn worker_answer(
 /// [`Registry::execute`]'s claim-then-`Opening::Started` order) — so a
 /// caller must wait for `Execute`'s session-id reply before cancelling.
 ///
-/// Both methods are `async` (zbus 6 has no sync dispatch): `execute`
-/// hands the sync accept path to a short-lived `furus-accept` thread
-/// and awaits its [`Handoff`], so the runtime task never blocks;
+/// All three methods are `async` (zbus 6 has no sync dispatch): `execute`
+/// and `start_save` hand the sync accept path to a short-lived thread
+/// (`furus-accept`, `furus-save-accept`) and await its [`Handoff`], so
+/// the runtime task never blocks;
 /// `cancel` runs inline, touching only the in-memory claim lock.
 pub struct Helper1 {
     registry: Arc<Registry>,
@@ -1355,6 +1631,55 @@ impl Helper1 {
         handoff.wait().await
     }
 
+    /// Authorize the caller for a **read-only** save (the distinct
+    /// [`POLKIT_SAVE_ACTION`]), then start it; replies with the session
+    /// id — the same reply contract [`execute`][Self::execute] has,
+    /// with progress/log/done signals and `Cancel` shared with the
+    /// plan machinery.
+    ///
+    /// `destination` is an already-open write file descriptor the
+    /// unprivileged caller opened itself (`furus_core::export::open_output`:
+    /// symlink refusal, `create_new` at mode 0600, dev/ino-validated
+    /// overwrite); it is consumed by the save, and the helper never
+    /// opens an output *path* — the caller keeps full control over what
+    /// file receives the image and over its partial remains if the run
+    /// fails or is cancelled. Like `execute`, the sync accept path
+    /// (polkit prompt included) runs on a short-lived accept thread.
+    async fn start_save(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        device: String,
+        format: String,
+        length: u64,
+        destination: zbus::OwnedFd,
+    ) -> zbus::fdo::Result<String> {
+        let Some(caller) = header.sender() else {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "the call carries no sender to authorize".to_string(),
+            ));
+        };
+        let caller = caller.to_string();
+        let registry = Arc::clone(&self.registry);
+        let handoff = Arc::new(Handoff::new());
+        let worker = Arc::clone(&handoff);
+        std::thread::Builder::new()
+            .name(SAVE_ACCEPT_THREAD_NAME.to_string())
+            .spawn(move || {
+                // The wire fd becomes an owned fd (zvariant clones the
+                // descriptor out of the message) and the `File` takes
+                // it from there; the caller's own handle is unaffected.
+                let fd: std::os::fd::OwnedFd = destination.into();
+                let answer = worker_answer(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || registry.start_save(&caller, &device, &format, length, fd),
+                )));
+                worker.complete(answer);
+            })
+            .map_err(|err| {
+                zbus::fdo::Error::Failed(device_text(&format!("cannot start a worker: {err}")))
+            })?;
+        handoff.wait().await
+    }
+
     /// Ask the run named by `session_id` to stop. Only the connection
     /// that started the run may stop it (the sender recorded at
     /// `execute` time; see [`Registry::cancel`]).
@@ -1414,6 +1739,10 @@ impl Helper1 {
 /// Name of the short-lived thread `Execute` waits on (pinned for
 /// reporting; it lives for one accept).
 const ACCEPT_THREAD_NAME: &str = "furus-accept";
+
+/// Name of the short-lived thread `StartSave` waits on (one accept,
+/// pinned for the same reason as [`ACCEPT_THREAD_NAME`]).
+const SAVE_ACCEPT_THREAD_NAME: &str = "furus-save-accept";
 
 #[cfg(test)]
 #[path = "dbus_tests.rs"]
