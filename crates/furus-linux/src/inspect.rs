@@ -1599,6 +1599,10 @@ mod tests {
             vid_pid: None,
             port_path: None,
             partitions,
+            // The inspect half re-derives its report from the block
+            // device itself; link facts stay a discovery-only concern.
+            usb_version: None,
+            usb_speed_mbps: None,
         }
     }
 

@@ -5552,3 +5552,136 @@ member**. No new crates; `furus-proto` and `PLAN_VERSION` untouched.
   offset 0 of the *raw image only* — a tag inside a partition (or
   behind a partition table) is out of scope for this slice, as is
   any Rufus tag beyond the four-byte offset-0 set listed above.
+
+### slice 8/9 part b: USB link diagnostics
+
+Rufus 4.16 labels every device with its USB generation and negotiated
+speed (the 4.16 ChangeLog: *"Finally report USB 3.2+ devices (USB 3.2 =
+20 Gbps, USB 4.0 = 40 Gpbs, USB 4.1 = 80 Gbps - See, USB Forum, it's
+really NOT that hard!)"*). On Linux the kernel publishes both facts for
+free on the USB device node — the `speed` attribute (Mbps, e.g. `480`,
+`5000`) and the `version` attribute (the device's `bcdUSB`, e.g. `2.00`,
+`3.20`). Slice 8b reads both during discovery and surfaces them in the
+CLI list, the GUI device list and the status line. No new crates; no
+protocol or plan changes; `--json` output only grows the two new `Device`
+fields.
+
+**Evidence base** (all read directly, not inferred): Rufus 4.16
+`src/dev.c` carries the two display tables —
+
+```c
+const char* usb_version[USB_SPEED_MAX] = {
+    "USB", "USB 1.0", "USB 1.1", "USB 2.1", "USB 3.0", "USB 3.1",
+    "USB 3.2", "USB 4.0", "USB 4.1"
+};  // See, USB Forum, it *REALLY* isn't that hard!!!
+const char* usb_speed[USB_SPEED_MAX] = {
+    "???", "1.5 Mbps", "12 Mbps", "480 Mbps", "5 Gbps", "10 Gbps",
+    "20 Gbps", "40 Gbps", "80 Gbps"
+};
+```
+
+— and `dev.h` pins the speed enum (`USB_SPEED_LOW_1_5M // USB 1.0` …
+`USB_SPEED_HIGH_480M // USB 2.0` … `USB_SPEED_SUPER_80G // USB 4.1`).
+The device list labels a device with `usb_version[props.current_speed]`,
+i.e. **Rufus keys the generation label off the negotiated speed, not the
+device's own `bcdUSB`**, and its downgrade note (`dev.c`) prints
+`NOTE: This a %s (%s) device operating at %s speed (%s)...` whenever
+`max_speed > current_speed` (`max_speed` = `version_to_speed(bcdUSB)`).
+
+- **The `USB 2.1` ambiguity, stated plainly** — because Rufus keys the
+  label off speed, its 480 Mbps rung *displays* `USB 2.1` for **every**
+  high-speed device, including one reporting `bcdUSB 2.00`
+  (`version_to_speed` folds `0x0200`/`0x0201`/`0x0210` into
+  `USB_SPEED_HIGH_480M`). Its own `dev.h` comment calls that same rung
+  `USB 2.0`, which contradicts the display table. So: `2.10` →
+  `USB 2.1` is the one 2.x mapping the display table evidences;
+  `2.00` → `USB 2.0` is **inferred** (from the `dev.h` comment and the
+  bcdUSB semantics), not from any Rufus display string. Furus resolves
+  the conflict by deriving the label from the version the device itself
+  reports (`crates/furus-linux/src/model.rs::usb_generation_text`) and
+  never from the speed; the speed is only ever used for the Mbps/Gbps
+  text (`usb_speed_text`). Every other rung (`1.0`, `1.1`, `3.0`–`3.2`,
+  `4.0`, `4.1`) is speed-index evidence from the same table. The parse
+  is bcdUSB-aware: the minor's **tens digit** carries the generation
+  step (`3.20` = USB 3.2, `2.01` folds into USB 2.0 — the same folding
+  Rufus's `version_to_speed` applies), and a one-digit spelling (`4.1`)
+  already carries it. A version the table does not know yields `None`
+  everywhere — no guessed label.
+- **Reading the facts** (`crates/furus-linux/src/sysfs.rs`) —
+  `usb_link_of` walks the *resolved* device path upward (the transport
+  chain) until one sysfs node carries **both** `speed` and `version` —
+  the USB device node, the same level `vid_pid_of` finds
+  `idVendor`/`idProduct` on — and reads both. Both attributes go through
+  the shared `attr_text` boundary (`device_text` sanitiser), so a
+  hostile `version` can never fake a generation ("3.20\x1b" parses as
+  nothing, and `usb_link_text` degrades to the speed alone). The walk
+  is gated on `device.usb` (final, post-udev-merge), which keeps
+  "a non-USB device reads `None`" true even for a non-USB chain with
+  same-named decoy attributes. Missing attributes / missing node /
+  non-USB ⇒ `(None, None)` — a normal fact, never an error, like every
+  other discovery read.
+- **Model fields** (`model::Device`, appended last, each
+  `#[serde(default, skip_serializing_if = "Option::is_none")]`) —
+  `usb_version: Option<String>` (the raw sysfs spelling, e.g. `"3.20"`)
+  and `usb_speed_mbps: Option<u32>` (integral Mbps; the fractional
+  low-speed value `1.5` **cannot be carried in an integer field and
+  reads as `None`** — the Rufus wording `1.5 Mbps` is still pinned by
+  `usb_speed_text`, which classifies on the raw sysfs spelling, the
+  same decimal string an integral `usb_speed_mbps` renders to).
+  `--json` therefore only changes for devices whose link was actually
+  read; and because `serde_json`'s map is alphabetical, the wire keys
+  appear as `usb_speed_mbps` then `usb_version` (presence is what the
+  skip-attrs pin, not order).
+- **Pure formatting** (`model.rs`, shared by CLI and GUI):
+  `usb_speed_text` (the Rufus speed wording, unknown ⇒ `None` instead
+  of the `"???"` placeholder), `usb_generation_text`, `usb_link_text`
+  (`USB 3.2 (10 Gbps)`; part-alone when only one fact is known; the
+  `version` passes `device_text` again here, defence in depth) and
+  `usb_speed_warning` — the non-fatal downgrade note, firing only when
+  a *known* 3.x/4.x version runs at ≤ 480 Mbps and both facts are
+  readable; message
+  `USB 3.2 device running at USB 2.0 speed (480 Mbps); check the
+  cable/port` (Rufus's note shape, reduced to one sentence; a speed the
+  wording table does not know still warns with a plain `N Mbps`
+  rendering). It never fires at 2.x, at 3.x on 5 Gbps, with either fact
+  missing, or for an unknown future major (no label, no guess).
+- **CLI** (`furus list`) — the seven-column human line keeps its exact
+  shape; the link info is appended (`  USB 3.2 (10 Gbps)`, Rufus
+  casing) only when read (`commands::list_device_line`, pure and
+  unit-tested because `cmd_list` prints via `println!`). The downgrade
+  note prints right after its device's line in the established
+  `warning:  ` style (`commands::usb_warning_line`). `--json` is
+  untouched apart from the two fields.
+- **GUI** — the device row label (`device_label`) and the info line
+  both append the link text only when read; `DeviceSelection` carries
+  `usb_version`/`usb_speed_mbps` so the rendering needs no second
+  lookup. The downgrade note rides the existing transient note (status
+  line) at the moment it matters — user selection
+  (`Session::select_device`) — replacing that path's previous
+  unconditional `note = None`; a healthy link keeps the note cleared.
+  No new colours, text only, everything headless-testable (the text
+  building lives in the shared `model.rs` helpers plus `GuiState`'s
+  selection copy, both tested).
+- **Tests** — `model.rs`: the full speed table incl. `1.5 Mbps` and
+  `80 Gbps` with unknowns, the generation table incl. `2.00`/`2.01`/
+  `2.10` and `4.1`, link-label join/part-alone/hostile-byte cases, and
+  the warning firing exactly at 3.x/4.x ≤ 480 (and not at 2.x, 5 Gbps,
+  missing facts or unknown majors). `sysfs.rs` (fixture trees):
+  speed/version variants `480`/`5000`/`20000`/`80000`/`1.5` ×
+  `2.00`/`3.00`/`3.20`/`4.00`, the missing-node ⇒ `None` case, and the
+  non-USB decoy-attribute gate. CLI: human line with/without link info,
+  the `warning:` line (and its absence on healthy links), and the two
+  JSON fields only-when-present. GUI: label with/without link (incl.
+  the hostile-version degradation) and the note on selection (warn /
+  stay silent).
+- **Verification** — all headless, nothing committed. Gates quoted in
+  the handoff (`docs/handoffs/HANDOFF-S40-4.16-slice-8b.md`); one
+  pre-existing environmental failure is documented there.
+- **Limitations** — the generation label is derived from `version`
+  only; when a node carries only `speed` (both must be present to stop
+  the walk) no generation is claimed. `usb_speed_mbps` cannot carry the
+  fractional `1.5`, so a low-speed device's speed is unknown to the
+  field (the wording itself stays testable in `usb_speed_text`); real
+  storage devices do not negotiate at 1.5 Mbps. The downgrade note is
+  discovery-time information: it does not feed the safety verdict, the
+  planner or any write path.

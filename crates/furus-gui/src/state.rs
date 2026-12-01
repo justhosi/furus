@@ -49,6 +49,12 @@ pub struct DeviceSelection {
     /// that only appears with "show all devices" and needs the typed
     /// serial confirmation (slice 7b).
     pub removable: bool,
+    /// USB protocol version discovery read from the device node
+    /// (`"2.00"`, `"3.20"`, S40.8 part b); `None` when unread or not USB.
+    pub usb_version: Option<String>,
+    /// Negotiated USB link speed in Mbps from the same node; `None` when
+    /// unread, not USB, or fractional (`1.5`).
+    pub usb_speed_mbps: Option<u32>,
 }
 
 /// Inspected image facts plus the analyzer's Windows classification.
@@ -249,6 +255,10 @@ impl GuiState {
             sysfs: device.sysfs.clone(),
             mount_summary: mount_summary.into(),
             removable: device.removable,
+            // S40.8 part b: the link facts ride the selection so the
+            // info line and the downgrade note need no second lookup.
+            usb_version: device.usb_version.clone(),
+            usb_speed_mbps: device.usb_speed_mbps,
         };
         // The typed serial belongs to the previously confirmed device, so a
         // genuinely different selection starts with a clean confirmation.
@@ -1358,6 +1368,8 @@ mod tests {
             partition_table: None,
             vid_pid: Some("1234:5678".to_string()),
             port_path: Some("usb-1:2".to_string()),
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: vec![Partition {
                 name: "sdz1".to_string(),
                 number: Some(1),

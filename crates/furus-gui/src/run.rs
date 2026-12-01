@@ -587,6 +587,8 @@ mod tests {
             partition_table: None,
             vid_pid: Some("1234:5678".to_string()),
             port_path: Some("usb-1:2".to_string()),
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: vec![Partition {
                 name: "sdz1".to_string(),
                 number: Some(1),

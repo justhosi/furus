@@ -290,6 +290,38 @@ fn vid_pid_of(resolved_device: &Path) -> Option<String> {
     None
 }
 
+/// The USB `speed`/`version` link facts from the resolved device path:
+/// walk the transport chain upward until a sysfs node carries *both*
+/// attributes — the USB device node, the same level that holds
+/// `idVendor`/`idProduct` — then read them. `(None, None)` when no node
+/// does: a missing attribute is a normal fact, never an error (see the
+/// module header), so a minimal fixture chain and a USB device whose
+/// node is unreadable both degrade honestly.
+fn usb_link_of(resolved: &Path) -> (Option<String>, Option<u32>) {
+    let mut current = Some(resolved);
+    while let Some(dir) = current {
+        let (speed, version) = (
+            attr_text(&dir.join("speed")),
+            attr_text(&dir.join("version")),
+        );
+        if let (Some(speed), Some(version)) = (&speed, &version) {
+            return (Some(version.clone()), usb_speed_mbps(speed));
+        }
+        current = dir.parent();
+    }
+    (None, None)
+}
+
+/// Parse a sysfs `speed` attribute into Mbps. Integral values (`480`,
+/// `5000`, ...) parse exactly; the fractional low-speed value `1.5`
+/// cannot be carried in the u32 [`Device::usb_speed_mbps`] field and
+/// reads as `None` — the Rufus wording for that one case stays
+/// available through [`crate::model::usb_speed_text`], which classifies
+/// on the raw attribute spelling.
+fn usb_speed_mbps(speed: &str) -> Option<u32> {
+    speed.parse().ok()
+}
+
 /// Build one [`Device`] from its sysfs directory.
 ///
 /// All attribute reads are best-effort (see the module header); only the
@@ -337,6 +369,9 @@ fn device_from_dir(sysfs: &SysfsRoot, name: &str, dir: &Path) -> Device {
         vid_pid: vid_pid_of(&resolved_device),
         port_path: None,
         partitions: partitions_of(sysfs, dir, name),
+        // Filled below from the USB device node when the device is USB.
+        usb_version: None,
+        usb_speed_mbps: None,
     };
     device.usb = device.transport == Transport::Usb;
     // Physical is the logical size whenever the kernel does not say
@@ -365,6 +400,16 @@ fn device_from_dir(sysfs: &SysfsRoot, name: &str, dir: &Path) -> Device {
     }
     if lookup(&record, "ID_BUS").as_deref() == Some("usb") {
         device.usb = true;
+    }
+
+    // S40.8 part b: the USB link diagnostics live on the USB device node
+    // an ancestor of the transport chain. Only USB devices get the walk —
+    // the gate is what keeps "a non-USB device reads `None`" true even if
+    // some exotic non-USB chain carried same-named attributes.
+    if device.usb {
+        let (version, speed) = usb_link_of(&resolved);
+        device.usb_version = version;
+        device.usb_speed_mbps = speed;
     }
 
     device
@@ -551,8 +596,13 @@ mod tests {
 
             // idVendor/idProduct live on the USB device node, exactly
             // four ancestors above the device link target …/6:0:0:0.
+            // The link diagnostics (`speed`/`version`) live on the very
+            // same node; 5 Gbps at bcdUSB 3.00 is a real SuperSpeed
+            // stick spelling.
             self.seed("devices/pci/usb1/1-2/idVendor", "0781");
             self.seed("devices/pci/usb1/1-2/idProduct", "5583");
+            self.seed("devices/pci/usb1/1-2/speed", "5000");
+            self.seed("devices/pci/usb1/1-2/version", "3.00");
 
             // Partition 1 and its filesystem record.
             let part = format!("{real}/{name}1");
@@ -578,6 +628,14 @@ mod tests {
                 self.root.join(format!("{real}/device")),
             )
             .expect("link device");
+        }
+
+        /// [`seed_usb_stick`] with the link attributes rewritten on the
+        /// same USB device node (link-diagnostic variants).
+        fn seed_usb_stick_with_link(&self, name: &str, units: u64, speed: &str, version: &str) {
+            self.seed_usb_stick(name, units);
+            self.seed("devices/pci/usb1/1-2/speed", speed);
+            self.seed("devices/pci/usb1/1-2/version", version);
         }
     }
 
@@ -624,6 +682,10 @@ mod tests {
             stick.port_path.as_deref(),
             Some("pci-0000:00:14.0-usb-0:2:1.0")
         );
+        // The link facts ride the USB device node the vid:pid walk also
+        // finds: bcdUSB 3.00 at 5000 Mbps in the reference fixture.
+        assert_eq!(stick.usb_version.as_deref(), Some("3.00"));
+        assert_eq!(stick.usb_speed_mbps, Some(5000));
         assert_eq!(
             stick.partitions,
             vec![Partition {
@@ -681,6 +743,9 @@ mod tests {
         assert_eq!(device.partition_table, None);
         assert_eq!(device.vid_pid, None);
         assert_eq!(device.port_path, None);
+        // Not USB, and never walked for link facts either.
+        assert_eq!(device.usb_version, None);
+        assert_eq!(device.usb_speed_mbps, None);
         assert!(device.partitions.is_empty());
         // Without anchors the identity degrades to the sysfs position.
         assert_eq!(device.identity(), format!("sysfs={}", device.sysfs));
@@ -707,6 +772,86 @@ mod tests {
         let err = enumerate(&empty.sysfs()).expect_err("no class/block");
         assert!(matches!(err, CoreError::Io { .. }), "{err}");
         assert!(err.to_string().contains("class/block"), "{err}");
+    }
+
+    // ------------------------------------------------------------------
+    // USB link diagnostics (S40.8 part b)
+    // ------------------------------------------------------------------
+
+    /// The link walk reads `speed`/`version` from the USB device node it
+    /// finds first, whatever integral speed and version spelling the
+    /// fixture carries. The fractional low speed `1.5` cannot be carried
+    /// in the u32 field and reads as `None` while the version still
+    /// parses.
+    #[test]
+    fn usb_link_speed_and_version_parse_from_the_device_node() {
+        for (speed, version, want_speed) in [
+            ("480", "2.00", Some(480)),
+            ("5000", "3.00", Some(5000)),
+            ("20000", "3.20", Some(20000)),
+            ("80000", "4.00", Some(80000)),
+            // The sysfs low-speed fraction: no u32 Mbps, honest None.
+            ("1.5", "2.00", None),
+        ] {
+            let fixture = Fixture::new();
+            fixture.seed_usb_stick_with_link("sdb", 100, speed, version);
+
+            let devices = enumerate(&fixture.sysfs()).expect("enumerate");
+            let stick = by_name(&devices, "sdb");
+            assert_eq!(
+                stick.usb_version.as_deref(),
+                Some(version),
+                "speed {speed}, version {version}"
+            );
+            assert_eq!(stick.usb_speed_mbps, want_speed, "speed {speed}");
+        }
+    }
+
+    /// A USB transport chain with no `speed`/`version` node at all —
+    /// the minimal-fixture case — degrades to `None`/`None`, never an
+    /// error.
+    #[test]
+    fn usb_link_facts_missing_degrade_to_none() {
+        let fixture = Fixture::new();
+        // seed_class_disk cannot build a USB chain; seed the stick chain
+        // by hand without the two attributes.
+        let chain = "devices/pci/usb1/1-2/1-2:1.0/host1/target1:0:0/6:0:0:0";
+        let real = format!("{chain}/block/sdb");
+        fixture.seed(&format!("{real}/size"), "100");
+        fixture.seed(&format!("{real}/removable"), "1");
+        fixture.seed(&format!("{real}/dev"), "8:16");
+        fixture.link_disk("sdb", &real);
+        fixture.record("8:16", &[("ID_BUS", "usb")]);
+
+        let devices = enumerate(&fixture.sysfs()).expect("enumerate");
+        let stick = by_name(&devices, "sdb");
+        assert!(stick.usb, "the udev record makes it USB");
+        assert_eq!(stick.usb_version, None);
+        assert_eq!(stick.usb_speed_mbps, None);
+    }
+
+    /// Only USB devices get the walk: a non-USB chain must read `None`
+    /// even if some node in it carried same-named attributes, so the
+    /// gate is pinned against a SATA disk with decoy attributes.
+    #[test]
+    fn non_usb_chain_never_reads_link_facts() {
+        let fixture = Fixture::new();
+        fixture.seed_class_disk(
+            "atom",
+            "devices/pci/ata1/host0/target0:0:0/0:0:0:0",
+            4096,
+            false,
+            false,
+        );
+        fixture.seed("devices/pci/ata1/host0/speed", "3000");
+        fixture.seed("devices/pci/ata1/host0/version", "3.00");
+
+        let devices = enumerate(&fixture.sysfs()).expect("enumerate");
+        let disk = by_name(&devices, "atom");
+        assert_eq!(disk.transport, Transport::Sata);
+        assert!(!disk.usb);
+        assert_eq!(disk.usb_version, None);
+        assert_eq!(disk.usb_speed_mbps, None);
     }
 
     // ------------------------------------------------------------------

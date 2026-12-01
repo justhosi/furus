@@ -471,6 +471,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         }
     }

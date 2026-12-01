@@ -66,6 +66,8 @@ use furus_gui::picker::PickerOutcome;
 use furus_gui::run::{CancelRequest, DeviceFacts, LogEntry, Run, RunState};
 use furus_gui::state::{GuiState, WindowsImageOption};
 use furus_linux::Device;
+use furus_linux::model::usb_link_text;
+use furus_linux::model::usb_speed_warning;
 use furus_linux::sysfs::{self, SysfsRoot};
 use furus_proto::{
     Completion, EVENT_STREAM_VERSION, Event, Filesystem, Outcome, Plan, Scheme, Step, Target,
@@ -355,6 +357,13 @@ fn device_label(device: &Device) -> String {
     }
     if let Some(serial) = &device.serial {
         label.push_str(&format!(" [{serial}]"));
+    }
+    // S40.8 part b: the USB link diagnostics ride the row label only
+    // when discovery read them (`USB 3.2 (10 Gbps)`, Rufus 4.16
+    // wording); the helper sanitises the device-derived `version`.
+    if let Some(link) = usb_link_text(device.usb_version.as_deref(), device.usb_speed_mbps) {
+        label.push(' ');
+        label.push_str(&link);
     }
     label
 }
@@ -1177,7 +1186,11 @@ impl Session {
         let epoch = self.device_list.user_selected(Some(device.identity()));
         let summary = mount_summary(&device);
         self.state.select_device(&device, summary);
-        self.note = None;
+        // S40.8 part b: the USB link downgrade warning rides the
+        // existing transient note (status line) at the moment it matters
+        // — when the user picks the device they are about to write to. A
+        // healthy link leaves the note cleared, as before.
+        self.note = usb_speed_warning(device.usb_version.as_deref(), device.usb_speed_mbps);
         Some(epoch)
     }
 
@@ -1526,14 +1539,25 @@ fn render(session: &Session, ui: &MainWindow) {
             .map_or_else(String::new, device_label),
     ));
     ui.set_device_info(SharedString::from(match &state.device {
-        Some(selection) => format!(
-            "{} — {} — {} — {} — {}",
-            selection.path,
-            human_size(selection.size_bytes),
-            selection.model.as_deref().unwrap_or("unknown model"),
-            selection.serial.as_deref().unwrap_or("no serial"),
-            selection.mount_summary,
-        ),
+        Some(selection) => {
+            let mut info = format!(
+                "{} — {} — {} — {} — {}",
+                selection.path,
+                human_size(selection.size_bytes),
+                selection.model.as_deref().unwrap_or("unknown model"),
+                selection.serial.as_deref().unwrap_or("no serial"),
+                selection.mount_summary,
+            );
+            // S40.8 part b: the USB link diagnostics ride the info line
+            // only when discovery read them (no new colours, text only).
+            if let Some(link) =
+                usb_link_text(selection.usb_version.as_deref(), selection.usb_speed_mbps)
+            {
+                info.push_str(" — ");
+                info.push_str(&link);
+            }
+            info
+        }
         None => "No removable device selected.".to_string(),
     }));
     // Slice 7b: the show-all checkbox mirrors the state field; the

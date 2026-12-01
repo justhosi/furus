@@ -321,6 +321,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: vec![Partition {
                 name: "sdb1".to_string(),
                 number: Some(1),

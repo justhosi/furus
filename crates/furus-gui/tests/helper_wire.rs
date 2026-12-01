@@ -48,6 +48,9 @@ fn compiled_helper_refusal_drives_the_gui_parser_and_run_state_machine() {
         sysfs: format!("/sys/class/block/furus-qa-missing-{suffix}"),
         mount_summary: "not mounted".to_string(),
         removable: true,
+        // The helper-wire test carries no USB link facts.
+        usb_version: None,
+        usb_speed_mbps: None,
     });
     gui.image = Some(BootSelection {
         image: ImageRef {

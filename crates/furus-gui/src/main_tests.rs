@@ -140,6 +140,8 @@ fn fixture_device(name: &str) -> Device {
         partition_table: None,
         vid_pid: Some("1234:5678".to_string()),
         port_path: Some(format!("usb-{name}")),
+        usb_version: None,
+        usb_speed_mbps: None,
         partitions: vec![Partition {
             name: format!("{name}1"),
             number: Some(1),
@@ -1337,4 +1339,84 @@ fn checksum_formatters_present_only_finished_digests_and_name_the_outcome() {
     assert!((checksum_progress(Some(&running)) - 0.25).abs() < f32::EPSILON);
     assert!(checksum_status(Some(&running)).contains("25%"));
     assert!(checksum_status(None).contains("Computing"));
+}
+
+// ---------------------------------------------------------------------------
+// USB link diagnostics (S40.8 part b): row label, info text and the
+// downgrade note through the existing status-line mechanism.
+// ---------------------------------------------------------------------------
+
+/// The device row label carries the link info in Rufus 4.16 wording
+/// exactly when discovery read the facts — otherwise unchanged.
+#[test]
+fn device_label_appends_the_usb_link_only_when_present() {
+    let plain = fixture_device("sdb");
+    let label = device_label(&plain);
+    assert!(
+        label.starts_with("/dev/sdb ("),
+        "the established label shape is untouched: {label}"
+    );
+    assert!(
+        !label.contains("USB"),
+        "no link info without facts: {label}"
+    );
+
+    let mut linked = fixture_device("sdb");
+    linked.usb_version = Some("3.20".to_string());
+    linked.usb_speed_mbps = Some(10000);
+    let label = device_label(&linked);
+    assert!(
+        label.ends_with(" USB 3.2 (10 Gbps)"),
+        "the link info rides the row label: {label}"
+    );
+    // A hostile version must never surface its bytes: the sanitiser in
+    // the shared helper drops the generation instead.
+    let mut hostile = fixture_device("sdb");
+    hostile.usb_version = Some("3.\u{1b}20".to_string());
+    hostile.usb_speed_mbps = Some(480);
+    let label = device_label(&hostile);
+    assert!(
+        !label.contains('\u{1b}'),
+        "device-derived bytes are neutralised: {label:?}"
+    );
+    assert!(
+        label.ends_with(" 480 Mbps"),
+        "the speed part still renders: {label}"
+    );
+}
+
+/// Selecting a device whose USB link is downgraded surfaces the
+/// non-fatal warning in the existing note/status line; a healthy link
+/// leaves the note cleared, as before.
+#[test]
+fn selecting_a_downgraded_usb_device_surfaces_the_link_warning() {
+    let mut downgraded = fixture_device("sdb");
+    downgraded.usb_version = Some("3.20".to_string());
+    downgraded.usb_speed_mbps = Some(480);
+    let mut session = Session::new(Discovery {
+        devices: vec![downgraded],
+        warning: None,
+    });
+    let label = device_label(&session.device_list.devices()[0]);
+    assert!(session.select_device(&label).is_some(), "selected");
+    let note = session
+        .note
+        .as_deref()
+        .expect("the note carries the warning");
+    assert_eq!(
+        note,
+        "USB 3.2 device running at USB 2.0 speed (480 Mbps); check the cable/port"
+    );
+
+    // The same generation on a full-speed link stays silent.
+    let mut healthy = fixture_device("sdb");
+    healthy.usb_version = Some("3.20".to_string());
+    healthy.usb_speed_mbps = Some(5000);
+    let mut session = Session::new(Discovery {
+        devices: vec![healthy],
+        warning: None,
+    });
+    let label = device_label(&session.device_list.devices()[0]);
+    assert!(session.select_device(&label).is_some(), "selected");
+    assert_eq!(session.note, None, "a healthy link prints no note");
 }

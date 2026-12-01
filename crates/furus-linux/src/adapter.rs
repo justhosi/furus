@@ -2271,6 +2271,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         };
         let opener = DeviceOpener::new_in(
@@ -2372,6 +2374,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: vec![
                 Partition {
                     name: "sdb1".to_string(),
@@ -2449,6 +2453,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         };
         let opener = DeviceOpener::new_in(
@@ -2499,6 +2505,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         };
         let error = DeviceOpener::new_in(
@@ -2565,6 +2573,8 @@ mod tests {
                 partition_table: None,
                 vid_pid: None,
                 port_path: None,
+                usb_version: None,
+                usb_speed_mbps: None,
                 partitions: vec![Partition {
                     name: "sdb1".to_string(),
                     number: Some(1),
@@ -2934,6 +2944,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         };
         let opener = DeviceOpener::new_in(
@@ -2993,6 +3005,8 @@ mod tests {
             partition_table: None,
             vid_pid: None,
             port_path: None,
+            usb_version: None,
+            usb_speed_mbps: None,
             partitions: Vec::new(),
         };
         let opener = DeviceOpener::new_in(

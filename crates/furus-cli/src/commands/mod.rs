@@ -16,6 +16,8 @@ use furus_core::planner;
 use furus_core::safety::SafetyVerdict;
 use furus_core::text::device_text;
 use furus_linux::SysfsRoot;
+use furus_linux::model::usb_link_text;
+use furus_linux::model::usb_speed_warning;
 use furus_proto::Layout;
 use furus_proto::PLAN_VERSION;
 use furus_proto::Plan;
@@ -404,9 +406,67 @@ pub(crate) fn cmd_analyze(
 /// fixed disks. The destruction warning is the one canonical statement
 /// in this module's surface: **whenever show-all mode is on, the PLAN
 /// §6 rule-4 line prints to stderr exactly once per run — even if that
-/// run lists only removable devices.** Discovery failure (a missing or
-/// unreadable class directory) is a device-class error: exit 2, and the
-/// `--json` error object keeps the standard `{"error","message"}` shape.
+/// run lists only removable devices.** S40.8 part b adds the USB link
+/// diagnostics: each device line carries `USB <generation> (<speed>)`
+/// when discovery read them, and a downgraded 3.x link prints its
+/// `warning:` line right after its device line. Discovery failure (a
+/// missing or unreadable class directory) is a device-class error:
+/// exit 2, and the `--json` error object keeps the standard
+/// `{"error","message"}` shape.
+/// The human `list` line for one discovered device: the established
+/// seven-column shape, with the USB link diagnostics appended when
+/// discovery read them (`USB 3.2 (10 Gbps)` — Rufus 4.16 wording via
+/// [`furus_linux::model::usb_link_text`], which sanitises the
+/// device-derived `version` itself). Extracted pure so the line's shape
+/// is testable without output capture.
+pub(crate) fn list_device_line(device: &furus_linux::Device) -> String {
+    let mut markers: Vec<&'static str> = Vec::new();
+    if device.removable {
+        markers.push("removable");
+    }
+    if device.read_only {
+        markers.push("read-only");
+    }
+    let markers = if markers.is_empty() {
+        "-".to_string()
+    } else {
+        markers.join(",")
+    };
+    let names = match (&device.vendor, &device.model) {
+        (Some(vendor), Some(model)) => format!("{vendor} {model}"),
+        (Some(vendor), None) => vendor.clone(),
+        (None, Some(model)) => model.clone(),
+        (None, None) => "-".to_string(),
+    };
+    let serial = match &device.serial {
+        Some(serial) => format!("serial={serial}"),
+        None => "<no serial>".to_string(),
+    };
+    let mut line = format!(
+        "{}  {}  {}  {}  {}  {}  {} partition(s)",
+        device.dev_path,
+        furus_core::human_bytes(device.size_bytes),
+        device.transport.as_str(),
+        markers,
+        names,
+        serial,
+        device.partitions.len(),
+    );
+    if let Some(link) = usb_link_text(device.usb_version.as_deref(), device.usb_speed_mbps) {
+        line.push_str("  ");
+        line.push_str(&link);
+    }
+    line
+}
+
+/// The `warning:`-styled line for a device whose USB link is downgraded
+/// (S40.8 part b): `None` when the link is healthy or unread. Pure for
+/// the same testability reason as [`list_device_line`].
+pub(crate) fn usb_warning_line(device: &furus_linux::Device) -> Option<String> {
+    usb_speed_warning(device.usb_version.as_deref(), device.usb_speed_mbps)
+        .map(|warning| format!("warning:  {warning}"))
+}
+
 pub(crate) fn cmd_list(
     json: bool,
     all: bool,
@@ -445,38 +505,13 @@ pub(crate) fn cmd_list(
             human_lead(show_all),
         );
         for device in &devices {
-            let mut markers: Vec<&'static str> = Vec::new();
-            if device.removable {
-                markers.push("removable");
+            println!("{}", list_device_line(device));
+            // S40.8 part b: the link downgrade note rides the same
+            // `warning:` style the analyze report uses, one line per
+            // affected device.
+            if let Some(warning) = usb_warning_line(device) {
+                println!("{warning}");
             }
-            if device.read_only {
-                markers.push("read-only");
-            }
-            let markers = if markers.is_empty() {
-                "-".to_string()
-            } else {
-                markers.join(",")
-            };
-            let names = match (&device.vendor, &device.model) {
-                (Some(vendor), Some(model)) => format!("{vendor} {model}"),
-                (Some(vendor), None) => vendor.clone(),
-                (None, Some(model)) => model.clone(),
-                (None, None) => "-".to_string(),
-            };
-            let serial = match &device.serial {
-                Some(serial) => format!("serial={serial}"),
-                None => "<no serial>".to_string(),
-            };
-            println!(
-                "{}  {}  {}  {}  {}  {}  {} partition(s)",
-                device.dev_path,
-                furus_core::human_bytes(device.size_bytes),
-                device.transport.as_str(),
-                markers,
-                names,
-                serial,
-                device.partitions.len(),
-            );
         }
     }
     Ok(Exit::Ok)

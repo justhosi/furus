@@ -215,3 +215,112 @@ fn preflight_image_refuses_a_wiped_then_failed_plan_with_a_write_step() {
          image - rebuild the plan"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `furus list` human line and USB link diagnostics (S40.8 part b)
+// ---------------------------------------------------------------------------
+
+/// A hand-built discovery device: `list_device_line` renders the same
+/// seven columns for discovered and hand-built devices alike.
+fn list_device(name: &str) -> furus_linux::Device {
+    furus_linux::Device {
+        sysfs: format!("fixture/class/block/{name}"),
+        name: name.to_string(),
+        dev_path: format!("/dev/{name}"),
+        size_bytes: 30_208,
+        sector_size: 512,
+        physical_sector_size: 512,
+        removable: true,
+        read_only: false,
+        usb: true,
+        vendor: Some("SanDisk".to_string()),
+        model: Some("Extreme".to_string()),
+        serial: Some("4C530001120202116584".to_string()),
+        transport: furus_linux::Transport::Usb,
+        partition_table: Some("dos".to_string()),
+        vid_pid: Some("0781:5583".to_string()),
+        port_path: None,
+        partitions: Vec::new(),
+        usb_version: None,
+        usb_speed_mbps: None,
+    }
+}
+
+/// The seven-column human line keeps its established shape, and the
+/// link info is appended exactly when discovery read it.
+#[test]
+fn list_human_line_appends_the_usb_link_only_when_present() {
+    let plain = list_device("sdb");
+    let line = crate::commands::list_device_line(&plain);
+    assert_eq!(
+        line,
+        "/dev/sdb  29.50 KiB  usb  removable  SanDisk Extreme  \
+         serial=4C530001120202116584  0 partition(s)",
+        "without link facts the line stays byte-identical"
+    );
+
+    let mut linked = plain.clone();
+    linked.usb_version = Some("3.20".to_string());
+    linked.usb_speed_mbps = Some(10000);
+    let line = crate::commands::list_device_line(&linked);
+    assert!(
+        line.ends_with("  USB 3.2 (10 Gbps)"),
+        "the link info rides the line in Rufus wording: {line}"
+    );
+    assert!(
+        line.starts_with(
+            "/dev/sdb  29.50 KiB  usb  removable  SanDisk Extreme  \
+             serial=4C530001120202116584  0 partition(s)"
+        ),
+        "the seven established columns are untouched: {line}"
+    );
+}
+
+/// A downgraded 3.x link prints its own `warning:` line in the
+/// established style; a healthy link prints none.
+#[test]
+fn list_usb_warning_line_prints_only_for_a_downgraded_link() {
+    let mut device = list_device("sdb");
+    assert_eq!(crate::commands::usb_warning_line(&device), None);
+    device.usb_version = Some("3.20".to_string());
+    device.usb_speed_mbps = Some(480);
+    assert_eq!(
+        crate::commands::usb_warning_line(&device).as_deref(),
+        Some(
+            "warning:  USB 3.2 device running at USB 2.0 speed (480 Mbps); \
+             check the cable/port"
+        ),
+    );
+    device.usb_speed_mbps = Some(5000);
+    assert_eq!(crate::commands::usb_warning_line(&device), None);
+}
+
+/// The two new `Device` fields appear in the `--json` payload only when
+/// discovery read them: the serialised form never carries `null`s for
+/// them, so byte-compatibility for unread links holds.
+#[test]
+fn list_json_carries_usb_link_fields_only_when_present() {
+    let mut device = list_device("sdb");
+    let without = serde_json::to_value(&device).expect("serialise");
+    assert!(
+        without.get("usb_version").is_none(),
+        "unread version must not serialise: {without}"
+    );
+    assert!(
+        without.get("usb_speed_mbps").is_none(),
+        "unread speed must not serialise: {without}"
+    );
+
+    device.usb_version = Some("3.20".to_string());
+    device.usb_speed_mbps = Some(20000);
+    let with = serde_json::to_value(&device).expect("serialise");
+    assert_eq!(with["usb_version"], "3.20");
+    assert_eq!(with["usb_speed_mbps"], 20000);
+    // `to_pretty`'s serde map sorts keys alphabetically, so the wire
+    // order is not the struct order — only presence is pinned here.
+    let keys: Vec<String> = with.as_object().expect("object").keys().cloned().collect();
+    assert!(
+        keys.contains(&"usb_version".to_string()) && keys.contains(&"usb_speed_mbps".to_string()),
+        "{keys:?}"
+    );
+}

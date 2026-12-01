@@ -7,6 +7,7 @@
 //! keep them when adding anything, so plan devices, configs and the
 //! parity ledger stay comparable across slices.
 
+use furus_core::text::device_text;
 use serde::Serialize;
 
 /// Bus transport, classified from the resolved sysfs path (never probed).
@@ -138,6 +139,19 @@ pub struct Device {
     pub port_path: Option<String>,
     /// Partition directories of this disk, ordered by number then name.
     pub partitions: Vec<Partition>,
+    /// USB protocol version, e.g. `"2.00"`, `"3.20"`, from the `version`
+    /// attribute of the USB device node discovery walks up to (see
+    /// [`crate::sysfs`]); `None` when the device is not USB or no node in
+    /// its transport chain carries the attribute. Human spelling per
+    /// [`usb_generation_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_version: Option<String>,
+    /// Negotiated USB link speed in Mbps, from the `speed` attribute of
+    /// the same node (`12`, `480`, `5000`, ...). The fractional low-speed
+    /// value `1.5` cannot be carried in an integer field and reads as
+    /// `None` — [`usb_speed_text`] still knows the Rufus wording for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_speed_mbps: Option<u32>,
 }
 
 impl Device {
@@ -177,6 +191,150 @@ impl Device {
     }
 }
 
+// ---------------------------------------------------------------------------
+// USB link diagnostics (S40.8 part b): pure formatting over the facts
+// [`crate::sysfs`] walked off the USB device node, so the CLI and the GUI
+// share one wording and one downgrade rule.
+// ---------------------------------------------------------------------------
+
+/// The Rufus 4.16 speed wording for a sysfs `speed` value.
+///
+/// The sysfs attribute spells integral speeds as plain Mbps integers
+/// (`480`, `5000`) and the low speed as the fraction `1.5`; this table
+/// therefore keys on that decimal spelling, which is also the spelling
+/// of [`Device::usb_speed_mbps`]. Table copied from Rufus 4.16
+/// `src/dev.c` (`usb_speed[]`):
+/// `"???", "1.5 Mbps", "12 Mbps", "480 Mbps", "5 Gbps", "10 Gbps",
+/// "20 Gbps", "40 Gbps", "80 Gbps"` — the `"???"` unknown rung maps to
+/// `None` here, because an absent label prints nothing rather than a
+/// placeholder.
+#[must_use]
+pub fn usb_speed_text(speed: &str) -> Option<&'static str> {
+    Some(match speed {
+        "1.5" => "1.5 Mbps",
+        "12" => "12 Mbps",
+        "480" => "480 Mbps",
+        "5000" => "5 Gbps",
+        "10000" => "10 Gbps",
+        "20000" => "20 Gbps",
+        "40000" => "40 Gbps",
+        "80000" => "80 Gbps",
+        _ => return None,
+    })
+}
+
+/// The USB generation label for a sysfs `version` attribute value (the
+/// device's `bcdUSB`, e.g. `"2.00"`, `"3.20"`), in Rufus 4.16's wording.
+///
+/// # Evidence and the `USB 2.1` ambiguity
+///
+/// Rufus 4.16 (`src/dev.c`) labels a device with
+/// `usb_version[props.current_speed]` — the generation table is keyed on
+/// the negotiated **speed**, and its 480 Mbps rung is spelled
+/// `"USB 2.1"` (with the comment `See, USB Forum, it *REALLY* isn't that
+/// hard!!!`, a jab at the Forum's 2.x naming). Rufus's own `dev.h`
+/// comments, however, name that same speed rung `USB 2.0`
+/// (`USB_SPEED_HIGH_480M // USB 2.0`), and `version_to_speed` folds
+/// `bcdUSB` `0x0200`, `0x0201` and `0x0210` into that one speed rung —
+/// so in Rufus a device reporting version `2.00` would *display* as
+/// `USB 2.1`, which contradicts the `dev.h` comment and the version the
+/// device itself reports. The evidence for a `USB 2.0` versus `USB 2.1`
+/// display label is therefore genuinely ambiguous **inside Rufus**.
+///
+/// Furus resolves this by deriving the label from the version the device
+/// reports (`2.00` → `USB 2.0`, `2.10` → `USB 2.1`) and never from the
+/// speed; the `2.10` rung is the one mapping Rufus's display table does
+/// pin evidence for (its `USB 2.1` spelling), while `2.00` → `USB 2.0`
+/// is the `dev.h`/bcdUSB reading. Every other rung below is speed-index
+/// evidence from the same table.
+#[must_use]
+pub fn usb_generation_text(version: &str) -> Option<&'static str> {
+    let (major, minor) = parse_usb_version(version)?;
+    Some(match (major, minor) {
+        (1, 0) => "USB 1.0",
+        (1, 1) => "USB 1.1",
+        (2, 0) => "USB 2.0",
+        (2, 1) => "USB 2.1",
+        (3, 0) => "USB 3.0",
+        (3, 1) => "USB 3.1",
+        (3, 2) => "USB 3.2",
+        (4, 0) => "USB 4.0",
+        (4, 1) => "USB 4.1",
+        _ => return None,
+    })
+}
+
+/// Split a sysfs `version` value into its `(major, generation-minor)`
+/// numbers. The attribute is `bcdUSB`, where the minor is decimal digits
+/// and the **tens** digit carries the generation step (`3.20` = USB 3.2,
+/// `2.10` = USB 2.1, `2.01` folds into USB 2.0 — the same folding Rufus
+/// 4.16's `version_to_speed` applies), so the minor value here is the
+/// first digit; a one-digit spelling (`4.1`) already carries it. A
+/// version with junk in either part (`2.0x`, no dot at all) is not a
+/// version.
+fn parse_usb_version(version: &str) -> Option<(u32, u32)> {
+    let (major, minor) = version.split_once('.')?;
+    if minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((major.parse().ok()?, u32::from(minor.as_bytes()[0] - b'0')))
+}
+
+/// The link label as Rufus 4.16 shows it in the device list, e.g.
+/// `USB 3.2 (10 Gbps)`: the generation from the device's `version`
+/// attribute with the negotiated speed text in parentheses. Whatever
+/// part is known is shown alone (`USB 3.2`, or just `10 Gbps` when only
+/// the speed was readable); `None` when the device carries no link
+/// facts. The `version` string is device-derived, so it passes through
+/// [`furus_core::text::device_text`] before it is rendered.
+#[must_use]
+pub fn usb_link_text(version: Option<&str>, speed_mbps: Option<u32>) -> Option<String> {
+    let generation = version
+        .map(device_text)
+        .as_deref()
+        .and_then(usb_generation_text);
+    let speed = speed_mbps.and_then(|mbps| usb_speed_text(&mbps.to_string()));
+    match (generation, speed) {
+        (Some(generation), Some(speed)) => Some(format!("{generation} ({speed})")),
+        (Some(generation), None) => Some(generation.to_string()),
+        (None, Some(speed)) => Some(speed.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// The non-fatal downgrade warning for a device whose negotiated link is
+/// below its own protocol generation: a `version` of 3.0 or higher
+/// running at 480 Mbps or less. `None` when the link is healthy, the
+/// facts are unread, or the version is not a known 3.x/4.x spelling —
+/// the warning needs *both* facts, never a guess. Shape follows Rufus
+/// 4.16's own note (`dev.c`: `NOTE: This a %s (%s) device operating at
+/// %s speed (%s)...`), reduced to one sentence; the speed text is the
+/// same wording [`usb_speed_text`] uses.
+#[must_use]
+pub fn usb_speed_warning(version: Option<&str>, speed_mbps: Option<u32>) -> Option<String> {
+    let version = version.map(device_text);
+    let generation = match version.as_deref().and_then(parse_usb_version) {
+        // `usb_generation_text` is total over every `(major, minor)`
+        // pair `parse_usb_version` can produce for major ≥ 1, so a
+        // known 3.x/4.x spelling always yields a label here; an
+        // unknown future major (no label) stays silent.
+        Some((major, minor)) if major >= 3 => {
+            let label = format!("{major}.{minor}");
+            usb_generation_text(&label)?
+        }
+        _ => return None,
+    };
+    let speed = speed_mbps?;
+    if speed > 480 {
+        return None;
+    }
+    let speed_text =
+        usb_speed_text(&speed.to_string()).map_or_else(|| format!("{speed} Mbps"), str::to_string);
+    Some(format!(
+        "{generation} device running at USB 2.0 speed ({speed_text}); check the cable/port"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Device;
@@ -208,6 +366,8 @@ mod tests {
                 size_bytes: 23_750_025_472,
                 fstype: Some("vfat".to_string()),
             }],
+            usb_version: Some("3.20".to_string()),
+            usb_speed_mbps: Some(5000),
         }
     }
 
@@ -254,5 +414,143 @@ mod tests {
             // `list_json_matches_the_default_filter`.
             assert_eq!(transport.as_str(), tag, "{transport:?} tag");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // USB link diagnostics (S40.8 part b)
+    // ------------------------------------------------------------------
+
+    /// The speed table is the Rufus 4.16 `usb_speed[]` wording keyed on
+    /// the sysfs spelling, including the fractional low speed.
+    #[test]
+    fn usb_speed_text_covers_the_rufus_table() {
+        for (speed, want) in [
+            ("1.5", "1.5 Mbps"),
+            ("12", "12 Mbps"),
+            ("480", "480 Mbps"),
+            ("5000", "5 Gbps"),
+            ("10000", "10 Gbps"),
+            ("20000", "20 Gbps"),
+            ("40000", "40 Gbps"),
+            ("80000", "80 Gbps"),
+        ] {
+            assert_eq!(super::usb_speed_text(speed), Some(want), "{speed}");
+        }
+        for unknown in ["4800", "0", "1_5", "", "12.0", "480 ", "1.5\n"] {
+            assert_eq!(super::usb_speed_text(unknown), None, "{unknown:?}");
+        }
+    }
+
+    /// The generation table keyed on the device's own `version` value:
+    /// bcdUSB minor tens-digit step (`3.20` = USB 3.2), and the two
+    /// 2.x spellings land on different labels.
+    #[test]
+    fn usb_generation_text_covers_the_rufus_generations() {
+        for (version, want) in [
+            ("1.00", "USB 1.0"),
+            ("1.10", "USB 1.1"),
+            ("2.00", "USB 2.0"),
+            ("2.01", "USB 2.0"),
+            ("2.10", "USB 2.1"),
+            ("3.00", "USB 3.0"),
+            ("3.10", "USB 3.1"),
+            ("3.20", "USB 3.2"),
+            ("4.00", "USB 4.0"),
+            ("4.10", "USB 4.1"),
+            ("4.1", "USB 4.1"),
+        ] {
+            assert_eq!(super::usb_generation_text(version), Some(want), "{version}");
+        }
+        for unknown in ["", "2", "2.0x", "x.00", "5.00", "3.3", ".20", "3."] {
+            assert_eq!(super::usb_generation_text(unknown), None, "{unknown:?}");
+        }
+    }
+
+    /// The link label: both parts joined Rufus-style, either part alone,
+    /// nothing when nothing is known. The device-derived `version` is
+    /// sanitised before rendering.
+    #[test]
+    fn usb_link_text_joins_generation_and_speed_when_both_are_known() {
+        assert_eq!(
+            super::usb_link_text(Some("3.20"), Some(10000)).as_deref(),
+            Some("USB 3.2 (10 Gbps)"),
+        );
+        // Version alone, speed alone, neither.
+        assert_eq!(
+            super::usb_link_text(Some("2.00"), None).as_deref(),
+            Some("USB 2.0")
+        );
+        assert_eq!(
+            super::usb_link_text(None, Some(480)).as_deref(),
+            Some("480 Mbps")
+        );
+        assert_eq!(super::usb_link_text(None, None), None);
+        // A version the table does not know contributes no generation
+        // (no guess); the label degrades to the speed alone.
+        assert_eq!(
+            super::usb_link_text(Some("5.00"), Some(480)).as_deref(),
+            Some("480 Mbps")
+        );
+        // Hostile bytes cannot ride into the label: the sanitiser
+        // neutralises them before the parse, so they can never fake a
+        // version — the generation part is simply dropped and the label
+        // degrades to the speed alone.
+        assert_eq!(
+            super::usb_link_text(Some("3.20\u{1b}"), Some(480)).as_deref(),
+            Some("480 Mbps"),
+            "an ESC byte in `version` must not produce a generation label"
+        );
+        assert_eq!(
+            super::usb_link_text(Some("2\u{7}.00"), Some(480)).as_deref(),
+            Some("480 Mbps"),
+            "a control byte in `version` must not produce a generation label"
+        );
+    }
+
+    /// The downgrade warning fires exactly at 3.x/4.x ≤ 480 Mbps —
+    /// never at 2.x, never at 3.x on 5 Gbps, never without both facts,
+    /// and never for an unknown generation.
+    #[test]
+    fn usb_speed_warning_fires_only_for_a_downgraded_3x_link() {
+        for (version, speed) in [
+            ("3.00", 480),
+            ("3.10", 480),
+            ("3.20", 480),
+            ("3.00", 12),
+            ("4.00", 480),
+        ] {
+            let warned = super::usb_speed_warning(Some(version), Some(speed));
+            assert!(warned.is_some(), "{version} at {speed} must warn");
+            let warned = warned.expect("warned");
+            assert!(
+                warned.contains("device running at USB 2.0 speed"),
+                "{warned}"
+            );
+            assert!(warned.contains("check the cable/port"), "{warned}");
+        }
+        assert_eq!(
+            super::usb_speed_warning(Some("3.00"), Some(480)).as_deref(),
+            Some("USB 3.0 device running at USB 2.0 speed (480 Mbps); check the cable/port"),
+        );
+        assert_eq!(
+            super::usb_speed_warning(Some("3.20"), Some(12)).as_deref(),
+            Some("USB 3.2 device running at USB 2.0 speed (12 Mbps); check the cable/port"),
+        );
+        // Not at 2.x…
+        assert_eq!(super::usb_speed_warning(Some("2.00"), Some(480)), None);
+        assert_eq!(super::usb_speed_warning(Some("2.10"), Some(480)), None);
+        // …nor at 3.x on 5 Gbps…
+        assert_eq!(super::usb_speed_warning(Some("3.00"), Some(5000)), None);
+        // …nor with only one of the two facts…
+        assert_eq!(super::usb_speed_warning(Some("3.00"), None), None);
+        assert_eq!(super::usb_speed_warning(None, Some(480)), None);
+        // …nor for a version the generation table does not know.
+        assert_eq!(super::usb_speed_warning(Some("5.00"), Some(480)), None);
+        // A speed value the wording table does not know still warns with
+        // a plain Mbps rendering (no invented label).
+        assert_eq!(
+            super::usb_speed_warning(Some("3.00"), Some(100)).as_deref(),
+            Some("USB 3.0 device running at USB 2.0 speed (100 Mbps); check the cable/port"),
+        );
     }
 }
