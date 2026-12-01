@@ -1,9 +1,9 @@
 Name:           furus
 # Version and target are overridable by the offline/local CI recipe build:
-#   rpmbuild --define 'furus_version 0.1.1' \
+#   rpmbuild --define 'furus_version 0.2.0' \
 #            --define 'furus_target x86_64-unknown-linux-gnu' -bb furus.spec
 # With no --define the defaults below keep a plain `rpmbuild -bb` working.
-%{!?furus_version:%global furus_version 0.1.1}
+%{!?furus_version:%global furus_version 0.2.0}
 %{!?furus_target:%global furus_target x86_64-unknown-linux-gnu}
 # BuildArch is overridable so the aarch64 lane can tag its RPM aarch64; the
 # default keeps a plain `rpmbuild -bb` working as before.
@@ -85,5 +85,8 @@ cp -a usr/share/furus-linux/assets/. %{buildroot}%{_datadir}/furus-linux/assets/
 %{_datadir}/furus-linux/assets/*
 
 %changelog
+* Tue Dec 01 2026 furus maintainers <mohamadzadeh@outlook.com> - 0.2.0-1
+- Release 0.2.0 (Rufus 4.16 parity and security/layout/i18n fixes).
+
 * Thu Nov 19 2026 furus maintainers <mohamadzadeh@outlook.com> - 0.1.0-1
 - Initial packaging.
