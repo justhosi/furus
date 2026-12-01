@@ -4,9 +4,10 @@
 //! volume manager) lives here?" — the same check Furus makes before it
 //! dares to propose an erase. It is deliberately *not* a filesystem
 //! reader: the magic checks are just sharp enough that S05 can (a)
-//! recognise the four systems the rewrite cannot create (LVM2, btrfs,
-//! XFS, ZFS — PLAN §9-S05 "the last four only to *recognise and
-//! refuse*") and (b) tell the user what an erase would destroy.
+//! recognise the volume managers the rewrite cannot create (LVM2,
+//! btrfs, XFS, ZFS — PLAN §9-S05 "the last four only to *recognise and
+//! refuse*", joined by Linux MD RAID in S40) and (b) tell the user what
+//! an erase would destroy.
 //!
 //! Check order is pinned by tests where it matters: UDF before
 //! ISO9660, because a UDF bridge image also contains the `CD001`
@@ -18,7 +19,20 @@
 //! empty windows fail their magic check and never panic, matching the
 //! `#![forbid(unsafe_code)]` crate rule and the S04 school of "a
 //! missing attribute is normal, not an error".
+//!
+//! S40 (Rufus 4.16 parity) extends both halves of the question. The
+//! filesystem side gained the families the decompiled `FUN_14000b810`
+//! magic table names that this rewrite had not carried: EROFS, F2FS,
+//! CramFS, APFS and Linux MD RAID. Of these only MD RAID is
+//! [`refusable`](FsKind::refusable) — an active RAID member is
+//! volume-manager metadata exactly like LVM2, while the four filesystem
+//! families are erasable data like FAT or ext. The firmware side
+//! answers a second, purely informational question — "does the raw
+//! leading window carry a bootloader / SoC image tag?"
+//! ([`FwKind`], [`probe_firmware`]) — which the report carries as a
+//! label only; no write path consults it and nothing is refused on it.
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::partition::MBR_SIGNATURE;
@@ -73,6 +87,44 @@ const SWAP_MAGIC_DASH: &[u8; 10] = b"SWAP-SPACE";
 /// `LVM2 001` type/version tag inside the same label record.
 const LVM2_LABEL_ID_OFFSET: usize = 512;
 const LVM2_TYPE_ID_OFFSET: usize = 536;
+/// Cramfs magic, which the format stores in **either** byte order
+/// (Rufus 4.16's `FUN_14000b810` compares the little-endian read `u32`
+/// `0x28cd3d45`; big-endian images store the same value swapped).
+const CRAMFS_MAGIC: u32 = 0x28CD_3D45;
+/// The Cramfs superblock sits at the very start of the volume: both
+/// the Linux UAPI header (`struct cramfs_super` with no preamble) and
+/// the decompile's offset-0 compare agree on 0, and the `0x200`
+/// "behind a preamble" placement some SoC images were speculated to
+/// carry was considered and dropped for lack of evidence.
+const CRAMFS_AT: usize = 0;
+/// The Cramfs `signature[16]` field — `CRAMFS_SIGNATURE
+/// "Compressed ROMFS"` in the UAPI header — which sits 16 bytes into
+/// the superblock. Required alongside the magic so a stray `u32`
+/// cannot promote arbitrary data to a filesystem claim; images built
+/// with the reserved "wrong signature" flag deliberately fail here (a
+/// false negative by design, never a false positive).
+const CRAMFS_SIGNATURE: &[u8; 16] = b"Compressed ROMFS";
+const CRAMFS_SIGNATURE_OFFSET: usize = CRAMFS_AT + 16;
+/// APFS: the container super block `NXSB`, 32 bytes (`0x20`) into the
+/// device — where the NX superb block of an APFS container sits.
+const APFS_MAGIC_OFFSET: usize = 0x20;
+/// The EROFS and F2FS superblocks both sit 1024 bytes (`0x400`) into
+/// the volume, the same slot the ext superblock occupies relative to
+/// its own base.
+const EROFS_F2FS_SUPERBLOCK_AT: usize = 0x400;
+/// EROFS superblock magic, a little-endian `u32` at that offset.
+const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
+/// F2FS superblock magic, a little-endian `u32` at that offset.
+const F2FS_MAGIC: u32 = 0xF2F5_2010;
+/// Linux MD RAID: the v1.x superblock magic, a little-endian `u32`.
+/// The same magic sits at two placements: offset 0 is the v1.1 slot,
+/// `0x1000` (4 KiB) the v1.2 one. Both are probed; v1.0 (superblock at
+/// the end of the device) remains uncovered. The `fc 4e 2b a9` magic
+/// is disjoint from every other offset-0 magic already probed (CramFS
+/// `45 3d cd 28`/`28 cd 3d 45` and XFS `58 46 53 42`), so adding the
+/// v1.1 slot keeps the answers of everything else byte-identical.
+const MDRAID_MAGIC: u32 = 0xA92B_4EFC;
+const MDRAID_OFFSETS: [usize; 2] = [0, 0x1000];
 
 /// One recognised filesystem or volume-manager kind.
 ///
@@ -112,6 +164,21 @@ pub enum FsKind {
     Xfs,
     /// ZFS label — recognised only to refuse erasing it.
     Zfs,
+    /// APFS container — named so the user knows what an erase would
+    /// destroy; erasable data, not refusable.
+    Apfs,
+    /// EROFS (read-only filesystem, Android system images).
+    Erofs,
+    /// F2FS (flash-friendly filesystem).
+    F2fs,
+    /// CramFS (compressed ROM filesystem).
+    Cramfs,
+    /// Linux MD RAID v1.1/v1.2 member — recognised only to refuse
+    /// erasing it: wiping a member destroys the array's metadata,
+    /// exactly like wiping an LVM2 physical volume or a btrfs/XFS/ZFS
+    /// volume. The v1.0 placement (superblock at the end of the
+    /// device) is not probed.
+    MdRaid,
 }
 
 impl FsKind {
@@ -135,15 +202,26 @@ impl FsKind {
             Self::Btrfs => "btrfs",
             Self::Xfs => "xfs",
             Self::Zfs => "zfs",
+            Self::Apfs => "apfs",
+            Self::Erofs => "erofs",
+            Self::F2fs => "f2fs",
+            Self::Cramfs => "cramfs",
+            Self::MdRaid => "md_raid",
         }
     }
 
     /// True for the systems S05 only recognises in order to refuse
     /// erasing them — the write path (S07/S08) must never wipe a volume
-    /// manager's metadata; a dedicated tool has to do that job.
+    /// manager's metadata; a dedicated tool has to do that job. S40
+    /// adds Linux MD RAID: an active member is the same class of
+    /// metadata (the array's identity lives in the superblock), so a
+    /// stick that is a RAID member is refused, not reformatted.
     #[must_use]
     pub fn refusable(self) -> bool {
-        matches!(self, Self::Lvm2 | Self::Btrfs | Self::Xfs | Self::Zfs)
+        matches!(
+            self,
+            Self::Lvm2 | Self::Btrfs | Self::Xfs | Self::Zfs | Self::MdRaid
+        )
     }
 }
 
@@ -214,6 +292,14 @@ fn u32_le(buf: &[u8], at: usize) -> Option<u32> {
     let bytes = buf.get(at..at.checked_add(4)?)?;
     let unit: [u8; 4] = bytes.try_into().ok()?;
     Some(u32::from_le_bytes(unit))
+}
+
+/// Read one big-endian `u32` at `at` (the Cramfs magic's second byte
+/// order).
+fn u32_be(buf: &[u8], at: usize) -> Option<u32> {
+    let bytes = buf.get(at..at.checked_add(4)?)?;
+    let unit: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_be_bytes(unit))
 }
 
 /// Read one little-endian `u64` at `at` (the ZFS label magic width).
@@ -311,6 +397,40 @@ fn probe_lvm2(prefix: &[u8]) -> bool {
         && matches_at(prefix, LVM2_TYPE_ID_OFFSET, b"LVM2 001")
 }
 
+/// Cramfs: the magic at offset 0 in either byte order, plus the
+/// 16-byte `signature` field 16 bytes past the superblock's own start
+/// (see [`CRAMFS_SIGNATURE`]) — both windows bounded by [`matches_at`].
+fn probe_cramfs(prefix: &[u8]) -> bool {
+    (u32_le(prefix, CRAMFS_AT) == Some(CRAMFS_MAGIC)
+        || u32_be(prefix, CRAMFS_AT) == Some(CRAMFS_MAGIC))
+        && matches_at(prefix, CRAMFS_SIGNATURE_OFFSET, CRAMFS_SIGNATURE)
+}
+
+/// APFS: the `NXSB` container super block at 0x20.
+fn probe_apfs(prefix: &[u8]) -> bool {
+    matches_at(prefix, APFS_MAGIC_OFFSET, b"NXSB")
+}
+
+/// EROFS: the little-endian superblock magic at 0x400.
+fn probe_erofs(prefix: &[u8]) -> bool {
+    u32_le(prefix, EROFS_F2FS_SUPERBLOCK_AT) == Some(EROFS_MAGIC)
+}
+
+/// F2FS: the little-endian superblock magic at 0x400.
+fn probe_f2fs(prefix: &[u8]) -> bool {
+    u32_le(prefix, EROFS_F2FS_SUPERBLOCK_AT) == Some(F2FS_MAGIC)
+}
+
+/// Linux MD RAID v1.1/v1.2: the little-endian superblock magic at
+/// offset 0 (v1.1) or 0x1000 (v1.2) of the member device. Recognised
+/// only to refuse erasing the member; v1.0 (superblock at the end of
+/// the device) is not probed.
+fn probe_mdraid(prefix: &[u8]) -> bool {
+    MDRAID_OFFSETS
+        .iter()
+        .any(|&at| u32_le(prefix, at) == Some(MDRAID_MAGIC))
+}
+
 /// Recognise what the area holds. `None` when nothing recognisable is
 /// present — which, for a blank stick, is the expected answer and no
 /// failure.
@@ -334,6 +454,26 @@ pub fn probe(sample: &Sample<'_>) -> Option<FsKind> {
     if probe_lvm2(sample.prefix) {
         return Some(FsKind::Lvm2);
     }
+    // The S40 families: magics and windows disjoint from everything
+    // above (cramfs at 0, APFS at 0x20, EROFS/F2FS at 0x400, MD RAID
+    // at 0/0x1000), so their position in the chain is conventional;
+    // they sit after the established families so every pre-S40 answer
+    // stays byte-identical.
+    if probe_cramfs(sample.prefix) {
+        return Some(FsKind::Cramfs);
+    }
+    if probe_apfs(sample.prefix) {
+        return Some(FsKind::Apfs);
+    }
+    if probe_erofs(sample.prefix) {
+        return Some(FsKind::Erofs);
+    }
+    if probe_f2fs(sample.prefix) {
+        return Some(FsKind::F2fs);
+    }
+    if probe_mdraid(sample.prefix) {
+        return Some(FsKind::MdRaid);
+    }
     if matches_at(sample.at_64k, 0x40, b"_BHRfS_M") {
         return Some(FsKind::Btrfs);
     }
@@ -348,11 +488,129 @@ pub fn probe(sample: &Sample<'_>) -> Option<FsKind> {
     None
 }
 
+/// One recognised firmware/embedded image tag, found at offset 0 of a
+/// raw image (S40, Rufus 4.16 parity).
+///
+/// These label what a raw DD write would *deliver*, not what it would
+/// destroy: the write path never consults them and nothing is refused
+/// on them — the image report carries the tag as information only.
+/// Every tag is exactly four bytes at offset 0, so the kinds are
+/// mutually exclusive and a short buffer answers `None`.
+///
+/// The constants come from the decompiled Rufus 4.16
+/// `FUN_14000b810` (`drive.c`) magic table, which compares the
+/// little-endian read `u32` at offset 0: the uImage and FDT magics are
+/// **big-endian** on disk, the Android sparse and MediaTek tags are
+/// little-endian encodings of their constants, and the remaining
+/// vendor tags are ASCII.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FwKind {
+    /// U-Boot legacy `uImage` header (big-endian `0x27051956` on disk).
+    Uimage,
+    /// Flattened Device Tree / U-Boot FIT image tree (`d0 0d fe ed`).
+    Fdt,
+    /// Android sparse image.
+    AndroidSparse,
+    /// Android Verified Boot image (`AVB0`).
+    Avb,
+    /// Qualcomm Device Tree blob (`QCDT`).
+    Qualcomm,
+    /// Rockchip resource image (`RSCE`).
+    RockchipResource,
+    /// Rockchip kernel image (`KRNL`).
+    RockchipKernel,
+    /// Rockchip parameter image (`PARM`).
+    RockchipParameter,
+    /// Rockchip firmware image (`RKFW`).
+    RockchipFirmware,
+    /// Amlogic image (`@AML`).
+    Amlogic,
+    /// Allwinner image (`eGON`).
+    Allwinner,
+    /// MediaTek image (on-disk bytes `88 16 88 58`).
+    MediaTek,
+    /// MediaTek extension (on-disk bytes `88 16 89 58`).
+    MediaTekExtension,
+}
+
+impl FwKind {
+    /// Lowercase ASCII slug, identical to the `snake_case` JSON tag of
+    /// the variant above.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uimage => "uimage",
+            Self::Fdt => "fdt",
+            Self::AndroidSparse => "android_sparse",
+            Self::Avb => "avb",
+            Self::Qualcomm => "qualcomm",
+            Self::RockchipResource => "rockchip_resource",
+            Self::RockchipKernel => "rockchip_kernel",
+            Self::RockchipParameter => "rockchip_parameter",
+            Self::RockchipFirmware => "rockchip_firmware",
+            Self::Amlogic => "amlogic",
+            Self::Allwinner => "allwinner",
+            Self::MediaTek => "mediatek",
+            Self::MediaTekExtension => "mediatek_extension",
+        }
+    }
+}
+
+/// The four-byte tags [`probe_firmware`] matches at offset 0. The
+/// byte-shuffled ones (uImage, FDT, Android sparse, MediaTek) carry the
+/// on-disk order the decompiled table's little-endian `u32` compare
+/// implies; the ASCII ones are the vendor tags verbatim.
+const FIRMWARE_UIMAGE: [u8; 4] = [0x27, 0x05, 0x19, 0x56];
+const FIRMWARE_FDT: [u8; 4] = [0xD0, 0x0D, 0xFE, 0xED];
+const FIRMWARE_ANDROID_SPARSE: [u8; 4] = [0x3A, 0xFF, 0x26, 0xED];
+const FIRMWARE_AVB: &[u8; 4] = b"AVB0";
+const FIRMWARE_QUALCOMM: &[u8; 4] = b"QCDT";
+const FIRMWARE_ROCKCHIP_RESOURCE: &[u8; 4] = b"RSCE";
+const FIRMWARE_ROCKCHIP_KERNEL: &[u8; 4] = b"KRNL";
+const FIRMWARE_ROCKCHIP_PARAMETER: &[u8; 4] = b"PARM";
+const FIRMWARE_ROCKCHIP_FIRMWARE: &[u8; 4] = b"RKFW";
+const FIRMWARE_AMLOGIC: &[u8; 4] = b"@AML";
+const FIRMWARE_ALLWINNER: &[u8; 4] = b"eGON";
+const FIRMWARE_MEDIATEK: [u8; 4] = [0x88, 0x16, 0x88, 0x58];
+/// The extension tag `0x58891688` in little-endian on-disk order
+/// (`88 16 89 58`) — pinned by the literal-bytes test below.
+const FIRMWARE_MEDIATEK_EXTENSION: [u8; 4] = [0x88, 0x16, 0x89, 0x58];
+
+/// Recognise a firmware/embedded image tag at offset 0 of `bytes`:
+/// `None` when nothing matches or the buffer is shorter than four
+/// bytes — never an error, and never a reason to refuse a write.
+#[must_use]
+pub fn probe_firmware(bytes: &[u8]) -> Option<FwKind> {
+    for (magic, kind) in [
+        (&FIRMWARE_UIMAGE, FwKind::Uimage),
+        (&FIRMWARE_FDT, FwKind::Fdt),
+        (&FIRMWARE_ANDROID_SPARSE, FwKind::AndroidSparse),
+        (FIRMWARE_AVB, FwKind::Avb),
+        (FIRMWARE_QUALCOMM, FwKind::Qualcomm),
+        (FIRMWARE_ROCKCHIP_RESOURCE, FwKind::RockchipResource),
+        (FIRMWARE_ROCKCHIP_KERNEL, FwKind::RockchipKernel),
+        (FIRMWARE_ROCKCHIP_PARAMETER, FwKind::RockchipParameter),
+        (FIRMWARE_ROCKCHIP_FIRMWARE, FwKind::RockchipFirmware),
+        (FIRMWARE_AMLOGIC, FwKind::Amlogic),
+        (FIRMWARE_ALLWINNER, FwKind::Allwinner),
+        (&FIRMWARE_MEDIATEK, FwKind::MediaTek),
+        (&FIRMWARE_MEDIATEK_EXTENSION, FwKind::MediaTekExtension),
+    ] {
+        if matches_at(bytes, 0, magic) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::FsKind;
+    use super::FwKind;
     use super::Sample;
     use super::probe;
+    use super::probe_firmware;
 
     /// A zero-filled buffer of `len` bytes (plus optional splices).
     fn zeros(len: usize) -> Vec<u8> {
@@ -648,6 +906,215 @@ mod tests {
     // Negative set, kind tags, refusable
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // S40 filesystem families (CramFS, APFS, EROFS, F2FS, MD RAID)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn erofs_and_f2fs_sit_at_0x400_and_nowhere_else() {
+        let mut erofs = zeros(0x10000);
+        erofs[0x400..0x404].copy_from_slice(&super::EROFS_MAGIC.to_le_bytes());
+        assert_probe(&erofs, Some(FsKind::Erofs));
+
+        let mut f2fs = zeros(0x10000);
+        f2fs[0x400..0x404].copy_from_slice(&super::F2FS_MAGIC.to_le_bytes());
+        assert_probe(&f2fs, Some(FsKind::F2fs));
+
+        // A wrong magic one bit off is not a superblock.
+        let mut decoy = zeros(0x10000);
+        decoy[0x400..0x404].copy_from_slice(&super::F2FS_MAGIC.to_le_bytes());
+        decoy[0x400] ^= 1;
+        assert_probe(&decoy, None);
+
+        // Truncated before the magic's fourth byte: no match, no panic.
+        assert_probe(&zeros(0x403), None);
+    }
+
+    #[test]
+    fn cramfs_matches_both_endiannesses_at_offset_zero() {
+        for magic_bytes in [
+            super::CRAMFS_MAGIC.to_le_bytes(),
+            super::CRAMFS_MAGIC.to_be_bytes(),
+        ] {
+            let mut buffer = zeros(0x10000);
+            buffer[0..4].copy_from_slice(&magic_bytes);
+            buffer[16..32].copy_from_slice(super::CRAMFS_SIGNATURE);
+            assert_probe(&buffer, Some(FsKind::Cramfs));
+        }
+
+        // The magic alone is not a filesystem: the `Compressed ROMFS`
+        // signature field must sit 16 bytes past the superblock, so a
+        // stray `u32` collision stays `None`.
+        let mut bare = zeros(0x10000);
+        bare[0..4].copy_from_slice(&super::CRAMFS_MAGIC.to_le_bytes());
+        assert_probe(&bare, None);
+
+        // Wrong magic, right signature: still `None`.
+        let mut decoy = zeros(0x10000);
+        decoy[0..4].copy_from_slice(&super::CRAMFS_MAGIC.to_le_bytes());
+        decoy[3] ^= 1;
+        decoy[16..32].copy_from_slice(super::CRAMFS_SIGNATURE);
+        assert_probe(&decoy, None);
+
+        // The `0x200` "behind a preamble" placement was considered and
+        // deliberately dropped (no evidence: the UAPI header defines no
+        // preamble and the decompile only compares offset 0) — a
+        // well-formed superblock there must stay unrecognised.
+        let mut at_0x200 = zeros(0x10000);
+        at_0x200[0x200..0x204].copy_from_slice(&super::CRAMFS_MAGIC.to_le_bytes());
+        at_0x200[0x210..0x220].copy_from_slice(super::CRAMFS_SIGNATURE);
+        assert_probe(&at_0x200, None);
+
+        // Truncated before the second byte of the magic: no match.
+        assert_probe(&zeros(1), None);
+    }
+
+    #[test]
+    fn apfs_container_sits_at_0x20_only() {
+        let mut apfs = zeros(0x100);
+        apfs[0x20..0x24].copy_from_slice(b"NXSB");
+        assert_probe(&apfs, Some(FsKind::Apfs));
+
+        // One byte off: not the container super block.
+        let mut decoy = zeros(0x100);
+        decoy[0x21..0x25].copy_from_slice(b"NXSB");
+        assert_probe(&decoy, None);
+
+        // Truncated at the magic: no match, no panic.
+        assert_probe(&zeros(0x23), None);
+    }
+
+    #[test]
+    fn mdraid_member_sits_at_0_or_0x1000() {
+        // v1.1 placement: the magic right at offset 0 of the member.
+        let mut v1_1 = zeros(0x2000);
+        v1_1[0..4].copy_from_slice(&super::MDRAID_MAGIC.to_le_bytes());
+        assert_probe(&v1_1, Some(FsKind::MdRaid));
+
+        // v1.2 placement: the magic 4 KiB into the member device.
+        let mut member = zeros(0x2000);
+        member[0x1000..0x1004].copy_from_slice(&super::MDRAID_MAGIC.to_le_bytes());
+        assert_probe(&member, Some(FsKind::MdRaid));
+
+        // Offset-0 disjointness pin: the `fc 4e 2b a9` magic shares
+        // its first byte with no other offset-0 magic (CramFS
+        // `45 3d cd 28`/`28 cd 3d 45`, XFS `58 46 53 42`), so the v1.1
+        // slot cannot reclassify an existing family's answer.
+        assert_ne!(super::MDRAID_MAGIC.to_le_bytes()[0], 0x45);
+        assert_ne!(super::MDRAID_MAGIC.to_le_bytes()[0], 0x28);
+        assert_ne!(super::MDRAID_MAGIC.to_le_bytes()[0], 0x58);
+
+        // 0x1000 is the v1.2 slot: the same `u32` one slot earlier is
+        // just data.
+        let mut decoy = zeros(0x2000);
+        decoy[0x0FFC..0x1000].copy_from_slice(&super::MDRAID_MAGIC.to_le_bytes());
+        assert_probe(&decoy, None);
+
+        // Truncated before the fourth byte: no match, no panic.
+        assert_probe(&zeros(0x1003), None);
+    }
+
+    // ------------------------------------------------------------------
+    // Firmware / embedded tags (informational, never refusable)
+    // ------------------------------------------------------------------
+
+    /// `(on-disk magic bytes, kind)` per tag, byte order as the
+    /// decompiled `FUN_14000b810` little-endian `u32` compare implies.
+    fn firmware_tags() -> Vec<(&'static [u8; 4], FwKind)> {
+        vec![
+            (&super::FIRMWARE_UIMAGE, FwKind::Uimage),
+            (&super::FIRMWARE_FDT, FwKind::Fdt),
+            (&super::FIRMWARE_ANDROID_SPARSE, FwKind::AndroidSparse),
+            (super::FIRMWARE_AVB, FwKind::Avb),
+            (super::FIRMWARE_QUALCOMM, FwKind::Qualcomm),
+            (super::FIRMWARE_ROCKCHIP_RESOURCE, FwKind::RockchipResource),
+            (super::FIRMWARE_ROCKCHIP_KERNEL, FwKind::RockchipKernel),
+            (
+                super::FIRMWARE_ROCKCHIP_PARAMETER,
+                FwKind::RockchipParameter,
+            ),
+            (super::FIRMWARE_ROCKCHIP_FIRMWARE, FwKind::RockchipFirmware),
+            (super::FIRMWARE_AMLOGIC, FwKind::Amlogic),
+            (super::FIRMWARE_ALLWINNER, FwKind::Allwinner),
+            (&super::FIRMWARE_MEDIATEK, FwKind::MediaTek),
+            (
+                &super::FIRMWARE_MEDIATEK_EXTENSION,
+                FwKind::MediaTekExtension,
+            ),
+        ]
+    }
+
+    #[test]
+    fn firmware_tags_match_at_offset_zero() {
+        for (magic, want) in firmware_tags() {
+            // The tag followed by blank bytes: the shape a real image
+            // header has.
+            let mut buffer = vec![0u8; 64];
+            buffer[..4].copy_from_slice(magic);
+            assert_eq!(probe_firmware(&buffer), Some(want), "{} tag", want.as_str());
+            // A wrong last byte is never a tag (the two MediaTek tags
+            // differ only in the third byte, so a first-byte decoy
+            // would no longer separate them either way).
+            let mut decoy = buffer.clone();
+            decoy[3] ^= 1;
+            assert_eq!(probe_firmware(&decoy), None, "{} decoy", want.as_str());
+        }
+    }
+
+    #[test]
+    fn firmware_probe_never_matches_short_or_empty_buffers() {
+        assert_eq!(probe_firmware(&[]), None);
+        // Three bytes of a four-byte tag: not a tag, no panic.
+        assert_eq!(probe_firmware(&[0x27, 0x05, 0x19]), None);
+        // Hundreds of ASCII `a`s: no tag anywhere.
+        assert_eq!(probe_firmware(&vec![b'a'; 512]), None);
+    }
+
+    /// Literal on-disk MediaTek bytes, pinned independently of the
+    /// constants above: `0x58881688`/`0x58891688` little-endian is
+    /// `88 16 88 58`/`88 16 89 58` on disk (a byte-swapped constant
+    /// would encode `0x5888_1689`-shaped values instead). The two tags
+    /// differ only in the third byte.
+    #[test]
+    fn mediatek_tags_carry_their_literal_on_disk_bytes() {
+        assert_eq!(super::FIRMWARE_MEDIATEK, [0x88, 0x16, 0x88, 0x58]);
+        assert_eq!(super::FIRMWARE_MEDIATEK_EXTENSION, [0x88, 0x16, 0x89, 0x58]);
+        // And the literal byte sequences classify as their own kinds.
+        assert_eq!(
+            probe_firmware(&[0x88, 0x16, 0x88, 0x58]),
+            Some(FwKind::MediaTek)
+        );
+        assert_eq!(
+            probe_firmware(&[0x88, 0x16, 0x89, 0x58]),
+            Some(FwKind::MediaTekExtension)
+        );
+    }
+
+    #[test]
+    fn fw_kind_as_str_spells_the_snake_case_json_tags() {
+        let kinds = [
+            (FwKind::Uimage, "uimage"),
+            (FwKind::Fdt, "fdt"),
+            (FwKind::AndroidSparse, "android_sparse"),
+            (FwKind::Avb, "avb"),
+            (FwKind::Qualcomm, "qualcomm"),
+            (FwKind::RockchipResource, "rockchip_resource"),
+            (FwKind::RockchipKernel, "rockchip_kernel"),
+            (FwKind::RockchipParameter, "rockchip_parameter"),
+            (FwKind::RockchipFirmware, "rockchip_firmware"),
+            (FwKind::Amlogic, "amlogic"),
+            (FwKind::Allwinner, "allwinner"),
+            (FwKind::MediaTek, "mediatek"),
+            (FwKind::MediaTekExtension, "mediatek_extension"),
+        ];
+        for (kind, tag) in kinds {
+            // serde_json is not a dev-dependency of this crate (PLAN §5
+            // forbids another one), so the JSON tag is pinned through
+            // the identical literal, exactly like [`FsKind`].
+            assert_eq!(kind.as_str(), tag, "{kind:?} tag");
+        }
+    }
+
     #[test]
     fn empty_and_random_buffers_probe_to_none() {
         assert_probe(&[], None);
@@ -675,6 +1142,11 @@ mod tests {
             (FsKind::Btrfs, "btrfs"),
             (FsKind::Xfs, "xfs"),
             (FsKind::Zfs, "zfs"),
+            (FsKind::Apfs, "apfs"),
+            (FsKind::Erofs, "erofs"),
+            (FsKind::F2fs, "f2fs"),
+            (FsKind::Cramfs, "cramfs"),
+            (FsKind::MdRaid, "md_raid"),
         ];
         for (kind, tag) in kinds {
             // serde_json is not a dev-dependency of this crate (PLAN §5
@@ -687,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn refusable_is_exactly_the_four_volume_managers() {
+    fn refusable_is_exactly_the_volume_managers() {
         for (kind, want) in [
             (FsKind::Fat12, false),
             (FsKind::Fat16, false),
@@ -704,6 +1176,13 @@ mod tests {
             (FsKind::Btrfs, true),
             (FsKind::Xfs, true),
             (FsKind::Zfs, true),
+            // S40 families: only the RAID member is volume-manager
+            // metadata; the four filesystems are erasable data.
+            (FsKind::Apfs, false),
+            (FsKind::Erofs, false),
+            (FsKind::F2fs, false),
+            (FsKind::Cramfs, false),
+            (FsKind::MdRaid, true),
         ] {
             assert_eq!(kind.refusable(), want, "{kind:?} refusable");
         }

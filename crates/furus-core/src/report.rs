@@ -45,6 +45,8 @@ use serde::Serialize;
 use crate::error::CoreError;
 use crate::error::Result;
 use crate::fs::Volume;
+use crate::fsprobe::FwKind;
+use crate::fsprobe::probe_firmware;
 use crate::iso::BootCatalog;
 use crate::iso::IsoReader;
 use crate::udf::UdfReader;
@@ -208,6 +210,16 @@ pub struct ImageReport {
     /// assets are missing (DBX silently disabled) carry none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secure_boot_warnings: Vec<SecureBootFinding>,
+    /// Firmware/embedded image tag found at offset 0 of a raw image
+    /// (S40, Rufus 4.16 parity): a U-Boot legacy `uImage`, an FDT/FIT
+    /// image tree, an Android sparse or Verified Boot image, or one of
+    /// the vendor SoC image tags (see [`FwKind`]). Purely
+    /// informational — it names what a raw DD write would deliver — so
+    /// no write path consults it and nothing is refused on it. ISO and
+    /// UDF images carry none: the tag is probed only on the raw path,
+    /// after both readers declined the volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<FwKind>,
 }
 
 /// The boot recommendation the PLAN asks to "expose to the plan":
@@ -1930,7 +1942,9 @@ impl Volume for SharedVolume {
 /// A reader that fails on a volume that probed positive is a real
 /// error and is returned (never silently downgraded to `"raw"`).
 /// Only ISO and UDF are in scope: a `.wim`, VHD or anything else
-/// unrecognised is `"raw"` for now, with every flag false.
+/// unrecognised is `"raw"` for now, with every flag false — except the
+/// informational S40 firmware tag, which a raw image may carry (see
+/// [`ImageReport::firmware`]).
 ///
 /// Cost note: the tree index is built, used in place for the Windows
 /// rules below, then dropped with the reader, so the return type stays
@@ -2049,11 +2063,39 @@ pub fn analyze(volume: Box<dyn Volume>) -> Result<ImageReport> {
             None,
         );
     }
+    let firmware = raw_firmware_tag(shared.as_ref())?;
     Ok(ImageReport {
         kind: "raw".to_string(),
+        firmware,
         ..ImageReport::default()
     })
 }
+
+/// The bounded firmware-tag probe behind the raw arm of [`analyze`]:
+/// one `read_exact_at` of at most [`FIRMWARE_PROBE_WINDOW`] bytes at
+/// offset 0 — the tags all sit there — window-clipped to the volume so
+/// a short image reads the bytes it has and a zero-byte image skips the
+/// read entirely. Nothing here can refuse a write: the result is a
+/// label, and an I/O refusal (the volume lied about its own bytes) is
+/// the only error, exactly like [`has_iso_magic`].
+fn raw_firmware_tag(volume: &dyn Volume) -> Result<Option<FwKind>> {
+    let window = FIRMWARE_PROBE_WINDOW.min(volume.total_bytes());
+    if window == 0 {
+        return Ok(None);
+    }
+    let len = usize::try_from(window).map_err(|_| {
+        CoreError::invalid("firmware probe window does not fit this machine's address space")
+    })?;
+    let mut bytes = vec![0u8; len];
+    volume.read_exact_at(0, &mut bytes)?;
+    Ok(probe_firmware(&bytes))
+}
+
+/// The firmware-tag probe window: the tags all sit at offset 0, and
+/// 8 KiB is this slice's bounded budget (the slice allows growing a
+/// probe read to `0x1000 + 4` for the S40 filesystem offsets, which
+/// rounds up to one 8 KiB window). One pread, no loops.
+const FIRMWARE_PROBE_WINDOW: u64 = 0x2000;
 
 /// The UDF analysis tail, shared by pure UDF images and by bridges.
 ///
@@ -2318,6 +2360,55 @@ mod tests {
         assert_eq!(report.kind, "raw");
         assert!(!report.is_iso);
         assert!(!report.is_udf);
+    }
+
+    #[test]
+    fn raw_uimage_carries_the_firmware_tag_informationally_only() {
+        // A volume whose first bytes carry the U-Boot legacy uImage
+        // magic: still `kind: "raw"`, analysed without error, and the
+        // tag is carried as a label — nothing refuses, nothing gates.
+        let mut volume = VecVolume::new(0x2000, 512).expect("the fixture fits in RAM");
+        volume
+            .write_all_at(0, &[0x27u8, 0x05, 0x19, 0x56])
+            .expect("the magic writes");
+        let report = analyze(Box::new(volume)).expect("a raw image is never refused");
+        assert_eq!(report.kind, "raw");
+        assert!(!report.is_iso);
+        assert!(!report.is_udf);
+        assert_eq!(report.firmware, Some(FwKind::Uimage));
+        // The tag serialises under its snake_case name and round-trips.
+        let text = toml::to_string(&report).expect("the report serialises");
+        assert!(text.contains("firmware"), "{text}");
+        let back: ImageReport = toml::from_str(&text).expect("the report round-trips");
+        assert_eq!(back, report);
+
+        // A blank raw volume keeps the field absent — and out of the
+        // serialised form, so `analyze --json` stays byte-compatible.
+        let volume = VecVolume::new(0x2000, 512).expect("the fixture fits in RAM");
+        let report = analyze(Box::new(volume)).expect("a blank volume analyses");
+        assert_eq!(report.kind, "raw");
+        assert_eq!(report.firmware, None);
+        let text = toml::to_string(&report).expect("the report serialises");
+        assert!(!text.contains("firmware"), "{text}");
+    }
+
+    #[test]
+    fn iso_image_with_a_uimage_magic_takes_the_iso_arm_without_a_firmware_field() {
+        // A real-world hazard: an ISO's 32 KiB system area is free
+        // bytes, so a hybrid image can carry a uImage magic at offset 0
+        // while still being a perfectly good `CD001` volume. The ISO
+        // arm must win — `kind: "iso"` — and the firmware tag stays
+        // `None` (probed on the raw arm only), absent from the
+        // serialised form.
+        let mut bytes = label_fixture_bytes();
+        bytes[0..4].copy_from_slice(&[0x27u8, 0x05, 0x19, 0x56]);
+        let report = analyze(Box::new(memory_volume(&bytes))).expect("the hybrid image analyses");
+        assert_eq!(report.kind, "iso");
+        assert!(report.is_iso);
+        assert!(!report.is_udf);
+        assert_eq!(report.firmware, None);
+        let text = toml::to_string(&report).expect("the report serialises");
+        assert!(!text.contains("firmware"), "{text}");
     }
 
     #[test]

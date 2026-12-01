@@ -136,6 +136,18 @@ pub(crate) fn secure_boot_lines(report: &furus_core::report::ImageReport) -> Vec
     lines
 }
 
+/// The human `firmware:` line for `analyze` (S40 4.16 slice 8a): one
+/// line, only when the raw-image firmware probe matched a tag. The tag
+/// is informational — `--json` carries it under the report's `firmware`
+/// key — so the line adds nothing a script keys on, and a plain ISO/UDF
+/// image never prints it. The tag is an in-code literal, never image
+/// text, so no sanitising is needed.
+pub(crate) fn firmware_line(report: &furus_core::report::ImageReport) -> Option<String> {
+    report
+        .firmware
+        .map(|kind| format!("firmware: {}", kind.as_str()))
+}
+
 /// One probed partition filesystem of the table-order list.
 #[derive(Serialize)]
 pub(crate) struct AnalyzePartitionFs {

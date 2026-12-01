@@ -30,7 +30,8 @@
 //! 7. `swap` — the device is an active swap source;
 //! 8. `holder` — something (dm-crypt, LVM, mdraid, bcache) sits on top;
 //! 9. `refused_filesystem` — the first refusable volume (whole disk
-//!    before partitions, LVM2/btrfs/XFS/ZFS by [`FsKind::refusable`]);
+//!    before partitions, LVM2/btrfs/XFS/ZFS/MD RAID by
+//!    [`FsKind::refusable`]);
 //! 10. `too_small` — only when an image size is known and larger than
 //!     the device (a missing or zero image size never refuses);
 //! 11. `not_removable` — fixed disks stay hidden unless the user turned

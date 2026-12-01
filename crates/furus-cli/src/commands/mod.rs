@@ -34,6 +34,7 @@ use crate::output::AnalyzePartitionFs;
 use crate::output::HumanReporter;
 use crate::output::JsonReporter;
 use crate::output::ListOutput;
+use crate::output::firmware_line;
 use crate::output::human_layout;
 use crate::output::human_lead;
 use crate::output::human_scheme;
@@ -194,6 +195,9 @@ pub(crate) fn cmd_analyze(
             match &image_report {
                 Some(report) => {
                     println!("report: {}", report_summary(report));
+                    if let Some(line) = firmware_line(report) {
+                        println!("{line}");
+                    }
                     for line in secure_boot_lines(report) {
                         println!("{line}");
                     }
@@ -313,6 +317,9 @@ pub(crate) fn cmd_analyze(
         match &image_report {
             Some(report) => {
                 println!("report: {}", report_summary(report));
+                if let Some(line) = firmware_line(report) {
+                    println!("{line}");
+                }
                 for line in secure_boot_lines(report) {
                     println!("{line}");
                 }

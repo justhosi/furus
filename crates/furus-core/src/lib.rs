@@ -89,9 +89,9 @@
 //!   in-crate and rotted metadata reported as warnings rather than
 //!   errors. Since S08 this module name is a thin facade over [`part`].
 //! * [`fsprobe`] — [`FsKind`](fsprobe::FsKind) superblock recognition
-//!   from raw byte windows ([`probe`](fsprobe::probe)); four kinds
-//!   (lvm2, btrfs, xfs, zfs) exist only so the write path can refuse to
-//!   erase them.
+//!   from raw byte windows ([`probe`](fsprobe::probe)); five kinds
+//!   (lvm2, btrfs, xfs, zfs, md_raid) exist only so the write path can
+//!   refuse to erase them.
 //! * [`safety`] — the PLAN §6 verdict ([`judge`](safety::judge),
 //!   [`SafetyVerdict`](safety::SafetyVerdict) / [`Reason`](safety::Reason)):
 //!   one fail-closed rule chain, enforced identically at preview and

@@ -2,7 +2,7 @@ use furus_core::report::ImageReport;
 use furus_core::uefi_sb::SecureBootFinding;
 use furus_proto::{Layout, Scheme, Step};
 
-use crate::output::{describe_step, report_summary, secure_boot_lines};
+use crate::output::{describe_step, firmware_line, report_summary, secure_boot_lines};
 
 /// The human mkpart line prints scheme and layout in their JSON
 /// spellings.
@@ -120,6 +120,21 @@ fn secure_boot_lines_sanitise_the_image_derived_path_and_detail() {
         line,
         "secure boot:  /efi/boot/?[2Jevil.efi: shim 3 below 4?injected line"
     );
+}
+
+/// The firmware line: absent for a report without a tag, one plain
+/// line when the raw image carries one (S40 4.16 slice 8a). The tag is
+/// an in-code literal (`FwKind::as_str`), never image text, so nothing
+/// here sanitises.
+#[test]
+fn firmware_line_prints_only_when_present() {
+    assert!(firmware_line(&report_with(vec![])).is_none());
+    let tagged = ImageReport {
+        kind: "raw".to_string(),
+        firmware: Some(furus_core::fsprobe::FwKind::Uimage),
+        ..ImageReport::default()
+    };
+    assert_eq!(firmware_line(&tagged).as_deref(), Some("firmware: uimage"));
 }
 
 /// `--json` needs no change: the field round-trips through serde, and a

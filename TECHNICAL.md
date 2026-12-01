@@ -5391,3 +5391,164 @@ standalone behaviour is purely additive.
   standalone arms were not driven against real media here. Write-time
   behaviour beyond the gates (a real run of a standalone plan on a
   stick) remains unverified on hardware.
+
+### slice 8/9 part a: filesystem and firmware magic probes
+
+Rufus 4.16 grew a large magic-identification table for embedded and
+SoC images (`FUN_14000b810`, `drive.c`); Furus's [`fsprobe`] knew none
+of those families and its image report had no way to say "this raw
+file is a U-Boot image". Slice 8a extends both halves of the magic
+story, strictly as *recognition*: the filesystem kinds join
+`fsprobe::FsKind` (the device-sampling path), the firmware tags get a
+separate informational classifier (`fsprobe::FwKind`) surfaced on the
+image report, and **nothing new refuses a write except the MD RAID
+member**. No new crates; `furus-proto` and `PLAN_VERSION` untouched.
+
+- **Five new `FsKind` variants** (`crates/furus-core/src/fsprobe.rs`),
+  each with its exact probe window inside the pre-existing 64 KiB
+  `Sample::prefix` — the read budget needed **no growth**, because
+  `furus-linux`'s `WINDOW_MAIN` (64 KiB, one pread, one per area) and
+  the per-partition windows already reach `0x1004`, the farthest new
+  offset (`0x1000 + 4`):
+  - `Cramfs` — magic `0x28cd3d45` (little- **or** big-endian) at
+    offset `0x0` only, plus the 16-byte `signature` field
+    `"Compressed ROMFS"` at superblock+16. Evidence: the magic
+    `0x28cd3d45` from the decompiled Rufus 4.16 `FUN_14000b810` table
+    (`~/.gemini/antigravity/brain/dd40b066-6def-4edd-958c-610bfb8bf2bb/scratch/rufus-4.16/decompiled/functions/0x14000b810.c`);
+    the signature field from the Linux UAPI header
+    `/usr/include/linux/cramfs_fs.h`
+    (`__u8 signature[16]; /* "Compressed ROMFS" */`, offset 16 in
+    `struct cramfs_super`). The tag requirement is stricter than
+    Rufus (which compares the bare `u32`): images built with the
+    reserved `CRAMFS_FLAG_WRONG_SIGNATURE` flag deliberately fail
+    here — a false negative by design, never a false positive. A
+    second placement at `0x200` ("behind a preamble") was considered
+    during review and **dropped for lack of evidence**: the decompile
+    only compares offset 0 and the UAPI header defines no preamble
+    before the superblock, so nothing in the evidence supports the
+    variant (pinned by a test that a well-formed superblock at
+    `0x200` stays unrecognised).
+  - `Apfs` — ASCII `NXSB` at `0x20` (the APFS container "NX superb
+    block"; Rufus's `strncmp("NXSB", buffer+8*4, 4)` in the same
+    decompile).
+  - `Erofs` — little-endian `u32` `0xE0F5E1E2` at `0x400`; `F2fs` —
+    little-endian `u32` `0xF2F52010` at `0x400` (both from the same
+    `FUN_14000b810` second-window read at `base+0x400`, constants
+    `-0x1f0a1e1e` and `-0xd0adff0` in the decompile).
+  - `MdRaid` — little-endian `u32` `0xa92b4efc` at `0x1000` (the
+    Linux MD v1.2 superblock location for a member device) **and**
+    at `0x0` (the v1.1 location); the same magic serves both
+    placements (constant from the decompile's `0xa92b4efc` = "MD
+    RAID"; the offsets are the md v1.x layouts the scope pins). The
+    `fc 4e 2b a9` magic at offset 0 is disjoint from every other
+    offset-0 magic already probed (CramFS `45 3d cd 28` LE /
+    `28 cd 3d 45` BE, XFS `58 46 53 42` — everything else probes at
+    a non-zero offset or a different window), so the v1.1 slot
+    cannot reclassify an existing answer. The v1.0 placement
+    (superblock at the **end** of the device) remains uncovered.
+  Detection order: the five run after the established families in
+  `probe()` (after LVM2, before the `+64K`/`+128K` far windows) —
+  their magics and windows are disjoint from everything above, so
+  every pre-S40 answer is byte-identical (pinned by the untouched
+  negative-set tests).
+- **Refusable policy** — only `MdRaid` joins
+  `FsKind::refusable()` alongside `Lvm2`/`Btrfs`/`Xfs`/`Zfs`: an
+  active RAID member is volume-manager metadata exactly like an LVM2
+  physical volume (the array's identity lives in the superblock, so
+  a wipe is not a reformat but destruction). `Apfs`/`Erofs`/`F2fs`/
+  `Cramfs` are filesystems — erasable data like FAT or ext — and are
+  deliberately **not** refusable, matching the existing policy where
+  only the systems the rewrite cannot create are protected. The
+  verdict chain (`safety.rs` rule 9 `refused_filesystem`) picks them
+  up unchanged through `FsKind::refusable()`; no verdict code moved.
+- **Firmware/embedded classifier** (`fsprobe::FwKind` +
+  `fsprobe::probe_firmware`, same file) — purely informational,
+  never consulted by any write path and never refusable. Every tag
+  is exactly four bytes at offset 0, so the kinds are mutually
+  exclusive and a short buffer answers `None`. Constants all come
+  from the decompiled `FUN_14000b810` table, which compares the
+  little-endian read `u32` at offset 0 — so the byte order below is
+  the **on-disk** order:
+  - `uimage` — `27 05 19 56` (U-Boot legacy `uImage`, BE
+    `0x27051956`);
+  - `fdt` — `d0 0d fe ed` (Flattened Device Tree / U-Boot FIT, BE
+    `0xd00dfeed`);
+  - `android_sparse` — `3a ff 26 ed` (LE `0xed26ff3a`);
+  - `avb` — ASCII `AVB0` (Android Verified Boot);
+  - `qualcomm` — ASCII `QCDT` (Qualcomm Device Tree);
+  - `rockchip_resource` / `rockchip_kernel` / `rockchip_parameter` /
+    `rockchip_firmware` — ASCII `RSCE` / `KRNL` / `PARM` / `RKFW`;
+  - `amlogic` — ASCII `@AML`;
+  - `allwinner` — ASCII `eGON`;
+  - `mediatek` — `88 16 88 58` and `mediatek_extension` —
+    `88 16 89 58` (LE encodings of the decompile's `0x58881688` /
+    `0x58891688`; the extension bytes were mis-pinned as
+    `89 16 88 58` in the first draft and corrected — the two tags
+    differ only in the third byte, pinned by a literal-bytes test).
+  **Deliberately omitted** (present in Rufus 4.16's table, outside
+  this slice's scope, not invented — stated plainly): the Device
+  Tree Overlay tag `0xd7b7ab1e` (on-disk `d7 b7 ab 1e`), SquashFS
+  (`0x73717368`, on-disk `hsqs`), and the LUKS1 tag (`0x534b554c` —
+  the little-endian read of ASCII `LUKS`, `4c 55 4b 53`, the LUKS1
+  header magic; the first draft wrongly glossed it as `LUSB` and the
+  correct name was recovered in review). A LUKS-encrypted volume is
+  therefore currently **neither recognised nor refused**: it is out
+  of scope for this slice, and nothing in the report implies it is
+  safe — it is simply not named, like any other unrecognised magic.
+  All five scope-listed vendors (Rockchip, Amlogic, Allwinner,
+  MediaTek, Qualcomm) were readable in the evidence and are all
+  implemented; nothing was invented.
+- **Report surface** (`crates/furus-core/src/report.rs`) —
+  `ImageReport` gained `firmware: Option<FwKind>`, appended last,
+  `#[serde(skip_serializing_if = "Option::is_none")]`, so
+  `analyze --json` stays byte-compatible for every image that carries
+  no tag (all ISO/UDF images, and raw images without a tag). It is
+  filled only on the **raw** arm of `analyze` (`analyze_file`
+  delegates there): one `read_exact_at` of at most `0x2000` bytes at
+  offset 0, window-clipped to the volume length (a short image reads
+  the bytes it has; a zero-byte image skips the read), then
+  `probe_firmware`. 8 KiB is the slice's bounded budget — the
+  `0x1000 + 4` reach the filesystem offsets need rounds up to one
+  8 KiB window; one pread, no loops. The field is a label only: no
+  write path, gate or verdict reads it, and "nothing is refused" is
+  pinned by the raw-uImage test asserting `kind` stays `"raw"` and
+  analysis returns `Ok`. Human `analyze` output adds exactly one
+  line, `firmware: <tag>`, only when a tag matched
+  (`crates/furus-cli/src/output.rs` `firmware_line`, printed in both
+  human arms of `cmd_analyze`; the tag is an in-code literal, never
+  image text, so no sanitising is involved).
+- **Tests** — `fsprobe`: EROFS/F2FS at `0x400` with a decoy and a
+  truncated 0x403-byte buffer; CramFS in **both byte orders at
+  offset 0** with the signature, plus bare-magic, wrong-magic,
+  truncated negatives and a `0x200`-placement negative pinning the
+  dropped variant; APFS at `0x20` with an off-by-one decoy and a
+  truncated 0x23-byte buffer; MD RAID at both `0x0` (v1.1) and
+  `0x1000` (v1.2) with an offset-0 disjointness pin, a `0x0FFC`
+  decoy and a truncated 0x1003-byte buffer; all 13 firmware tags
+  matched plus first-tag-byte decoys and short/empty-buffer
+  negatives; the two MediaTek tags additionally pinned against
+  literal on-disk bytes (`88 16 88 58` / `88 16 89 58`), not
+  constant-vs-constant; `as_str` JSON-tag pins for both enums; the
+  `refusable` table now covers all 20 kinds. `report.rs`:
+  `raw_uimage_carries_the_firmware_tag_informationally_only` (uImage
+  magic at 0 → tag set, `kind: "raw"`, toml round-trip present;
+  blank raw volume → field absent from the serialised form) and
+  `iso_image_with_a_uimage_magic_takes_the_iso_arm_without_a_firmware_field`
+  (uImage magic spliced into an ISO fixture's system area → `kind:
+  "iso"`, no `firmware` key serialised). CLI:
+  `firmware_line_prints_only_when_present`.
+- **Verification** — all headless, all gates green at HEAD `1159efa`
+  plus this slice (re-run after the review fixes), nothing committed:
+  `cargo fmt --all -- --check` (exit 0), `cargo clippy --workspace
+  --all-targets -- -D warnings` (exit 0), `cargo test -p furus-core
+  fsprobe` (24 passed), `cargo test --workspace` (2347 passed,
+  0 failed), `cargo xtask contract --check` ("contract: all
+  identifiers match the single source of truth").
+- **Limitations** — magic-only recognition, like the rest of
+  `fsprobe`: a deliberately hostile buffer can still carry a magic
+  far from any real superblock, and the CramFS signature requirement
+  trades coverage of `CRAMFS_FLAG_WRONG_SIGNATURE` images for a
+  lower false-positive rate. The firmware tags are checked at
+  offset 0 of the *raw image only* — a tag inside a partition (or
+  behind a partition table) is out of scope for this slice, as is
+  any Rufus tag beyond the four-byte offset-0 set listed above.
