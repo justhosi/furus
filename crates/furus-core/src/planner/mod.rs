@@ -259,20 +259,29 @@ pub struct Options {
 }
 
 /// Whether a sealed plan describes standalone media (Rufus 4.16
-/// slice 7/9 part c). The signal is a pair, deliberately: the image
+/// slice 7/9 part c). The signal is a triple, deliberately: the image
 /// reference is the empty placeholder the front ends seal for
 /// [`Options::no_image`] plans — an empty path — AND the plan's
 /// bootloader step carries one of the image-less modes (`freedos`,
-/// `msdos`, `none`). The write-time gates key on this: the helper's
+/// `msdos`, `none`) AND the plan holds no [`Step::Write`]. The
+/// write-time gates key on this: the helper's
 /// `validate`/`verify_image_digest` and the CLI preflight's image
 /// stat/hash checks skip such a plan, and an empty path with any
-/// other bootloader stays refused. A plan with a real image path is
-/// never standalone here, whatever its bootloader — an `msdos` plan
+/// other bootloader stays refused. The write-step condition keeps a
+/// hand-built plan that smuggles a `Step::Write` behind the
+/// image-less bootloader out of the gate: with it, the plan
+/// classifies as not standalone and the pinned empty-path refusal
+/// fires before the wipe. A plan with a real image path is never
+/// standalone here, whatever its bootloader — an `msdos` plan
 /// built by the CLI still carries (and re-verifies) its
 /// detection-record image.
 #[must_use]
 pub fn standalone_plan(plan: &Plan) -> bool {
     plan.image.path.is_empty()
+        && !plan
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Write { .. }))
         && matches!(
             plan.steps.iter().find_map(|step| match step {
                 Step::Bootloader { mode } => Some(mode.clone()),
@@ -1879,12 +1888,15 @@ mod tests {
 
     #[test]
     fn standalone_plan_keys_on_the_empty_path_and_the_imageless_modes() {
-        // The write-time gates' signal, pinned exactly: only the pair
-        // (empty image path, freedos/msdos/none bootloader step) is
-        // standalone. A real image path is never standalone, whatever
-        // the bootloader (the CLI's `msdos` plans carry and re-verify
-        // their detection-record image), and an empty path with an
-        // image-bound bootloader is not either.
+        // The write-time gates' signal, pinned exactly: only the triple
+        // (empty image path, freedos/msdos/none bootloader step, no
+        // write step) is standalone. A real image path is never
+        // standalone, whatever the bootloader (the CLI's `msdos` plans
+        // carry and re-verify their detection-record image), an empty
+        // path with an image-bound bootloader is not either, and a
+        // plan that smuggles a write step behind an image-less
+        // bootloader is refused through the pinned empty-path gate
+        // instead of skipping the image checks.
         let plan = |image_path: &str, mode: BootloaderMode| Plan {
             version: PLAN_VERSION,
             created_by: "test".to_string(),
@@ -1935,6 +1947,20 @@ mod tests {
             assert!(
                 !super::standalone_plan(&plan("image.iso", mode.clone())),
                 "a real image path is never standalone ({mode:?})"
+            );
+            // A write step behind the image-less bootloader makes the
+            // plan not standalone: the empty-path gate then refuses it
+            // before any wipe (slice 7c review fix).
+            let mut with_write = plan("", mode.clone());
+            with_write.steps.insert(
+                0,
+                Step::Write {
+                    mode: WriteMode::Copy,
+                },
+            );
+            assert!(
+                !super::standalone_plan(&with_write),
+                "empty path + {mode:?} + a write step is not standalone"
             );
         }
         for mode in [

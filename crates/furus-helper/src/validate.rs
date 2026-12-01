@@ -1484,6 +1484,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_wiped_then_failed_plan_with_a_write_step_refuses_before_the_wipe() {
+        // Slice 7c review fix: the wiped-then-failed shape — a
+        // hand-built plan that keeps a write step behind an image-less
+        // bootloader (wipe, table, partition, format, write, no
+        // bootloader, finalize) with the empty image placeholder. It
+        // must not classify as standalone: the empty path reaches the
+        // image gate (rule 6) and is refused there, before any step
+        // runs, instead of the image checks being skipped and the run
+        // wiping and formatting the device before `write` fails on the
+        // empty path.
+        let fixture = Fixture::new();
+        let (mut plan, env, _device) = with_standalone(&fixture, BootloaderMode::None, None);
+        plan.steps.insert(
+            4,
+            Step::Write {
+                mode: WriteMode::Copy,
+            },
+        );
+        let plan = signed(plan); // every mutation re-signs: confirm gates first
+        assert_eq!(refused_code(validate(&plan, &env)), "invalid_step");
+        assert_eq!(
+            refused_message(validate(&plan, &env)),
+            "the plan carries no image reference; this bootloader transfers an \
+             image - rebuild the plan",
+            "the refusal carries the exact message"
+        );
+    }
+
     // ----------------------------------------------------------------------
     // S37: Windows User Experience pre-flight (part of rule 7)
     // ----------------------------------------------------------------------

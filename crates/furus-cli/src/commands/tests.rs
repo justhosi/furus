@@ -187,3 +187,31 @@ fn preflight_image_refuses_an_empty_path_with_an_image_bound_bootloader() {
          image - rebuild the plan"
     );
 }
+
+#[test]
+fn preflight_image_refuses_a_wiped_then_failed_plan_with_a_write_step() {
+    // Slice 7c review fix, mirroring the helper: a hand-built plan
+    // that keeps a write step behind an image-less bootloader (the
+    // wiped-then-failed shape) classifies as not standalone, so the
+    // empty path is refused with the pinned message before any step
+    // runs — not skipped as standalone and failed only at the write.
+    let mut plan = standalone_plan(furus_proto::BootloaderMode::None);
+    plan.steps.insert(
+        3,
+        Step::Write {
+            mode: furus_proto::WriteMode::Copy,
+        },
+    );
+    let cancel = furus_linux::Cancel::new();
+    let refused = match preflight::check_image(&plan, &cancel, false) {
+        Ok(()) => panic!("a write step behind a no-bootloader plan must refuse"),
+        Err(fail) => fail,
+    };
+    assert_eq!(refused.exit, Exit::Usage);
+    assert_eq!(refused.kind, "invalid_plan");
+    assert_eq!(
+        refused.message,
+        "the plan carries no image reference; this bootloader transfers an \
+         image - rebuild the plan"
+    );
+}

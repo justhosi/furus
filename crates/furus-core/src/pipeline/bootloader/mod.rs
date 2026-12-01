@@ -521,10 +521,14 @@ pub(super) fn filesystem_name(filesystem: &Filesystem) -> &'static str {
 /// (it stays as the fail-closed gate for future variants), no
 /// filesystem gate against FAT32, no image tree, no `Fat32` volume.
 /// `Freedos` short-circuits past the image-tree setup below
-/// ([`run_freedos`]): after the kind and FAT32 gates, the embedded
+/// ([`run_freedos`]): the shared [`check_mode`] table and the FAT32
+/// gate run first, then a standalone plan's empty image reference
+/// (`planner::standalone_plan`) returns before the image-kind gate —
+/// so the kind gate never sees it — while an image-carrying plan
+/// passes the kind gate before the arm. Either way the embedded
 /// payloads install straight onto the partition, so the plan's image
 /// needs no readable tree at all. `MsDos` does the same
-/// ([`run_msdos`]): after those gates, the install goes straight
+/// ([`run_msdos`]): on that same path, the install goes straight
 /// onto the partition under the `msdos_dir` requirement — the image
 /// tree never opens, so the plan's image needs no readable tree at
 /// all (the CLI still requires the `--image` argument as the

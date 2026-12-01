@@ -5263,21 +5263,30 @@ standalone behaviour is purely additive.
   the FreeDOS installer reads embedded payloads, MS-DOS reads the
   user's `msdos_dir`, and a non-bootable plan is plain formatting —
   nothing reads an image that was never supplied. New public
-  `standalone_plan(plan) -> bool` is the write-time signal: the image
-  reference is the empty placeholder (an empty path) AND the plan's
-  bootloader step carries one of the image-less modes. A real image
-  path is never standalone, whatever the bootloader — the CLI's
-  `msdos` plans carry (and still re-verify) their detection-record
-  image. The CLI never sets `no_image`; its `Options` literal gained
+  `standalone_plan(plan) -> bool` is the write-time signal, a triple:
+  the image reference is the empty placeholder (an empty path) AND the
+  plan's bootloader step carries one of the image-less modes AND the
+  plan holds no `Step::Write`. A real image path is never standalone,
+  whatever the bootloader — the CLI's `msdos` plans carry (and still
+  re-verify) their detection-record image — and neither is a
+  hand-built plan that smuggles a write step behind an image-less
+  bootloader: it falls out of the standalone set, so the pinned
+  empty-path refusal fires before the wipe instead of the image checks
+  being skipped. `steps()` plans no write step for any standalone
+  mode, so every plan the front ends can build keeps the signal. The
+  CLI never sets `no_image`; its `Options` literal gained
   `no_image: false` only.
 - **Executor gate** (`crates/furus-core/src/pipeline/bootloader/mod.rs`)
-  — the bootloader step's image-kind gate (`Iso|Raw` only) runs before
-  the FreeDOS/MS-DOS short-circuits, which would refuse a standalone
-  plan's `Unknown` placeholder. An empty image path with
-  `Freedos`/`MsDos` now short-circuits right after `check_mode` and the
-  FAT32 gate, before the kind gate; `none` returns earlier and
-  `planner::build` refuses the empty placeholder with any other
-  bootloader, so the bypass is unreachable for image-bound modes.
+  — the bootloader step's FAT32 filesystem gate runs before its
+  image-kind gate (`Iso|Raw` only): a plan carrying both a non-FAT32
+  filesystem and an ungateable image kind is refused with the
+  filesystem error first (filesystem-then-kind ordering). The
+  empty-path FreeDOS/MS-DOS short-circuit sits between the two gates —
+  right after `check_mode` and the FAT32 gate, before the kind gate —
+  so a standalone plan's `Unknown` placeholder is never seen by the
+  kind gate; `none` returns earlier and `planner::build` refuses the
+  empty placeholder with any other bootloader, so the bypass is
+  unreachable for image-bound modes.
 - **MS-DOS file gate** (`crates/furus-core/src/boot/msdos.rs`) — new
   public `check(dir)`: metadata-only validation of the user's folder —
   names matched ASCII-case-insensitively against a directory listing,
@@ -5326,13 +5335,14 @@ standalone behaviour is purely additive.
 - **Write-time support (fail closed)** — a plan the GUI can produce must
   also be executable, so the gates key on the documented signal
   (`standalone_plan`: empty image path + freedos/msdos/none bootloader
-  step). `furus_helper::validate` skips rule 6 (`check_image`) and
-  `verify_image_digest` for such a plan; `furus-cli`'s preflight skips
-  `check_image` the same way. The fail-closed complement: an empty
-  image path with an image-bound bootloader is refused by both gates
-  with the **same pinned message**, code `invalid_step` in the helper
-  and kind `invalid_plan` in the preflight: "the plan carries no image
-  reference; this bootloader transfers an image - rebuild the plan".
+  step + no write step). `furus_helper::validate` skips rule 6
+  (`check_image`) and `verify_image_digest` for such a plan;
+  `furus-cli`'s preflight skips `check_image` the same way. The
+  fail-closed complement: an empty image path with an image-bound
+  bootloader is refused by both gates with the **same pinned
+  message**, code `invalid_step` in the helper and kind `invalid_plan`
+  in the preflight: "the plan carries no image reference; this
+  bootloader transfers an image - rebuild the plan".
   Every other rule still runs: travel shape, options/filesystem
   compatibility, `msdos_dir` shape (rule 7), device identity, the
   independent safety verdict and the `show_all`/serial gate. The
@@ -5350,11 +5360,15 @@ standalone behaviour is purely additive.
   `validate::tests::a_standalone_non_bootable_plan_passes_validation`,
   `a_standalone_freedos_plan_passes_validation`,
   `a_standalone_msdos_plan_with_a_folder_passes_validation`,
-  `an_empty_image_path_with_an_image_bound_bootloader_refuses`; CLI
+  `an_empty_image_path_with_an_image_bound_bootloader_refuses`,
+  `a_wiped_then_failed_plan_with_a_write_step_refuses_before_the_wipe`
+  (the refused-before-any-step shape); CLI
   `commands::tests::preflight_image_skips_a_standalone_non_bootable_
   plan`, `preflight_image_skips_a_standalone_freedos_plan`,
   `preflight_image_refuses_an_empty_path_with_an_image_bound_
-  bootloader`; GUI `state::tests::standalone_freedos_and_non_bootable_
+  bootloader`,
+  `preflight_image_refuses_a_wiped_then_failed_plan_with_a_write_step`;
+  GUI `state::tests::standalone_freedos_and_non_bootable_
   plan_without_an_image`,
   `standalone_msdos_plans_with_a_complete_folder`,
   `standalone_msdos_refuses_each_missing_file_by_name` (each missing
