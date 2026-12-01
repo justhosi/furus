@@ -257,6 +257,7 @@ analysed upstream function — the ledger only covers functions and thunks from
 | S38 | ISO+UDF bridge, locale catalog and GUI i18n — one shared read-only volume lets `analyze` and both write pipelines take Windows facts from the UDF payload of an ISO+UDF bridge while callers keep the `iso` label; split-WIM (`install.swm`), dual-arch (`x64/`/`x86/`) and `bootmgr.efi`+`setup.exe` markers are recognised; a single `copy::open_image_source` serves Copy and bootloader; `RCDATA_500.bin` ships at the FHS path in the tarball and all three native packages; all 16 static GUI captions are translated in Rust, with a complete Persian embedded fallback, an accelerator/bidi-control sanitizer and RTL text alignment | complete (local `main`, reviewed); `e4e23d1` (bridge detection) + `b759200` (shared write opener) + `7b8832e` (locale catalog packaging) + final docs commit pending review (GUI i18n + final acceptance); new test floor **2045** (2016 passed / 0 failed / 29 ignored); full `ci`/`qa`/`dist` gate green; no new tag or push from S38; publication left to manual maintainer / Publisher sign-off |
 
 | S39 | ECMA-167 VRS bridge scanner — `UdfReader::open()` scans up to 64 bounded 2048-byte sectors from byte 32768 (128 KiB ceiling), tolerating leading ISO9660 `CD001` and `BOOT2` descriptors before the Extended Area and enforcing a strict BEA01 → one NSR02/NSR03 → TEA01 chain (duplicate/missing NSR, missing TEA01 and bad bytes refuse with absolute offsets); the test-only `BridgeVolume` composes the sector window so the S38 bridge/report/copy tests exercise the new path | complete (local `main`, reviewed); final docs commit pending review (scanner + tests + fixture + final acceptance); new test floor **2052** (2023 passed / 0 failed / 29 ignored); `fmt`/`clippy`/`test`/`qa`/`dist`/`git diff --check` green, `ci` green through size and blocked only at `cargo deny check` by the sandbox's missing `github.com` DNS (RustSec advisory DB); no size-baseline refresh, no new tag or push from S39; publication left to manual maintainer / Publisher sign-off |
+| S40 | Rufus 4.16.2445 parity — refreshed the eight drifted embedded payloads (GRUB 2.16 `core.img`, locale catalog, KEK-2023 DBX `701..704`, dialog/version strings) and grew `boot::Resource` 7→25 (setup wrappers, `uefi-md5sum`, DBX, icon set); Windows To Go now reads `sources/install.wim|esd|swm` (any case) out of an ISO/UDF image into a private scratch dir, with a WIM edition selector in CLI and GUI and case-insensitive `fonts_EX`/`PCAT`/boot-manager lookups; WUE gained `<TimeZone>` (CLDR-mapped from the host), 17-command QoL first-logon block, `SkuSiPolicy.p7b` and the 4.16 BitLocker XML; setup's `setup.exe` is renamed to `setup.dll` and replaced by the pinned wrapper for build ≥26000; offline UEFI audit of PE `.sbat` floors (bootmgr `0xB0000`) and Authenticode digests against the bundled DBX; runtime validation writes `md5sum.txt` and installs the arch-matched `uefi-md5sum` (renaming the previous loader to `*_original.efi`); extended labels write `autorun.inf` + an icon built from the bundled images; the image's stale `ldlinux.sys` is skipped so the Syslinux installer owns the stage; ISO/UDF readers got Rufus's `0xfffff800` directory cap, Rock Ridge separator refusals and in-walk entry caps; new filesystem probes (EROFS, F2FS, CramFS, APFS, MD RAID, with MD RAID refusable) plus informational firmware magics; USB link speed/generation from sysfs with a downgrade warning; and a read-only **save drive to image** (raw or Fixed-VHD with a valid `conectix` footer) whose destination is opened by the unprivileged caller and passed to the helper as a file descriptor | complete (local `main`, reviewed), 23 feature commits plus the `2c0498d` tooling fix: `cf89576` (assets) + `da4ea9c`/`8193d13` (WTG + edition) + `a574683`/`3db71cc` (WUE + setup wrapper) + `6284ae9`/`c163465` (Secure Boot audit) + `6ada889`/`6485340` (runtime validation) + `77756b1`/`fc1231f` (extended label) + `bc6ccaa`/`ad8a537` (Syslinux stage, ISO/UDF bounds) + `3aa0d0e`/`33e6b84`/`195f8e6`/`1159efa` (GUI parity) + `35f0a12`/`c959f02` (probes, USB links) + `644a834`/`0dd34db`/`0c6d332`/`f13e7b5` (save drive); `PLAN_VERSION` stays 6 and every new plan field is appended last and omitted when unset, so pre-S40 plans keep byte-identical confirm hashes; full `fmt`/`clippy`/`test`/`assets`/`contract`/`ci`/`qa`/`dist` green and the size baseline refreshed for the feature growth; no new tag or push from S40; publication left to manual maintainer / Publisher sign-off |
 
 #### Update-check fields are dormant (A12)
 
@@ -286,10 +287,27 @@ family (`distro`, `persistence` — `distro` also carries the DOS-family
 markers `KolibriOS`, `ReactOS`, `FreeDOS` and `MS-DOS`), the bootloader
 capabilities (`has_efi`, `has_bios`, `has_grub`, `grub_version`,
 `has_syslinux`, `syslinux_version`), the label candidates and a
-`truncated` flag for capped tree walks. A `null` report means the report
+`truncated` flag for capped tree walks. Since S40 it also carries
+`secure_boot_warnings` (one entry per bootloader whose PE `.sbat`
+generations fall below the Rufus 4.16 floors or whose Authenticode
+digest appears in the bundled DBX, plus one per file that cannot be
+parsed) and `firmware` (an informational tag for a raw image carrying a
+known U-Boot, Flattened Device Tree, Android sparse/AVB, Qualcomm,
+Rockchip, Amlogic, Allwinner or MediaTek header). Both keys are omitted when
+empty, so the JSON of a pre-S40 image is unchanged; the human output
+grows one `secure boot:` line per finding (capped at ten, then
+`... and N more`), a `secure boot: N warning(s)` clause on the summary
+line and one `firmware: <tag>` line. A `null` report means the report
 could not be produced — the volume probed positive but its reader
 refused it (a corrupt or truncated image), or reading the image failed:
 a broken ISO never turns `analyze` into an error.
+
+Beside the write pipeline, `furus save --device <DEV> --output <PATH>
+[--format raw|vhd]` copies a drive (or any regular file) read-only into
+a raw image or a Fixed-VHD; the destination is opened by the unprivileged
+caller and handed to the helper as a file descriptor, so the helper never
+opens a caller-supplied output path. It is authorized by its own
+`org.furuslinux.read-device` Polkit action rather than the write action.
 
 ## Layout
 

@@ -67,7 +67,8 @@ install -D -m 0644 usr/share/icons/hicolor/scalable/apps/org.furuslinux.Furus.sv
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.furuslinux.Furus.svg
 install -D -m 0644 usr/share/doc/furus/LICENSES.md \
   %{buildroot}%{_datadir}/licenses/furus/LICENSES.md
-install -D -m 0644 usr/share/furus-linux/assets/RCDATA_500.bin %{buildroot}/usr/share/furus-linux/assets/RCDATA_500.bin
+install -d %{buildroot}%{_datadir}/furus-linux/assets
+cp -a usr/share/furus-linux/assets/. %{buildroot}%{_datadir}/furus-linux/assets/
 
 %files
 %{_bindir}/furus
@@ -80,7 +81,8 @@ install -D -m 0644 usr/share/furus-linux/assets/RCDATA_500.bin %{buildroot}/usr/
 %{_datadir}/metainfo/org.furuslinux.Furus.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/org.furuslinux.Furus.svg
 %{_datadir}/licenses/furus/LICENSES.md
-%{_datadir}/furus-linux/assets/RCDATA_500.bin
+%dir %{_datadir}/furus-linux/assets
+%{_datadir}/furus-linux/assets/*
 
 %changelog
 * Thu Nov 19 2026 furus maintainers <mohamadzadeh@outlook.com> - 0.1.0-1

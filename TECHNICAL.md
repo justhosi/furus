@@ -357,11 +357,17 @@ on Debian/Ubuntu, Arch and RPM systems. The five tasks map as follows:
    are checked for required tokens (`require_tokens`). Validated texts are
    returned in a `Packaging` struct so staging never re-reads them.
 4. **Staging tree.** `stage_tree()` wipes and rebuilds `target/dist-staging/<triple>`
-   with exactly 12 files: `usr/bin/furus`, `usr/bin/furus-gui`,
+   with the fixed layout — `usr/bin/furus`, `usr/bin/furus-gui`,
    `usr/libexec/furus-helper`, the polkit/service/bus-conf/desktop/metainfo/SVG
    data files, `usr/share/doc/furus/LICENSES.md`, `DEBIAN/control` and
-   `DEBIAN/postinst`. Binaries, the helper and `postinst` are mode **0755**; all
-   metadata and the control file are **0644**. The literal `Architecture: any`
+   `DEBIAN/postinst` — plus **every payload in `assets/resources`** (86 files)
+   under `usr/share/furus-linux/assets/`. Binaries, the helper and `postinst`
+   are mode **0755**; all metadata, the control file and every payload are
+   **0644**. The payloads ship whole because the bootloader installers resolve
+   each one at runtime through `boot::load`, which reads
+   `<exe>/../share/furus-linux/assets` and verifies the pinned size and
+   SHA-256; a partial set installs but fails at bootloader-install time. The
+   literal `Architecture: any`
    in `deb/control` is rewritten once to the concrete `amd64`/`arm64` value.
 5. **Deterministic tarball.** `write_dist_archive()` emits a `.tar.gz` straight
    into the output file: **flate2 `GzBuilder` with `mtime(0)`** and best
@@ -1031,7 +1037,7 @@ matching each tool's conventions:
   re-stripping the already-stripped dist binaries and emitting misleading
   `gdb-add-index` errors.
 
-Both preserve all ten install paths (the only cross-distro difference is the
+Both preserve all eleven install paths (the only cross-distro difference is the
 license path: `licenses/furus` for RPM, `licenses/furus-linux` for Arch).
 
 ### Smoke-check strategies
@@ -1040,10 +1046,13 @@ Each package job asserts the staged tree before upload, using the native tool
 that can read that format, and prints dependency information for the log:
 
 * RPM: `rpm -qlp <pkg>` lists the package's paths and is compared against the
-  ten expected paths; `rpm -qpR <pkg>` and `rpm -qp --recommends <pkg>` print
+  eleven expected paths, then a count of the `furus-linux/assets` entries must
+  equal 86; `rpm -qpR <pkg>` and `rpm -qp --recommends <pkg>` print
   the derived strong Requires and the declared weak deps (no `libwim15`).
-* Arch: `tar --zstd -tf <pkg>` lists the package's paths for the same ten-path
-  comparison.
+* Arch: `tar --zstd -tf <pkg>` lists the package's paths for the same
+  eleven-path comparison and the same 86-entry assets count. The count regex
+  (`^usr/share/furus-linux/assets/.+`) matches files only, because `tar` also
+  lists the directory entry itself.
 * Debian: `dpkg-deb -c` is the equivalent content check in the dist path.
 
 The Debian check is conditional because `cargo xtask dist` emits a `.deb` only
@@ -4873,8 +4882,12 @@ A bounds audit against Rufus found six places where a hostile image
 could make the readers spend unbounded work or hand a hostile name to
 the host; each now refuses (`CoreError` naming the structure and the
 bound) instead of clamping, matching the repo's caps-refuse
-convention. Valid images parse byte-identically: no record ordering,
-name or size changed.
+convention. Images that carry none of the hostile shapes below parse
+byte-identically — no record ordering, name or size changed — but the
+new refusals are not purely additive for legal POSIX names: Rock Ridge
+may carry `:` or `\` in a name, and such a directory now refuses to
+read and the analysis reports its tree as truncated rather than
+silently accepting a name that no host filesystem here can spell.
 
 - **Directory length cap** — before: `read_dir_records`
   (`iso/reader.rs:1388-1392` at `bc6ccaac`) fed
@@ -4889,9 +4902,19 @@ name or size changed.
 - **Rock Ridge separator names** — before: `assemble_target`
   (`iso/rock.rs:1135-1147`) accepted a symlink target starting with
   `\`, `?` or `:`, and `parse_nm_entry` (`iso/rock.rs:1006-1021`)
-  accepted `NM` name bytes containing `\`, `:` or NUL — bytes that
-  misdirect host-side path handling or make one name resolve as
-  another. Now both refuse naming the offending byte; no rewriting.
+  accepted `NM` name bytes containing `\`, `:` or NUL. Those bytes are
+  refused because they are the Windows and the ISO/Rock Ridge
+  name separators and the C string terminator: a name carrying them
+  cannot round-trip through any host path this program writes, and
+  `\`/`:` is what a careless consumer would split on. `/` stays legal
+  and is carried raw, matching libcdio; the asymmetry is deliberate
+  because `/` is the one separator every consumer of these names
+  already treats as such. No live consumer resolves these names today
+  (`pipeline/write.rs` never calls `walk()`, and
+  `windows/safe_paths.rs` refuses `..`/absolute components), so the
+  rule fails closed against a future consumer rather than fixing a
+  present escape. Now both refuse naming the offending byte; no
+  rewriting.
   Tests: `iso::rock::tests::sl_target_starting_with_a_separator_refused`
   (all three leading bytes, plus separators past the first position
   staying legal) and
@@ -4918,8 +4941,12 @@ name or size changed.
   the cap (checked per run before pushing) with
   `crate::report::MAX_ENTRIES` reused — the literal lives in one
   place — naming the cap and the path. `TreeIndex::from_iso/from_udf`
-  already mark a refused walk as `truncated`, so indexing behaviour
-  is unchanged. Tests:
+  already mark a refused walk as `truncated`, so the flag is unchanged;
+  the contents are not: a tree past the cap now yields an empty
+  truncated index instead of a prefix capped at 200 000 nodes, so
+  name-based boot/WIM classification is lost on such a volume rather
+  than computed from an arbitrary subset. That is the fail-closed
+  choice — an arbitrary prefix could classify the wrong image. Tests:
   `iso::reader::tests::walk_past_the_entry_cap_refuses` builds the
   smallest real tree crossing the cap (flat root, 200100 children of
   alternating 1-byte identifiers `0x02`/`0x03` so adjacent records

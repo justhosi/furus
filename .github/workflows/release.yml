@@ -201,6 +201,8 @@ jobs:
           do
             printf '%s\n' "$listing" | grep -Fxq -- "$path" || { echo "RPM missing $path" >&2; exit 1; }
           done
+          assets="$(printf '%s\n' "$listing" | grep -c '^/usr/share/furus-linux/assets/' || true)"
+          [ "$assets" -eq 86 ] || { echo "RPM ships $assets assets, expected 86" >&2; exit 1; }
           echo "RPM requires:"; rpm -qpR "$rpm_file"
           echo "RPM recommends:"; rpm -qp --recommends "$rpm_file"
           mkdir -p out
@@ -294,6 +296,8 @@ jobs:
           do
             printf '%s\n' "$listing" | grep -Fxq -- "$path" || { echo "Arch package missing $path" >&2; exit 1; }
           done
+          assets="$(printf '%s\n' "$listing" | grep -cE '^usr/share/furus-linux/assets/.+' || true)"
+          [ "$assets" -eq 86 ] || { echo "Arch package ships $assets assets, expected 86" >&2; exit 1; }
           mkdir -p out
           cp "$pkg_file" out/
       - name: Upload Arch package

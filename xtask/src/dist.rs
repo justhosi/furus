@@ -137,12 +137,30 @@ fn stage_tree(
     let licenses = std::fs::read(root.join("LICENSES.md"))
         .context("cannot read LICENSES.md from the repo root")?;
     stage_bytes(staging, "usr/share/doc/furus/LICENSES.md", &licenses, 0o644)?;
-    stage_copy(
-        &root.join("assets/resources/RCDATA_500.bin"),
-        staging,
-        "usr/share/furus-linux/assets/RCDATA_500.bin",
-        0o644,
-    )?;
+    // Every embedded payload ships, not just the locale catalog: the bootloader
+    // installers resolve each one at runtime through `boot::load`, which reads
+    // `<exe_dir>/../share/furus-linux/assets` and verifies the pinned size and
+    // SHA-256. Staging a subset makes those installs fail on an installed
+    // package, so the directory is copied whole and must stay in step with the
+    // manifest.
+    let assets_dir = root.join("assets/resources");
+    let mut assets: Vec<_> = std::fs::read_dir(&assets_dir)
+        .with_context(|| format!("cannot list {}", assets_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("cannot list {}", assets_dir.display()))?;
+    assets.sort_by_key(|entry| entry.file_name());
+    for entry in assets {
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .with_context(|| format!("non-UTF-8 asset name in {}", assets_dir.display()))?;
+        stage_copy(
+            &entry.path(),
+            staging,
+            &format!("usr/share/furus-linux/assets/{name}"),
+            0o644,
+        )?;
+    }
 
     // `Architecture: any` is literal in the source; rewrite exactly that one
     // line for the concrete target (validated by validate_deb_control).

@@ -65,8 +65,10 @@ fn dist_archive_is_byte_identical() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The exact 13 paths staged by `stage_tree`, with their expected modes.
-/// Binaries, the helper and the postinst are 0755; all data is 0644.
+/// The exact fixed paths staged by `stage_tree`, with their expected modes.
+/// Binaries, the helper and the postinst are 0755; all data is 0644. Every
+/// payload in `assets/resources` is staged too; the test asserts that
+/// directory separately so the list cannot silently drop one.
 const STAGED_LAYOUT: &[(&str, u32)] = &[
     ("usr/bin/furus", 0o755),
     ("usr/bin/furus-gui", 0o755),
@@ -90,7 +92,6 @@ const STAGED_LAYOUT: &[(&str, u32)] = &[
         0o644,
     ),
     ("usr/share/doc/furus/LICENSES.md", 0o644),
-    ("usr/share/furus-linux/assets/RCDATA_500.bin", 0o644),
     ("DEBIAN/control", 0o644),
     ("DEBIAN/postinst", 0o755),
 ];
@@ -116,9 +117,32 @@ fn staged_layout_has_exact_paths_and_modes() {
         assert_eq!(actual, *mode, "wrong mode for {rel}: {actual:o}");
     }
 
-    // No extra staged files beyond the 13 (collect_staged walks the tree).
+    // Every payload in assets/resources is staged under the FHS assets
+    // directory, byte-identical, so runtime bootloader installs can verify it.
+    let assets_dir = repo_root().join("assets/resources");
+    let mut assets: Vec<_> = std::fs::read_dir(&assets_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assets.sort_by_key(|entry| entry.file_name());
+    assert_eq!(assets.len(), 86);
+    for entry in &assets {
+        let name = entry.file_name();
+        let name = name.to_str().unwrap();
+        let staged = staging.join("usr/share/furus-linux/assets").join(name);
+        assert!(staged.is_file(), "missing staged asset {name}");
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            std::fs::read(entry.path()).unwrap(),
+            "asset {name} differs from its payload"
+        );
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o644, "wrong mode for asset {name}: {mode:o}");
+    }
+
+    // No extra staged files beyond the fixed layout plus every asset.
     let (_, files) = collect_staged(&staging).unwrap();
-    assert_eq!(files.len(), STAGED_LAYOUT.len());
+    assert_eq!(files.len(), STAGED_LAYOUT.len() + assets.len());
 
     // The literal `Architecture: any` was rewritten for the concrete
     // target, and nowhere else did the control text change shape.
