@@ -57,6 +57,8 @@ pub mod safe;
 // Private single source of truth for the raw wimlib integers both
 // `ffi` (when linked) and `safe` (always) need; see `consts.rs`.
 mod consts;
+#[cfg(test)]
+mod probe;
 pub use error::WimlibError;
 #[cfg(wimlib_present)]
 pub use ffi::*;

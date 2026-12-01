@@ -16,10 +16,12 @@
 //! 3. `pkg-config --exists wimlib` succeeds — emit one
 //!    `rustc-link-search` per `-L` path from `pkg-config --libs-only-L
 //!    wimlib`, plus `rustc-link-lib=wim`.
-//! 4. Last resort: a well-known file (`/usr/lib/libwim.so`,
-//!    `/usr/lib64/libwim.so`, plus static/MacOS variants) exists —
-//!    emit `rustc-link-lib=wim` with no search path (on Linux the
-//!    default search path already covers `/usr/lib`).
+//! 4. Last resort: a well-known file (`libwim.so` / `libwim.a`, plus
+//!    `libwim.dylib` on macOS) exists in the target-matched Linux
+//!    multiarch directory (e.g. `/usr/lib/x86_64-linux-gnu`,
+//!    `/usr/lib/aarch64-linux-gnu`), `/usr/lib`, or `/usr/lib64` — emit
+//!    `rustc-link-search=native=<dir>` when in a multiarch or
+//!    non-default directory, plus `rustc-link-lib=wim`.
 //!
 //! `WIMLIB_SYS_REQUIRE_LINKED` is an opt-in strictness switch: when
 //! set truthy, the final "not found" branch panics with an actionable
@@ -30,8 +32,12 @@
 //!
 //! Only `std::process::Command` is used: no new Cargo dependencies.
 
-use std::path::Path;
+#![forbid(unsafe_code)]
+
 use std::process::Command;
+
+#[path = "src/probe.rs"]
+mod probe;
 
 /// Emit the "not found" warning. This is the only warning this script
 /// ever prints; the happy path stays silent.
@@ -93,6 +99,7 @@ fn pkg_config_lib_dirs() -> Vec<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/probe.rs");
     println!("cargo:rerun-if-env-changed=WIMLIB_SYS_FORCE_UNLINKED");
     println!("cargo:rerun-if-env-changed=WIMLIB_SYS_REQUIRE_LINKED");
     println!("cargo:rerun-if-env-changed=WIMLIB_LIB_DIR");
@@ -133,21 +140,21 @@ fn main() {
         return;
     }
 
-    // 4. Last resort: well-known file locations. No search path is
-    // emitted: on Linux the default library search path already covers
-    // `/usr/lib`.
-    const CANDIDATES: &[&str] = &[
-        "/usr/lib/libwim.so",
-        "/usr/lib64/libwim.so",
-        "/usr/lib/libwim.a",
-        "/usr/lib64/libwim.a",
-        "/usr/lib/libwim.dylib",
-        "/usr/lib64/libwim.dylib",
-    ];
-    if CANDIDATES
-        .iter()
-        .any(|candidate| Path::new(candidate).exists())
+    // 4. Last resort: well-known file locations, checking the target's
+    // Debian/Ubuntu multiarch directory first on Linux, then `/usr/lib`
+    // and `/usr/lib64`. Emit `rustc-link-search` for multiarch or
+    // non-default directories (`dir != "/usr/lib"`).
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if let Some(dir) =
+        probe::find_fallback_lib_dir(&target_arch, &target_os, &target_env, |candidate| {
+            candidate.exists()
+        })
     {
+        if dir != "/usr/lib" {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
         println!("cargo:rustc-link-lib=wim");
         declare_present();
         return;
