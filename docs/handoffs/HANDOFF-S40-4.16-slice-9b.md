@@ -197,17 +197,27 @@ under the gate's `TMPDIR=/var/tmp/furus-test-tmp`. Not a code issue.
   *reads*. Tracked in `TECHNICAL.md` as "the read grant's real scope".
   Follow-up: restrict block sources to enumerated devices and let the
   CLI copy regular-file sources itself.
-- **A FIFO source hangs `open`** (should-fix): the kind check runs on
-  the opened handle, and `O_RDONLY` without `O_NONBLOCK` blocks on a
-  FIFO, so a direct `StartSave` caller can hold the busy claim forever
+- **A FIFO source hangs `open`** (should-fix) — **fixed in the
+  slice 9/9b follow-up commit**: the kind check ran on the opened
+  handle, and `O_RDONLY` without `O_NONBLOCK` blocks on a FIFO, so a
+  direct `StartSave` caller could hold the busy claim forever
   (`Cancel` cannot interrupt `open`). Unreachable from `furus save`
-  (the CLI pre-checks the source kind, exit 2). Fix: refuse from the
-  `symlink_metadata` already read and add `O_NONBLOCK` to the open.
-- **No test for the two-grant split** (should-fix):
-  `with_read_authorization` is only used by `serve()`, so nothing pins
-  that a caller denied the read action is refused the save even when
-  it holds the write action, or that the write path still consults
-  its own gate. Add a two-fake registry test.
+  (the CLI pre-checks the source kind, exit 2). The fix refused from
+  the `symlink_metadata` already read, added `O_NONBLOCK` to the open
+  (no effect on regular files and block devices) and kept the fstat
+  kind check as belt and braces; `save::tests::
+  a_fifo_source_refuses_instead_of_parking_the_open` creates a real
+  FIFO and pins the refusal.
+- **No test for the two-grant split** (should-fix) — **fixed in the
+  slice 9/9b follow-up commit**: `with_read_authorization` was only
+  used by `serve()`, so nothing pinned that a caller denied the read
+  action is refused the save even when it holds the write action, or
+  that the write grant buys nothing on `start_save`.
+  `dbus::tests::start_save_consults_only_the_read_grant` now wires the
+  two gates to independent fakes and asserts both directions (write
+  denied + read allowed → the save runs and the output is
+  byte-identical; read denied + write allowed → `ERROR_NOT_AUTHORIZED`
+  naming `org.furuslinux.read-device`, service idle).
 - **Nits**: `crates/furus-cli/src/save.rs` uses
   `let Some(Event::Done(done)) = Some(&event) else { unreachable!() }`
   where an `if let` on the Done branch would do; `--overwrite`

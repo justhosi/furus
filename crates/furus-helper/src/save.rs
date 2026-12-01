@@ -8,8 +8,9 @@
 //! already-open file descriptor; **this side never opens an output path
 //! string** — it receives the fd, owns a `File` over it, and writes
 //! there. The source is what the helper opens, and it opens it
-//! read-only (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`), refusing a symlink
-//! leaf and a source that is neither a block device nor a regular file.
+//! read-only (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`),
+//! refusing a symlink leaf and a source that is neither a block device
+//! nor a regular file before the open, on `symlink_metadata`.
 //!
 //! # Why the read side runs no `safety::judge`
 //!
@@ -20,11 +21,12 @@
 //! checks it gets here: (a) the leaf is inspected with
 //! `symlink_metadata` and the open itself carries `O_NOFOLLOW`, so a
 //! link is refused before and during the open (a link may not silently
-//! redirect a root read); (b) the opened handle must be a whole block
-//! device or a regular file (a directory, fifo, socket or character
-//! device refuses — the export semantics are byte streams over those
-//! two node kinds only); (c) the actual length is re-resolved on the
-//! opened handle/sysfs and must equal the advisory length the caller
+//! redirect a root read); (b) only a whole block device or a regular
+//! file is accepted (a directory, fifo, socket or character device
+//! refuses — the export semantics are byte streams over those two node
+//! kinds only): checked on the pre-open leaf, re-checked on the opened
+//! handle; (c) the actual length is re-resolved on the opened
+//! handle/sysfs and must equal the advisory length the caller
 //! planned with, so a size that changed between the caller's inspection
 //! and the run is caught before a byte moves. Mounts do not gate a
 //! read, and no destination path is ever re-resolved here, so nothing
@@ -135,12 +137,22 @@ fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError
     let path = Path::new(device);
 
     // The leaf is inspected first so a symlink is refused with a
-    // sentence about symlinks; the open below carries O_NOFOLLOW anyway,
-    // so a link swapped in after this check still refuses at the open.
+    // sentence about symlinks, and a non-regular, non-block leaf (a
+    // directory, fifo, socket or character device) is refused right
+    // here — cheaply, and, for a FIFO, before the open could ever
+    // park: an `O_RDONLY` open of a FIFO with no writer blocks until
+    // one appears, which would hold the device claim past any
+    // `Cancel`.
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(CoreError::invalid(format!(
                 "refusing save source {}: it is a symlink",
+                path.display()
+            )));
+        }
+        Ok(meta) if !(meta.is_file() || meta.file_type().is_block_device()) => {
+            return Err(CoreError::invalid(format!(
+                "refusing save source {}: it is neither a block device nor a regular file",
                 path.display()
             )));
         }
@@ -149,17 +161,29 @@ fn open_source(device: &str, sysfs: &SysfsRoot) -> Result<(File, u64), CoreError
     }
 
     // Read-only, always: the save never writes a byte to its source,
-    // and NOFOLLOW/CLOEXEC keep the open itself honest.
+    // and NOFOLLOW/CLOEXEC keep the open itself honest. NONBLOCK keeps
+    // a leaf swapped in after the check above from reintroducing the
+    // block: an `O_RDONLY|O_NONBLOCK` open of a FIFO returns at once
+    // (a zero-writer handle) instead of waiting for a writer, and the
+    // kind re-check on the opened handle below still refuses it.
+    // Regular files and block devices ignore the flag, so it changes
+    // nothing for the two kinds that pass the gate.
     let fd = rustix::fs::open(
         path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
     )
     .map_err(|source| CoreError::io(path, source.into()))?;
     let file = File::from(fd);
 
-    // Node-kind check on the *opened handle* (fstat, not a path re-read):
-    // exactly the two node kinds the export streams over.
+    // Node-kind re-check on the *opened handle* (fstat, not a path
+    // re-read): exactly the two node kinds the export streams over.
+    // Belt and braces over the pre-open gate: a leaf swapped in after
+    // that check is caught here, its open having been unblocked by
+    // the NONBLOCK flag above.
     let meta = file
         .metadata()
         .map_err(|source| CoreError::io(path, source))?;
@@ -619,8 +643,8 @@ mod tests {
     #[test]
     fn a_source_that_is_neither_block_device_nor_regular_file_refuses() {
         let dir = tempfile::tempdir().expect("scratch dir");
-        // A directory opens O_RDONLY on Linux; the handle check must
-        // still refuse it.
+        // A directory is a non-regular, non-block leaf: the pre-open
+        // kind gate refuses it before any open is attempted.
         let (outcome, _sink, _dir) = run_to_file(dir.path(), SaveFormat::Raw, 64, &Cancel::new());
         let Outcome::Refused { message, .. } = outcome else {
             panic!("a directory source refuses: {outcome:?}");
@@ -628,6 +652,33 @@ mod tests {
         assert!(
             message.contains("neither a block device nor a regular file"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_fifo_source_refuses_instead_of_parking_the_open() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        // A FIFO with no writer: the old code blocked forever in the
+        // `O_RDONLY` open, holding the device claim past any `Cancel`.
+        // The pre-open kind gate refuses it first — the test finishing
+        // at all is the regression proof (no timing assertion; without
+        // the fix the suite would stall here). `mkfifo(1)` is a host
+        // tool like the `gzip` the pipeline tests already shell out to
+        // (see `write.rs`'s `locate_mismatch_never_opens_a_non_regular_path`).
+        let fifo = dir.path().join("src.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("the host mkfifo runs");
+        assert!(status.success(), "mkfifo creates the node");
+
+        let (outcome, _sink, _dir) = run_to_file(&fifo, SaveFormat::Raw, 64, &Cancel::new());
+        let Outcome::Refused { message, .. } = outcome else {
+            panic!("a fifo source refuses: {outcome:?}");
+        };
+        assert!(
+            message.contains("neither a block device nor a regular file"),
+            "the refusal names the kind rule: {message}"
         );
     }
 

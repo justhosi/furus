@@ -5888,13 +5888,21 @@ forbidden crate-wide (the workspace `deny` holds; no new `allow`).
   have; publish-before-report, the shared `Claim`/`Opening`/
   `finish_run` plumbing and therefore the owner-scoped
   `Cancel(caller, session_id)` all work unchanged.
-- **Read side** (`furus-helper/src/save.rs`, `open_source`): opens
-  the source `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` (rustix) — **never
-  write** — after a `symlink_metadata` leaf check that refuses a
-  symlink with its own sentence (the open's `O_NOFOLLOW` catches a
-  link swapped in after the check); the *opened handle* (fstat) must
-  be a regular file or a block device, anything else (directory,
-  fifo, socket, char device) refuses. `safety::judge` is
+- **Read side** (`furus-helper/src/save.rs`, `open_source`): the
+  `symlink_metadata` leaf gate runs **before any open** and refuses a
+  symlink with its own sentence, and a leaf that is neither a regular
+  file nor a block device (directory, fifo, socket, char device) with
+  the kind sentence — no fd is opened for a refused kind. The open
+  itself is `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` (rustix)
+  — **never write** — where `O_NOFOLLOW` catches a link swapped in
+  after the check and `O_NONBLOCK` keeps a swapped-in FIFO from
+  parking it: a bare `O_RDONLY` open of a writer-less FIFO blocks
+  until a writer appears, which no `Cancel` can interrupt, while the
+  non-blocking open returns at once (the flag has no effect on regular
+  files and block devices, per `open(2)`). Belt and braces over the
+  pre-open gate, the *opened handle* (fstat, not a path re-read) must
+  also be a regular file or a block device, so a leaf swapped in after
+  the check is refused rather than streamed. `safety::judge` is
   deliberately **not** called: it is the *write-target* verdict
   (wipe semantics, mounts, system disk) and none of those questions
   applies to a read — the checks above are the complete read-side
@@ -5931,17 +5939,19 @@ forbidden crate-wide (the workspace `deny` holds; no new `allow`).
   is sound either way: the helper writes only through the fd the
   caller opened, so what it may write stays bounded by the caller's
   own file permissions.
-- **A FIFO source hangs the open (review note)**: the node-kind
-  refusal is made on the *opened handle*, so `open(2)` runs first —
-  and `O_RDONLY` without `O_NONBLOCK` blocks on a FIFO until a writer
-  appears. The CLI refuses a non-regular/non-block source before the
-  bus (`source_length`, exit 2), so `furus save` cannot reach it, but
-  a direct `StartSave` caller holding the read grant can park the
-  `furus-save` thread inside `open` with the busy claim held — a
-  `Cancel` cannot interrupt it, so the helper stays busy until it is
-  restarted. Fix: refuse from the `symlink_metadata` already in hand
-  and add `O_NONBLOCK` to the open (a no-op for regular files and
-  block devices), so a swapped-in FIFO cannot stall a root thread.
+- **A FIFO source no longer hangs the open (review note, fixed)**:
+  slice 9b made the node-kind refusal on the *opened handle*, so
+  `open(2)` ran first and `O_RDONLY` without `O_NONBLOCK` parked the
+  `furus-save` thread on a FIFO until a writer appeared — with the
+  busy claim held and no `Cancel` able to interrupt `open`, so a
+  direct `StartSave` caller holding the read grant could keep the
+  helper busy until it was restarted (`furus save` never reached it:
+  the CLI pre-checks the source kind, `source_length`, exit 2). The
+  kind gate now runs on the pre-open `symlink_metadata` and the open
+  carries `O_NONBLOCK`, so a FIFO — named directly or swapped in after
+  the check — is refused instead of parked;
+  `save::tests::a_fifo_source_refuses_instead_of_parking_the_open`
+  creates a real FIFO (`mkfifo`) and pins the refusal.
 - **Streaming and events**: `furus_core::export` (slice 9a) runs
   unchanged; progress is one `Progress` event per 1 MiB chunk on the
   dedicated step op **`"save"`** (step index 0, `total` = the checked
@@ -6048,11 +6058,10 @@ forbidden crate-wide (the workspace `deny` holds; no new `allow`).
 - **Limitations** — a save is whole-node only (a partition path
   resolves no sysfs facts and refuses naming the size, which is
   honest but could name "whole disk" more kindly); the source path is
-  trusted as named (see "the read grant's real scope" above) and a
-  FIFO source parks the open (see the note above); the CLI cannot
-  cancel without the SIGINT handler reaching the bus (a hung bus
-  call blocks the loop, like the GUI's); no fsync before the `Done`
-  (the kernel's own writeback is trusted, as `write`'s pipeline
-  does); and the partial-file sentence is the helper's only cleanup
-  statement — the caller's file is never touched, which is the
-  contract, not a gap.
+  trusted as named (see "the read grant's real scope" above); the CLI
+  cannot cancel without the SIGINT handler reaching the bus (a hung
+  bus call blocks the loop, like the GUI's); no fsync before the `Done`
+  (the kernel's own writeback is trusted, as `write`'s pipeline does);
+  and the partial-file sentence is the helper's only cleanup statement
+  — the caller's file is never touched, which is the contract, not a
+  gap.

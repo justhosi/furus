@@ -1368,6 +1368,73 @@ fn a_denied_save_names_the_read_action_and_runs_nothing() {
     assert!(registry.is_idle(), "a refused save holds no claim");
 }
 
+/// The two-grant split pinned: `start_save` consults only the *read*
+/// grant. A caller denied the plan-write action but granted the read
+/// action may still save, and the reverse combination is refused
+/// naming the read action — the write grant buys nothing on this
+/// method. The two fakes answer the two grants independently, wired
+/// through `Registry::with_read_authorization`.
+#[test]
+fn start_save_consults_only_the_read_grant() {
+    let fixture = Fixture::new();
+    let (source, length) = save_source(&fixture);
+
+    // Write denied, read allowed: the save is accepted and runs.
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(false)),
+        &sessions,
+    );
+    let registry = registry.with_read_authorization(Arc::new(FixedAuthorizer(true)));
+    let (fd, dest) = save_destination(&fixture, "read-grant-out.img");
+    let session = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect("a read grant alone permits the save");
+    wait_idle(&registry);
+    let completions = wait_completions(&emitter);
+    assert_eq!(completions.len(), 1, "exactly one terminal event");
+    assert_eq!(completions[0].session, session);
+    assert_eq!(completions[0].outcome, furus_proto::Outcome::Ok);
+    assert_eq!(
+        fs::read(&dest).expect("the destination reads"),
+        fs::read(&source).expect("the source reads"),
+        "the save ran on the read grant alone"
+    );
+
+    // Read denied, write allowed: the save is refused, naming the read
+    // action, and holds no claim.
+    let sessions = tempfile::tempdir().expect("sessions root");
+    let (registry, _emitter) = registry_with(
+        validate::Env::live(),
+        Arc::new(FixedAuthorizer(true)),
+        &sessions,
+    );
+    let registry = registry.with_read_authorization(Arc::new(FixedAuthorizer(false)));
+    let (fd, _dest) = save_destination(&fixture, "no-read-grant-out.img");
+    let refused = registry
+        .start_save(
+            "com.example.gui",
+            &source.display().to_string(),
+            "raw",
+            length,
+            fd,
+        )
+        .expect_err("a write grant alone is not enough");
+    assert_eq!(refused.code(), ERROR_NOT_AUTHORIZED, "{refused}");
+    assert!(
+        refused.to_string().contains(POLKIT_SAVE_ACTION),
+        "the refusal names the read action, not the write one: {refused}"
+    );
+    assert!(registry.is_idle(), "a refused save holds no claim");
+}
+
 #[test]
 fn malformed_save_requests_refuse_and_leave_the_service_idle() {
     let fixture = Fixture::new();

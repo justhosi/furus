@@ -774,9 +774,9 @@ impl Registry {
     /// Replace the gate [`Registry::start_save`] consults (the
     /// read-only save action). The service calls this once, with a
     /// [`PolkitAuthorizer::for_action`] over [`POLKIT_SAVE_ACTION`];
-    /// tests use it to give saves their own yes/no fake so the two
-    /// grants stay independent. The plan-write authorization is
-    /// untouched.
+    /// the tests (`dbus_tests.rs`) use it to give saves their own
+    /// yes/no fake so the two grants stay independent. The plan-write
+    /// authorization is untouched.
     #[must_use]
     pub fn with_read_authorization(mut self, read: Arc<dyn Authorizer>) -> Registry {
         self.read_authorization = read;
