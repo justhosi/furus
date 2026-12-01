@@ -1620,7 +1620,12 @@ fn a_save_runs_end_to_end_with_an_fd_and_streams_save_progress() {
             fd,
         )
         .expect("the save claims the service");
-    assert!(registry.running().as_deref() == Some(session.as_str()));
+    // The save may already have finished by the time this line runs — 2 MiB
+    // from the page cache is fast — so only compare the id while it is still
+    // in flight; `completions[0].session` below proves the same id otherwise.
+    if let Some(running) = registry.running() {
+        assert_eq!(running, session, "a still-running save reports its own id");
+    }
     wait_idle(&registry);
 
     let completions = wait_completions(&emitter);
